@@ -1,8 +1,8 @@
 // NUMA weight replicas for the CPU backend (task 015, design B in docs/research/numa-exec-design.md).
 //
 // Opt-in only: active after ggml_numa_init(GGML_NUMA_STRATEGY_REPLICATE) (llama: `--numa replicate`).
-// When active, an extra CPU buffer type "CPU_NUMA_REPL" is registered in front of the other extra
-// buffer types. A buffer of this type holds one byte-identical copy (replica) of its tensors per
+// When active, an extra CPU buffer type "CPU_NUMA_REPL" is registered after the other extra buffer
+// types (so repacked weights keep their repacked layout, x1). A buffer of this type holds one byte-identical copy (replica) of its tensors per
 // NUMA node; tensor->data points into replica 0. Every write (set/memset/cpy/clear) goes to all
 // replicas. Compute threads read src0 of MUL_MAT / MUL_MAT_ID / GET_ROWS from the replica of their
 // node (ggml_cpu_src_data in ggml-cpu-impl.h), every other read sees replica 0. Since the replicas
@@ -315,9 +315,11 @@ void ggml_cpu_numa_repl_init(int n_real_nodes) {
     }
     ggml_cpu_numa_repl_n = n;
 
+    // after the other extra buffer types: a weight that repack (task 008, MXFP4 R4 on SNB) or another
+    // layout-changing buffer takes stays x1 in that layout; replicas only hold plain-layout weights
     auto & extra = ggml_backend_cpu_get_extra_buffer_types();
     if (std::find(extra.begin(), extra.end(), numa_repl_buft()) == extra.end()) {
-        extra.insert(extra.begin(), numa_repl_buft());
+        extra.push_back(numa_repl_buft());
     }
 
     GGML_LOG_INFO("%s: NUMA weight replication on: %d replica(s), %s, experts %s, max %zu MiB per tensor\n", __func__, n,
