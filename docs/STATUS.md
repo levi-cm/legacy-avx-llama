@@ -13,6 +13,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **004 merged (#6)**: `docs/research/fp16-audit.md` + `simd-fp16-snb.h` (branch-free SNB fp16↔fp32,
+  bit-exact on all 2^16 / 2^32 inputs natively and under SDE; wired into `GGML_F32Cx8/Cx4_LOAD/STORE`,
+  `ggml_vec_dot_f16_f32`, new AVX1 `ggml_vec_mad_f16_f32`); logits byte-identical to baseline. 8 lanes =
+  10.3 cycles (uiCA) vs 4-cycle budget — kept exact (lossless default). **Key finding:** per-block fp16 scale
+  lookups in quantized vec_dot ≈ 13–18 % of DSV4.1 TG cycles → repack with fp32 scales (task 020 for Q8_0).
 - 2026-12-11 · **011 merged (#4)**: field kit v1 `kit/run.sh` (probe → deps → build → ISA scan → tests → tune →
   bench → server config → redacted `REPORT.md` + tarball), `kit/serve.sh`, owner README, 38 unit tests on 5
   machine fixtures; Athlon probe/report run with 0 key / 0 hostname leaks. **Review fixes:** API key moved
@@ -55,7 +60,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 001 gate-scripts | – | – | starting |
 | 002 costmodel | pi | #2 | **merged** |
 | 003 tiny-models-kld | – | – | starting |
-| 004 fp16-free-audit | – | – | starting |
+| 004 fp16-free-audit | pi | #6 | **merged** |
 | 005 engram-mxfp8 | – | – | starting |
 | 006 topology-autotune-skeleton | pi | #1 | **merged** |
 | 007 backend-ops-ref-gate | – | – | starting |
@@ -71,6 +76,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 017 avx1-tiny-ops | – | – | starting |
 | 018 src1-pack-reuse | – | – | starting |
 | 019 avx1-src1-quantizers | – | – | starting |
+| 020 q8_0-tg-kernel | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
@@ -86,6 +92,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- fp16 converter: exact fast path — movemask check "all 8 lanes normal" → 3.5-cycle normals path, else full path.
+- snb_scan.py reports 97 pre-existing heuristic hits on the baseline MSVC binaries (seen by lane 004) → triage in 001.
 - kit: `LLAMA_THREADS` = all CPUs incl. HT until the tune stage writes a profile; wire 001 gate / 006 tune /
   007 tbo / 003 tiny models into the kit when they land; `--allow-non-snb` dev flag (kit PR open question).
 - Lanes started before 2026-12-11 don't know `scripts/oracle-run.sh`; check their SDE usage in review.
