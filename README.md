@@ -42,6 +42,39 @@ cmake --build build -j 4
 
 On the target itself the field kit (coming in M1) does this plus tuning and tests.
 
+## Gate (is this tree mergeable from the ISA side?)
+
+```bash
+bash scripts/gate.sh                 # full: build + scan + tests under the ISA oracle
+bash scripts/gate.sh --quick         # kernel lanes: scan + test-quantize-fns only
+bash scripts/gate.sh --skip-build    # reuse <build-dir>/bin
+powershell -ExecutionPolicy Bypass -File scripts/gate.ps1   # same, from PowerShell
+```
+
+It runs three stages and prints one table (also written to `tmp/gate/<timestamp>/summary.md`,
+with one log per step):
+
+1. **build** — SNB flags. Windows: `scripts/snb-build.sh` (MSVC, `/arch:AVX`, build-slot lock).
+   Linux: `cmake -march=sandybridge` with `GGML_AVX2=FMA=F16C=BMI2=AVX512=OFF`, `-j2`, `nice`.
+2. **scan** — `docs/toolchain/snb_scan.py` over every `bin/*.exe`, `bin/*.dll` (Windows) or
+executable/`.so` (Linux): forbidden mnemonics, 256-bit integer (AVX2) forms, AVX-512 masks,
+reported per binary with the enclosing function where the disassembler provides symbols.
+3. **tests** — each test binary under the ISA oracle (Intel SDE `-snb` on Windows,
+   `qemu-x86_64 -cpu SandyBridge` on Linux), with a timeout per test; exit codes decide,
+   not log text. `test-backend-ops` is reported SKIPPED while there is no reference backend
+   (it skips the CPU backend and would otherwise "pass" without testing anything).
+   Tools get a `--version` smoke test.
+
+Exit 0 only when build, scan and every test pass. On Windows the static scan is advisory
+(WARN): MSVC emits AVX2 in runtime-dispatched code (`__isa_available` guard) and links the
+AVX2 parts of the STL from `msvcprt.lib`, so scan hits cannot be zero by construction — the
+SDE run decides. Use `--strict-scan` to fail on them anyway. On Linux hits fail the gate.
+
+Runtime: ~6 min on PCAlina (most of it CMake+Ninja rebuild, the gate itself is ~1 min),
+~13 min on the Athlon (2 min build, the qemu run of `test-quantize-fns` is ~10 min there).
+The scanner alone: `python docs/toolchain/snb_scan.py --self-test` (denylist regression probes)
+and `python docs/toolchain/snb_scan.py bin/*.exe`.
+
 ## License
 
 Private repository. Code derived from llama.cpp and ik_llama.cpp keeps their MIT licenses.
