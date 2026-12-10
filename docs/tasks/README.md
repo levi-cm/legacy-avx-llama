@@ -60,3 +60,13 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 004 | fp16-free-audit | A | – (gate 001 for merge) | open |
 | 005 | engram-mxfp8 | A | – | open |
 | 006 | topology-autotune-skeleton | A | – | open |
+| 007 | backend-ops-ref-gate | A+ | (001 for wiring) | open |
+| 008 | mxfp4-tg-kernel | B | (003 for KLD) — Opus lane | open |
+| 009 | hier-barrier | B | – | open |
+| 010 | numa-placement-planner | B | (006 schema) | open |
+| 011 | field-kit-v1 | B | (001/006/007 optional) | open |
+| 012 | op-inventory | B | (002/003 optional) | open |
+| 013 | server-defaults | B | – | open |
+
+Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
+(`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
