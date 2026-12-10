@@ -20,6 +20,9 @@
 #include <riscv_vector.h>
 #endif
 
+// fp16 <-> fp32 without F16C (Sandy Bridge): bit-exact software conversion, see the header
+#include "simd-fp16-snb.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -668,6 +671,9 @@ do {                                                              \
 #define GGML_F32Cx8_STORE(x, y) _mm_storeu_si128((__m128i *)(x), _mm256_cvtps_ph(y, 0))
 #else
 static inline __m256 __avx_f32cx8_load(const ggml_fp16_t * x) {
+#ifdef GGML_SNB_FP16
+    return ggml_snb_f16_to_f32_x8(x);
+#else
     float tmp[8];
 
     for (int i = 0; i < 8; i++) {
@@ -675,14 +681,19 @@ static inline __m256 __avx_f32cx8_load(const ggml_fp16_t * x) {
     }
 
     return _mm256_loadu_ps(tmp);
+#endif
 }
 static inline void __avx_f32cx8_store(ggml_fp16_t *x, __m256 y) {
+#ifdef GGML_SNB_FP16
+    ggml_snb_f32_to_f16_x8(x, y);
+#else
     float arr[8];
 
     _mm256_storeu_ps(arr, y);
 
     for (int i = 0; i < 8; i++)
         x[i] = GGML_CPU_FP32_TO_FP16(arr[i]);
+#endif
 }
 #define GGML_F32Cx8_LOAD(x)     __avx_f32cx8_load(x)
 #define GGML_F32Cx8_STORE(x, y) __avx_f32cx8_store(x, y)
@@ -975,6 +986,9 @@ inline static void __wasm_f16x4_store(ggml_fp16_t * p, v128_t x) {
 #define GGML_F16_EPR  4
 
 static inline __m128 __sse_f16x4_load(const ggml_fp16_t * x) {
+#ifdef GGML_SNB_FP16
+    return ggml_snb_f16_to_f32_x4(x);
+#else
     float tmp[4];
 
     tmp[0] = GGML_CPU_FP16_TO_FP32(x[0]);
@@ -983,9 +997,13 @@ static inline __m128 __sse_f16x4_load(const ggml_fp16_t * x) {
     tmp[3] = GGML_CPU_FP16_TO_FP32(x[3]);
 
     return _mm_loadu_ps(tmp);
+#endif
 }
 
 static inline void __sse_f16x4_store(ggml_fp16_t * x, __m128 y) {
+#ifdef GGML_SNB_FP16
+    _mm_storel_epi64((__m128i *) x, ggml_snb_f32_to_f16_x4(y));
+#else
     float arr[4];
 
     _mm_storeu_ps(arr, y);
@@ -994,6 +1012,7 @@ static inline void __sse_f16x4_store(ggml_fp16_t * x, __m128 y) {
     x[1] = GGML_CPU_FP32_TO_FP16(arr[1]);
     x[2] = GGML_CPU_FP32_TO_FP16(arr[2]);
     x[3] = GGML_CPU_FP32_TO_FP16(arr[3]);
+#endif
 }
 
 #define GGML_F32Cx4             __m128

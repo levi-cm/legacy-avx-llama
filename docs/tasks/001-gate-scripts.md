@@ -69,3 +69,10 @@ No perf budget. Gate wall time on PCAlina (excluding build): target < 10 min for
 `gate.sh` exits 0 on a clean tree on PCAlina and fails (non-zero, clear message) when you plant a
 forbidden instruction (prove it with the self-test probes, not by editing kernels), the Linux path ran at
 least once, and the PR body has the outputs above.
+
+## Addendum (orchestrator, after f5827e4)
+`docs/toolchain/scan-isa.sh` (objdump/ELF, from the planning thread) is the Linux counterpart of
+`snb_scan.py`; the Linux gate path uses it. Baseline on Linux gcc `-march=sandybridge`: clean on 3.76M
+instructions except 48 `lzcnt` in `libmtmd.so` = known false positive (`rep bsr` = `lzcnt` encoding in
+dr_flac's CPUID-guarded CLZ; executes as BSR on SNB). Whitelist exactly that (file + function), don't
+fail on it. See `docs/research/build-baseline.md`.

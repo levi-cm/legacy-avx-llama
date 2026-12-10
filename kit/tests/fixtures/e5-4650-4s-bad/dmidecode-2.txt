@@ -1,0 +1,7 @@
+Handle 0x0002, DMI type 2, 15 bytes
+	Base Board Information
+		Manufacturer: Cisco Systems Inc
+		Product Name: UCSC-M-V2-88
+		Version: 74-12345-01
+		Serial Number: WZP1945ABCD
+		Asset Tag: Unknown

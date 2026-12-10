@@ -818,21 +818,72 @@ class NVFP4(__Quant, qtype=GGMLQuantizationType.NVFP4):
         return (d * vals.astype(np.float32)).reshape(n_super, 64)
 
 
+def e4m3_to_fp32(bits: np.ndarray) -> np.ndarray:
+    # OCP FP8 rev. 1.1, section 5.1: subnormal magnitude = M * 2^-9, normal = (1 + M / 8) * 2^(E - 7)
+    bits = bits.astype(np.uint8)
+    sign = np.where(bits & 0x80, np.float32(-1.0), np.float32(1.0))
+    magnitude = bits & 0x7F
+    exponent = magnitude >> 3
+    mantissa = magnitude & 0x07
+    values = np.where(
+        exponent == 0,
+        np.ldexp(mantissa.astype(np.float32), -9),
+        np.ldexp(1.0 + mantissa.astype(np.float32) / 8.0, exponent.astype(np.int32) - 7),
+    )
+    values = np.where(magnitude == 0x7F, np.nan, sign * values)
+    return values.astype(np.float32, copy=False)
+
+
 class F8_E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
-        bits = blocks.astype(np.uint8)
-        sign = np.where(bits & 0x80, np.float32(-1.0), np.float32(1.0))
-        magnitude = bits & 0x7F
-        exponent = magnitude >> 3
-        mantissa = magnitude & 0x07
-        values = np.where(
-            exponent == 0,
-            np.ldexp(mantissa.astype(np.float32), -9),
-            np.ldexp(1.0 + mantissa.astype(np.float32) / 8.0, exponent.astype(np.int32) - 7),
-        )
-        values = np.where(magnitude == 0x7F, np.nan, sign * values)
-        return values.astype(np.float32, copy=False)
+        return e4m3_to_fp32(blocks)
+
+
+
+class MXFP8(__Quant, qtype=GGMLQuantizationType.MXFP8):
+    # one E8M0 scale byte per block of 32 OCP E4M3 values
+    # ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
+    @staticmethod
+    def e8m0_to_fp32(x: np.ndarray) -> np.ndarray:
+        # see ggml_e8m0_to_fp32 in ggml-impl.h: 2^(x - 127), x == 0 is the 2^-127 subnormal
+        bits = np.where(x == 0, np.uint32(0x00400000), np.uint32(x) << np.uint32(23))
+        return bits.view(np.float32)
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        amax = np.abs(blocks).max(axis=-1, keepdims=True)
+
+        # smallest power-of-two scale that keeps amax / d <= 448, the largest finite E4M3
+        with np.errstate(divide="ignore", invalid="ignore"):
+            e = np.where(amax > 0, np.ceil(np.log2(amax / 448.0)) + 127, 0).astype(np.int32)
+        e = np.clip(e, 0, 254).astype(np.uint8)
+        if np.isnan(blocks).any():
+            e = np.where(np.isnan(blocks).any(axis=-1, keepdims=True), np.uint8(0xFF), e)
+
+        d = cls.e8m0_to_fp32(e).astype(np.float32)
+        with np.errstate(invalid="ignore"):
+            scaled = blocks / d
+
+        # nearest E4M3 code of the scaled values (exhaustive over the 254 finite codes)
+        codes = np.arange(256, dtype=np.uint8)
+        code_values = e4m3_to_fp32(codes)
+        valid = ~np.isnan(code_values)
+        code_values = code_values[valid]
+        codes = codes[valid]
+        errs = np.abs(scaled.reshape((n_blocks, 1, cls.block_size)) - code_values.reshape((1, -1, 1)))
+        qs = codes[np.argmin(errs, axis=1)]
+        qs = np.where(e == 0xFF, np.uint8(0x7F), qs).astype(np.uint8)
+        return np.concatenate([e, qs], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        e, qs = np.hsplit(blocks, [1])
+
+        d = np.where(e == 0xFF, np.float32("nan"), cls.e8m0_to_fp32(e)).astype(np.float32)
+
+        return d * e4m3_to_fp32(qs)
 
 
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):

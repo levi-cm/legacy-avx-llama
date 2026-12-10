@@ -1,0 +1,1 @@
+BOOT_IMAGE=/boot/vmlinuz-6.12.0-1-amd64 root=/dev/sda2 ro quiet
