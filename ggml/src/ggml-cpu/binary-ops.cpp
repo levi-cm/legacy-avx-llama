@@ -6,6 +6,8 @@
 using vDSP_fn_t = void (*)(const float *, vDSP_Stride, const float *, vDSP_Stride, float *, vDSP_Stride, vDSP_Length);
 #endif
 
+#include <type_traits>
+
 static inline float op_add(float a, float b) {
     return a + b;
 }
@@ -22,13 +24,44 @@ static inline float op_div(float a, float b) {
     return a / b;
 }
 
+#if defined(__AVX__)
+// the f32 element-wise loop below has an exact AVX1 form for exactly these four ops
+template <float (*op)(float, float)>
+static inline __m256 vec_binary_op_avx1(__m256 x, __m256 y) {
+    if constexpr (op == op_add) {
+        return _mm256_add_ps(x, y);
+    } else if constexpr (op == op_sub) {
+        return _mm256_sub_ps(x, y);
+    } else if constexpr (op == op_mul) {
+        return _mm256_mul_ps(x, y);
+    } else {
+        static_assert(op == op_div, "no AVX1 form for this binary op");
+        return _mm256_div_ps(x, y);
+    }
+}
+#endif
+
 template <float (*op)(float, float), typename src0_t, typename src1_t, typename dst_t>
 static inline void vec_binary_op_contiguous(const int64_t n, dst_t * z, const src0_t * x, const src1_t * y) {
     constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
     constexpr auto src1_to_f32 = type_conversion_table<src1_t>::to_f32;
     constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
 
-    for (int i = 0; i < n; i++) {
+    int64_t i = 0;
+
+    if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
+#if defined(__AVX__)
+        // AVX1: add/sub/mul/div are correctly rounded per lane, i.e. bit-identical to the scalar loop
+        // below (the build has no FMA and no reciprocal approximation, so nothing is contracted)
+        if (!ggml_cpu_snb_vec_disabled()) {
+            for (; i + 7 < n; i += 8) {
+                _mm256_storeu_ps(z + i, vec_binary_op_avx1<op>(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+            }
+        }
+#endif
+    }
+
+    for (; i < n; i++) {
         z[i] = f32_to_dst(op(src0_to_f32(x[i]), src1_to_f32(y[i])));
     }
 }
