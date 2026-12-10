@@ -13,6 +13,10 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-10 · **006 merged (#1)**: `llama-snb-tune` (tools/snb-tune): sysfs topology, BW/latency/barrier
+  microbenches, profile schema v1 (`tools/snb-tune/PROFILE.md`), 4-node + 1-node sysfs fixtures, ctest
+  `snb-tune-profile`. SDE `-snb` + QEMU SandyBridge exit 0. Target `--quick` estimate ≈ 13–15 s, 352 MiB/node.
+  Unverified until the box: mbind/THP behaviour, real wall time.
 - 2026-12-10 · Wave A task specs 001–006 + lane protocol (`docs/tasks/README.md`).
 
 ### Running (Wave A, Pi DeepSeek V4.1 Flash lanes)
@@ -23,7 +27,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 003 tiny-models-kld | – | – | starting |
 | 004 fp16-free-audit | – | – | starting |
 | 005 engram-mxfp8 | – | – | starting |
-| 006 topology-autotune-skeleton | – | – | starting |
+| 006 topology-autotune-skeleton | pi | #1 | **merged** |
 | 007 backend-ops-ref-gate | – | – | starting |
 | 008 mxfp4-tg-kernel (Opus) | – | – | starting |
 | 009 hier-barrier | – | – | starting |
