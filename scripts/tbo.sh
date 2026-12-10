@@ -390,8 +390,9 @@ verdict=PASS
 rc=0
 notes=""
 
-if [ "$self_m" -gt 0 ] && [ "$self_m" -ne "$parsed" ]; then
-    notes="$notes\nWARNING: parsed $parsed case lines but the binary reported $self_m test results"
+if [ "$self_m" -gt 0 ] && [ "$self_m" -ne "$(( ${ok:-0} + ${skip:-0} + ${fail:-0} + ${other:-0} ))" ]; then
+    # the binary counts only executed cases; "not supported" cases are not run
+    notes="$notes\nWARNING: parsed $parsed case lines ($(( ${ok:-0} + ${skip:-0} + ${fail:-0} + ${other:-0} )) executed) but the binary reported $self_m test results"
 fi
 
 empty=""
@@ -423,7 +424,7 @@ if [ "$budget_hit" = 1 ]; then
     verdict=BUDGET; rc=4
 fi
 
-[ -n "$notes" ] && printf "$notes\n"
+[ -n "$notes" ] && printf '%b\n' "$notes"
 echo
 echo "TBO RESULT: mode=$MODE ok=${ok:-0} fail=${fail:-0} unsupported=${unsup:-0} skipped=${skip:-0} unclassified=${other:-0} verdict=$verdict"
 echo "TBO LOGS:   ${LOG_DIR#"$ROOT"/}"
