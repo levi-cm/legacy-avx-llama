@@ -154,3 +154,8 @@ a.out.*
 AGENTS.local.md
 .pi/SYSTEM.md
 .dev/
+
+# Field kit (task 011): generated artifacts and the API key must never be committed.
+/kit/server.env
+/report/
+/build-kit/
