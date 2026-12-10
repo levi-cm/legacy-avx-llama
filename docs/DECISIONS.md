@@ -1,0 +1,20 @@
+# Owner decisions (2026-12-10, Q&A in thread)
+
+| # | Topic | Decision |
+|---|---|---|
+| D1 | Workload | 1–3 parallel streams; 80% single stream → optimize batch-1 TG |
+| D2 | Context | 128K–256K must stay fast |
+| D3 | Quant | floor Q4. Mixed: routed experts Q4–Q6, rest Q8. Q6/Q8 profiles in scope |
+| D4 | Formats | load normal GGUF, repack in RAM at load to SNB layout (optional disk cache) |
+| D5 | Target access | owner of server has root/sudo + BIOS; DDR3-1333 (≈170.6 GB/s theor.); Debian/Ubuntu |
+| D6 | Autotune | quick on first start (~5 min) + optional `--tune deep` (30–60 min); saves profile |
+| D7 | Interface | OpenAI-compatible server (llama-server style) |
+| D8 | Quality | lossless speedups (MTP/spec, NUMA, kernels) + KV cache Q8 allowed |
+| D9 | Base | research decides |
+| D10 | Dev models | very small only: < 4B, < 1B fine; no full big models on dev machines |
+| D11 | Models | support all GGUF model archs llama.cpp supports; DeepSeek V4.1 Flash = first optimization target; GLM-5.3 matters too |
+| D12 | Testing | nobody here has the server. Server owner (another person) runs tests himself → ship a self-contained test/tune/report kit |
+| D13 | M1 | runs correctly on target, AVX1-clean, NUMA-aware load, basic kernels + autotune |
+| D14 | Swarm | as many DeepSeek V4.1 Flash (max) lanes as useful; PCAlina can take 15–20 if orchestrated; orchestrator = Claude Opus 5.5 high |
+| D15 | NUMA | "smart routing" across the 4 CPUs is very important: 256 GB/node, limited inter-socket BW |
+| D16 | Hosts | PCAlina: no restart (∴ no WSL there). Linux/WSL work → DESKTOP-PBJLEUE WSL. Agents must clean up resources after WSL/remote use |
