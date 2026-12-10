@@ -35,6 +35,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 011 field-kit-v1 | – | – | starting |
 | 012 op-inventory | – | – | starting |
 | 013 server-defaults | – | – | starting |
+| 014 bf16-snb-paths | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), mbind loader + per-node replication
