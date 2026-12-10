@@ -13,6 +13,13 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **005 merged (#7)**: DSV4.1 Engram MXFP8 bug fixed. Root cause (real file header, range
+  request only): Unsloth's `…-engram-MXFP8.gguf` labels `per_layer_token_embd.weight` as F8_E4M3 (type 43) but
+  stores 33-byte MXFP8 blocks ([E8M0][32×E4M3]); being the only tensor in its shard, no bounds check fires and
+  get_rows reads 256-byte strides over 264-byte rows. Fix: `GGML_TYPE_MXFP8 = 44` (same id as open upstream
+  #33316; scalar dequant, GET_ROWS, gguf-py), loader re-types F8_E4M3 tensors whose stored size is exactly
+  33/32× (logged), `deepseek41` validates the Engram table (hard error on mismatch). Proof: test-mxfp8 bit-exact
+  vs Python reference under SDE; tiny gemma4 e2e KLD 0 / top-1 100 % vs unfixed KLD 1.06 / 84.6 %.
 - 2026-12-11 · **004 merged (#6)**: `docs/research/fp16-audit.md` + `simd-fp16-snb.h` (branch-free SNB fp16↔fp32,
   bit-exact on all 2^16 / 2^32 inputs natively and under SDE; wired into `GGML_F32Cx8/Cx4_LOAD/STORE`,
   `ggml_vec_dot_f16_f32`, new AVX1 `ggml_vec_mad_f16_f32`); logits byte-identical to baseline. 8 lanes =
@@ -61,7 +68,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 002 costmodel | pi | #2 | **merged** |
 | 003 tiny-models-kld | – | – | starting |
 | 004 fp16-free-audit | pi | #6 | **merged** |
-| 005 engram-mxfp8 | – | – | starting |
+| 005 engram-mxfp8 | pi | #7 | **merged** |
 | 006 topology-autotune-skeleton | pi | #1 | **merged** |
 | 007 backend-ops-ref-gate | – | – | starting |
 | 008 mxfp4-tg-kernel (Opus) | – | – | starting |
@@ -92,6 +99,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- Engram MXFP8: end-to-end proof on a tiny `deepseek41` with an MXFP8 Engram table once 003 lands (#7 used gemma4).
 - fp16 converter: exact fast path — movemask check "all 8 lanes normal" → 3.5-cycle normals path, else full path.
 - snb_scan.py reports 97 pre-existing heuristic hits on the baseline MSVC binaries (seen by lane 004) → triage in 001.
 - kit: `LLAMA_THREADS` = all CPUs incl. HT until the tune stage writes a profile; wire 001 gate / 006 tune /
