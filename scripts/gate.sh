@@ -207,14 +207,15 @@ else
             "$PY" docs/toolchain/snb_scan.py --limit=20 "${BINS[@]}"
         SCAN_RC=$RC
         hits=$(grep -c "potentially unsupported" "$OUT/02-scan.log" 2>/dev/null || true)
+        BINWORD=binaries; [ "${hits:-0}" = 1 ] && BINWORD=binary
         case "$SCAN_RC" in
             0) record scan PASS "$MS" "${#BINS[@]} binaries clean"
                say "scan: PASS ($(ms_human "$MS"), ${#BINS[@]} binaries)" ;;
             1) if [ "$STRICT_SCAN" = 1 ]; then
-                   record scan FAIL "$MS" "$hits binaries with hits, see 02-scan.log"
+                   record scan FAIL "$MS" "$hits $BINWORD with hits, see 02-scan.log"
                    say "scan: ${C_RED}FAIL${C_OFF} ($hits binaries with hits) — see $OUT/02-scan.log"
                else
-                   record scan WARN "$MS" "$hits binaries with hits (MSVC runtime-dispatched AVX2), see 02-scan.log"
+                   record scan WARN "$MS" "$hits $BINWORD with hits (MSVC runtime-dispatched AVX2), see 02-scan.log"
                    say "scan: ${C_YEL}WARN${C_OFF} ($hits binaries with hits; MSVC runtime-dispatched code — SDE decides)"
                fi
                grep "potentially unsupported" "$OUT/02-scan.log" | sed 's/^/      /' | head -20 ;;
