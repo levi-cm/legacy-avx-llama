@@ -20,14 +20,21 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 004 fp16-free-audit | – | – | starting |
 | 005 engram-mxfp8 | – | – | starting |
 | 006 topology-autotune-skeleton | – | – | starting |
+| 007 backend-ops-ref-gate | – | – | starting |
+| 008 mxfp4-tg-kernel (Opus) | – | – | starting |
+| 009 hier-barrier | – | – | starting |
+| 010 numa-placement-planner | – | – | starting |
+| 011 field-kit-v1 | – | – | starting |
+| 012 op-inventory | – | – | starting |
+| 013 server-defaults | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
-- 007 reference CPU backend so `test-backend-ops` really tests the CPU kernels (today it says "Skipping CPU backend").
-- MXFP4 TG GEMV kernel (D26: first kernel priority), Q8_0 TG kernel, hierarchical barrier, NUMA
-  placement planner + mbind loader, repack-at-load layouts, field kit v1 (probe first, D25; API key + LAN bind, D27).
+- Q8_0 TG kernel (after 008 lands the SNB repack framework), mbind loader + per-node replication
+  (consumes 010's plan), per-node expert execution, fused MoE up/gate, IQ4_NL/Q4_0 kernels.
 
 ### Known facts / gotchas
-- `test-backend-ops` with only the CPU backend tests nothing (skips CPU). Don't count it as a pass.
+- `test-backend-ops` without `-b CPU` skips CPU and tests nothing. `-b CPU` compares against the CPU
+  `use_ref` reference path: a real oracle, but slow under SDE (MUL_MAT alone > 10 min) → filtered subsets (007).
 - PCAlina has no objdump; `snb_scan.py` needs a dumpbin backend (task 001).
 - `snb_scan.py` denylist has false positives (`vpcmpeqb`/`vpinsrb`/`vpextrb` xmm are AVX1-legal) and gaps (task 001).
 - Linux oracle: Athlon X4 (qemu `-cpu SandyBridge`, gcc/clang/cmake) via `.dev/ssh/athlon.sh`; it is
