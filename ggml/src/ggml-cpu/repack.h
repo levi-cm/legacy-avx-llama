@@ -253,6 +253,26 @@ void ggml_gemm_q2_K_16x1_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
 void ggml_gemm_iq4_nl_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 #endif
 
+// MXFP4 "R4 SNB" layout for Sandy Bridge (AVX1 float + 128-bit integer), see docs/research/kernel-mxfp4-tg.md.
+// Weights, per group of 4 rows (4 * nb01 bytes, same size as the plain rows), nb = n / QK_MXFP4:
+//   qs[nb][64]: byte 16*L + 4*r + c = row r, block b, plain qs[4*L + c] (L, c = 0..3);
+//               low nibble -> k = 4*L + c, high nibble -> k = 16 + 4*L + c
+//   es[nb][4] : row r, block b: E8M0 exponent e stored as (e > 1 ? e - 1 : 0), so (es << 23) is the fp32
+//               bit pattern of GGML_E8M0_TO_FP32_HALF(e) for e >= 2 (e = 0/1, i.e. scale <= 2^-127, decode to 0)
+// Activations, per src1 column (ggml_mxfp4_r4_snb_act_stride(n) bytes, 64-byte aligned), in pairs of blocks
+// (320 bytes per pair p = blocks 2p, 2p+1, so one pointer walks all of it; an odd last block uses half a pair):
+//   +0   yq[2][8][16] int8 : q8_0 quants of k-quad q (k = 4q..4q+3), repeated 4 times (one copy per row)
+//   +256 yd[2][4]   float  : q8_0 scale d (fp16-rounded, exactly as in block_q8_0), repeated 4 times
+//   +288 ys[2][4]   int32  : 12 * sum(q8_0 quants of the block), repeated 4 times (unsigned-offset correction)
+// s[c] points at the output of the first row of the first group for column c.
+#define GGML_MXFP4_R4_SNB_ACT_PAIR 320
+size_t ggml_mxfp4_r4_snb_act_stride(int64_t n);
+void ggml_mxfp4_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t b0, int64_t b1);
+void ggml_gemv_mxfp4_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+#if defined(__AVX__) && !defined(__AVX2__)
+void ggml_gemv_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+#endif
+
 #if defined(__cplusplus)
 } // extern "C"
 #endif
