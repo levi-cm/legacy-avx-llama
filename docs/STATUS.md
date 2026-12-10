@@ -69,6 +69,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 015 numa-exec (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
 | 016 indexer-fused | – | – | starting |
 | 017 avx1-tiny-ops | – | – | starting |
+| 018 src1-pack-reuse | – | – | starting |
+| 019 avx1-src1-quantizers | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
