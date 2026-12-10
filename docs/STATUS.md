@@ -97,7 +97,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 019 avx1-src1-quantizers | – | – | starting |
 | 020 q8_0-tg-kernel | – | – | starting |
 | 021 costmodel-v2 | – | – | starting |
-| 022 fused-moe-gate-up (Opus) | – | – | starting |
+| 022 fused-moe-gate-up (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
 | 023 backend-ops-repack-mode | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
@@ -131,6 +131,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 - Lanes started before 2026-12-11 don't know `scripts/oracle-run.sh`; check their SDE usage in review.
 
 ### Open questions / needs
+- Opus (claudeAgent) lanes fail to start intermittently ("Claude Code process exited with code 2 before it
+  started": 015 1st try, 022 1st try); a retry has worked so far. If it persists, report to the planning thread.
 - D26 says the first model file is "~150 GB". DSV4.1 Flash with MXFP4 experts + Q8 rest is ≈ 298 GB weights
   + 203 GB Engram ≈ 501 GB (Unsloth Q8_K_XL backbone 508 GB); 150 GB matches **V4** Flash (284B). Asked the
   planning thread which file is meant. Planner handles both; no lane blocked.
