@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# kit/tests/run-tests.sh — offline checks for the field kit.
+#
+#   bash kit/tests/run-tests.sh
+#
+# No hardware, no root, no build: shell syntax, python syntax, probe fixture tests,
+# report/redaction tests, and a --dry-run smoke test that must not write anything.
+# Exits non-zero on the first category that fails (all categories are attempted).
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+KIT=$(cd "$HERE/.." && pwd)
+ROOT=$(cd "$KIT/.." && pwd)
+TMP=$ROOT/tmp/kit-tests
+PY=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+
+fails=0
+ok() { printf 'ok    %s\n' "$*"; }
+bad() { printf 'FAIL  %s\n' "$*"; fails=$((fails + 1)); }
+
+rm -rf "$TMP"
+mkdir -p "$TMP"
+
+echo "== shell syntax =="
+for f in "$KIT/run.sh" "$KIT/serve.sh" "$KIT/lib/common.sh" "$KIT/lib/probe_capture.sh" \
+         "$KIT/tests/run-tests.sh"; do
+    rel=${f#"$ROOT"/}
+    if bash -n "$f"; then ok "bash -n $rel"; else bad "bash -n $rel"; fi
+done
+
+echo "== python syntax =="
+if [ -z "$PY" ]; then
+    bad "python3 not found: probe/report tests skipped"
+else
+    for f in "$KIT/lib/probe.py" "$KIT/lib/report.py" \
+             "$KIT/tests/test_probe.py" "$KIT/tests/test_report.py"; do
+        rel=${f#"$ROOT"/}
+        if "$PY" -m py_compile "$f"; then ok "py_compile $rel"; else bad "py_compile $rel"; fi
+    done
+    echo "== probe fixture tests =="
+    if "$PY" "$KIT/tests/test_probe.py" >"$TMP/test_probe.log" 2>&1; then
+        ok "$(grep -E '^Ran [0-9]+ tests' "$TMP/test_probe.log" | tail -1) (probe)"
+    else
+        bad "probe fixture tests (see $TMP/test_probe.log)"
+        tail -30 "$TMP/test_probe.log"
+    fi
+    echo "== report/redaction tests =="
+    if "$PY" "$KIT/tests/test_report.py" >"$TMP/test_report.log" 2>&1; then
+        ok "$(grep -E '^Ran [0-9]+ tests' "$TMP/test_report.log" | tail -1) (report)"
+    else
+        bad "report tests (see $TMP/test_report.log)"
+        tail -30 "$TMP/test_report.log"
+    fi
+    rm -rf "$KIT/lib/__pycache__" "$KIT/tests/__pycache__"
+fi
+
+echo "== run.sh --help =="
+if out=$(bash "$KIT/run.sh" --help 2>&1); then
+    if grep -q -- '--dry-run' <<<"$out" && grep -q -- '--model' <<<"$out"; then
+        ok "--help lists --dry-run and --model"
+    else
+        bad "--help is missing expected options"
+    fi
+    if grep -q 'Stages: 1 probe' <<<"$out"; then ok "--help lists the stages"; else
+        bad "--help does not list the stages"; fi
+else
+    bad "--help exited non-zero"
+fi
+
+echo "== run.sh --version =="
+if bash "$KIT/run.sh" --version 2>/dev/null | grep -q "^field kit "; then
+    ok "--version prints the kit version"
+else
+    bad "--version"
+fi
+
+echo "== dry run (must change nothing) =="
+if bash "$KIT/run.sh" --dry-run --skip-apt --out "$TMP/report" >"$TMP/dryrun.log" 2>&1; then
+    ok "dry run exited 0"
+else
+    bad "dry run exited non-zero"
+fi
+if [ -e "$TMP/report" ]; then bad "dry run created $TMP/report"; else
+    ok "dry run wrote no report directory"; fi
+if [ -e "$ROOT/build-kit/bin" ]; then
+    ok "dry run did not build (build-kit/bin untouched)"
+else
+    ok "dry run did not build (no build-kit/bin)"
+fi
+for needle in 'cmake -S' 'lscpu' 'snb_scan.py' 'test-quantize-fns' 'report.py' 'tar -czf'; do
+    if grep -qF -- "$needle" "$TMP/dryrun.log"; then ok "dry run prints '$needle'"; else
+        bad "dry run does not print '$needle'"; fi
+done
+if grep -qE '^LLAMA_API_KEY=[0-9a-f]{16,}' "$TMP/dryrun.log"; then
+    bad "dry run printed an API key"
+else
+    ok "dry run printed no API key"
+fi
+if grep -q 'DRY' "$TMP/dryrun.log"; then ok "dry run marks stages DRY"; else
+    bad "dry run does not mark stages"; fi
+
+echo "== invalid usage =="
+if bash "$KIT/run.sh" --bogus-option >/dev/null 2>&1; then
+    bad "--bogus-option was accepted"
+else
+    ok "--bogus-option rejected"
+fi
+if bash "$KIT/run.sh" --model /nonexistent/model.gguf >/dev/null 2>&1; then
+    bad "missing --model file was accepted"
+else
+    ok "missing --model file rejected"
+fi
+
+echo "== serve.sh without config =="
+if KIT_SERVER_ENV=$TMP/missing.env bash "$KIT/serve.sh" /nonexistent.gguf \
+        >"$TMP/serve.log" 2>&1; then
+    bad "serve.sh exited 0 without server.env"
+else
+    if grep -q 'missing' "$TMP/serve.log"; then ok "serve.sh reports the missing server.env"; else
+        bad "serve.sh error message unclear"; fi
+fi
+
+echo "== serve.sh argv =="
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/llama-server" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$@"
+EOS
+chmod +x "$TMP/bin/llama-server"
+: >"$TMP/model.gguf"
+cat >"$TMP/serve.env" <<EOS
+LLAMA_BIN=$TMP/bin/llama-server
+LLAMA_MODEL=$TMP/model.gguf
+LLAMA_HOST=127.0.0.1
+LLAMA_PORT=8080
+LLAMA_CTX=4096
+LLAMA_THREADS=4
+LLAMA_EXTRA_ARGS="-ctk q8_0 -ctv q8_0"
+LLAMA_API_KEY=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+EOS
+if KIT_SERVER_ENV=$TMP/serve.env bash "$KIT/serve.sh" >"$TMP/serve-argv.log" 2>&1; then
+    for needle in "--host 127.0.0.1" "--port 8080" "-c 4096" "-t 4" "-ctk q8_0" "-ctv q8_0" \
+                  "--api-key deadbeef"; do
+        if tr '\n' ' ' <"$TMP/serve-argv.log" | grep -qF -- "$needle"; then
+            ok "serve.sh passes '$needle'"
+        else
+            bad "serve.sh does not pass '$needle'"
+        fi
+    done
+    if [ "$(grep -cx -- '-ctk' "$TMP/serve-argv.log" || true)" = 1 ]; then
+        ok "serve.sh passes -ctk exactly once"
+    else
+        bad "serve.sh repeats -ctk"
+    fi
+else
+    bad "serve.sh with a valid config exited non-zero"
+fi
+
+echo "== shellcheck (optional) =="
+if command -v shellcheck >/dev/null 2>&1; then
+    if shellcheck -S warning "$KIT/run.sh" "$KIT/serve.sh" "$KIT/lib/common.sh" \
+            "$KIT/lib/probe_capture.sh" "$KIT/tests/run-tests.sh"; then
+        ok "shellcheck -S warning clean"
+    else
+        bad "shellcheck reported issues"
+    fi
+else
+    echo "skip  shellcheck not installed"
+fi
+
+echo
+if [ "$fails" -eq 0 ]; then
+    echo "kit tests: OK (logs in ${TMP#"$ROOT"/})"
+    exit 0
+fi
+echo "kit tests: $fails failure(s) (logs in ${TMP#"$ROOT"/})"
+exit 1

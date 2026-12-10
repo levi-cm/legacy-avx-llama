@@ -1,0 +1,3 @@
+PRETTY_NAME="Void Linux"
+VERSION_ID="2025-01-01"
+ID=void
