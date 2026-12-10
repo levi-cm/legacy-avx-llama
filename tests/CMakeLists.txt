@@ -449,6 +449,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
 
+# NUMA placement planner (task 010): pure logic, synthetic tensor lists, no model files
+llama_build_and_test(test-numa-plan.cpp LABEL "main behavior" LINK llama-numa-plan-core)
+
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
