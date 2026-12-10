@@ -153,6 +153,8 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
             n_rows = std::max(n_rows, (int64_t) hparams.ple_head_offsets[c] + hparams.ple_head_vocab_sizes[c]);
         }
         const std::string name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+        // never gamble on the table layout: a misread table only shows up as bad output (task 005)
+        ml.validate_engram_table(name);
         if (const auto * w = ml.get_weight(name.c_str())) {
             if (w->tensor->ne[1] < n_rows) {
                 throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the Engram heads (%" PRId64 ")",

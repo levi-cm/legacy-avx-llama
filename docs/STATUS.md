@@ -13,6 +13,30 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **014 merged (#9)**: bf16 on SNB, bit-exact — `ggml_vec_dot_bf16` AVX1 widen via `punpck{l,h}wd`
+  (no p0 uops besides vmulps; uiCA 28 → 14 cycles / 32 elements), AVX1 `ggml_cpu_bf16_to_fp32` /
+  `ggml_cpu_fp32_to_bf16` (RNE + NaN rules identical), SET_ROWS/CPY bf16 vectorized; BF16 SmolLM2 logits
+  byte-identical; test-backend-ops bf16 MUL_MAT 241/241, GET_ROWS, CPY, SET_ROWS green under SDE.
+- 2026-12-11 · **008 merged (#8)** (Opus lane): MXFP4 TG path for SNB — repack at load into 4-row
+  interleave (`GGML_REPACK_MXFP4_R4_SNB`, AVX1-without-AVX2 builds only, rows % 4 == 0, MUL_MAT + MUL_MAT_ID),
+  E8M0 scale kept as 1 byte (4.25 bpw, no traffic increase), GEMV for 1–4 columns (larger batches in chunks of 4).
+  uiCA SNB: 7.71 weights/cycle (1 col) vs old 3.52; p0 3.75 uops/32 weights; target needs 2.43 → 3.2× headroom.
+  Integer dots bit-identical; float reduction order differs (KLD ≤ 7.4e-5 on tiny qwen3moe/deepseek41 vs
+  `--no-repack`, full 003 KLD pending). New `tests/test-mxfp4-repack.cpp` (test-backend-ops never uses the repack
+  buffer). Accepted: scale bytes 0/1 (values < 2e-37) decode to 0. Orchestrator resolved a CMakeLists conflict
+  with #7 and re-ran test-mxfp4-repack 102/102, test-mxfp8, test-quantize-fns under SDE on the merged tree.
+- 2026-12-11 · **005 merged (#7)**: DSV4.1 Engram MXFP8 bug fixed. Root cause (real file header, range
+  request only): Unsloth's `…-engram-MXFP8.gguf` labels `per_layer_token_embd.weight` as F8_E4M3 (type 43) but
+  stores 33-byte MXFP8 blocks ([E8M0][32×E4M3]); being the only tensor in its shard, no bounds check fires and
+  get_rows reads 256-byte strides over 264-byte rows. Fix: `GGML_TYPE_MXFP8 = 44` (same id as open upstream
+  #33316; scalar dequant, GET_ROWS, gguf-py), loader re-types F8_E4M3 tensors whose stored size is exactly
+  33/32× (logged), `deepseek41` validates the Engram table (hard error on mismatch). Proof: test-mxfp8 bit-exact
+  vs Python reference under SDE; tiny gemma4 e2e KLD 0 / top-1 100 % vs unfixed KLD 1.06 / 84.6 %.
+- 2026-12-11 · **004 merged (#6)**: `docs/research/fp16-audit.md` + `simd-fp16-snb.h` (branch-free SNB fp16↔fp32,
+  bit-exact on all 2^16 / 2^32 inputs natively and under SDE; wired into `GGML_F32Cx8/Cx4_LOAD/STORE`,
+  `ggml_vec_dot_f16_f32`, new AVX1 `ggml_vec_mad_f16_f32`); logits byte-identical to baseline. 8 lanes =
+  10.3 cycles (uiCA) vs 4-cycle budget — kept exact (lossless default). **Key finding:** per-block fp16 scale
+  lookups in quantized vec_dot ≈ 13–18 % of DSV4.1 TG cycles → repack with fp32 scales (task 020 for Q8_0).
 - 2026-12-11 · **011 merged (#4)**: field kit v1 `kit/run.sh` (probe → deps → build → ISA scan → tests → tune →
   bench → server config → redacted `REPORT.md` + tarball), `kit/serve.sh`, owner README, 38 unit tests on 5
   machine fixtures; Athlon probe/report run with 0 key / 0 hostname leaks. **Review fixes:** API key moved
@@ -55,22 +79,26 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 001 gate-scripts | – | – | starting |
 | 002 costmodel | pi | #2 | **merged** |
 | 003 tiny-models-kld | – | – | starting |
-| 004 fp16-free-audit | – | – | starting |
-| 005 engram-mxfp8 | – | – | starting |
+| 004 fp16-free-audit | pi | #6 | **merged** |
+| 005 engram-mxfp8 | pi | #7 | **merged** |
 | 006 topology-autotune-skeleton | pi | #1 | **merged** |
 | 007 backend-ops-ref-gate | – | – | starting |
-| 008 mxfp4-tg-kernel (Opus) | – | – | starting |
+| 008 mxfp4-tg-kernel (Opus) | claude | #8 | **merged** |
 | 009 hier-barrier | – | – | starting |
 | 010 numa-placement-planner | – | – | starting |
 | 011 field-kit-v1 | pi | #4 | **merged** |
 | 012 op-inventory | pi | #3 | **merged** |
 | 013 server-defaults | pi | #5 | **merged** |
-| 014 bf16-snb-paths | – | – | starting |
+| 014 bf16-snb-paths | pi | #9 | **merged** |
 | 015 numa-exec (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
 | 016 indexer-fused | – | – | starting |
 | 017 avx1-tiny-ops | – | – | starting |
 | 018 src1-pack-reuse | – | – | starting |
 | 019 avx1-src1-quantizers | – | – | starting |
+| 020 q8_0-tg-kernel | – | – | starting |
+| 021 costmodel-v2 | – | – | starting |
+| 022 fused-moe-gate-up (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
+| 023 backend-ops-repack-mode | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
@@ -86,11 +114,25 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- MXFP4 (#8): `test-backend-ops` mode that places weights in the repack buffer (fits 007); dedicated MXFP4 PP kernel;
+  up/gate quantize the same input twice (018 covers); prefetch distance + HT on the target; NUMA placement of
+  repacked experts (015); activation scratch 5 B/value (≈ 18 MB at ubatch 512, K=7168).
+- **Scanner whitelist (MSVC):** baseline `ggml-cpu.dll` has `vpcmpeqb ymm`, `vpmovmskb ymm`, `vpmaskmovd ymm`,
+  `vpand ymm`, `tzcnt` at 0x1800D9290–0x1800D92F4 (dumpbin). Orchestrator checked: they sit behind
+  `mov eax,[__isa_enabled]; test al,20h; je` = MSVC STL vectorized-algorithm runtime dispatch
+  (`__isa_enabled & 1<<__ISA_AVAILABLE_AVX2`), never taken on SNB (SDE never trapped). Whitelist that
+  function in the dumpbin backend of snb_scan.py (task 001), like dr_flac's lzcnt on Linux. Not a target bug.
+- snb_scan.py: legal 128-bit forms (e.g. `vpmulld xmm`) flagged → 996 false hits on the generic repack object (lane 008).
+- Engram MXFP8: end-to-end proof on a tiny `deepseek41` with an MXFP8 Engram table once 003 lands (#7 used gemma4).
+- fp16 converter: exact fast path — movemask check "all 8 lanes normal" → 3.5-cycle normals path, else full path.
+- snb_scan.py reports 97 pre-existing heuristic hits on the baseline MSVC binaries (seen by lane 004) → triage in 001.
 - kit: `LLAMA_THREADS` = all CPUs incl. HT until the tune stage writes a profile; wire 001 gate / 006 tune /
   007 tbo / 003 tiny models into the kit when they land; `--allow-non-snb` dev flag (kit PR open question).
 - Lanes started before 2026-12-11 don't know `scripts/oracle-run.sh`; check their SDE usage in review.
 
 ### Open questions / needs
+- Opus (claudeAgent) lanes fail to start intermittently ("Claude Code process exited with code 2 before it
+  started": 015 1st try, 022 1st try); a retry has worked so far. If it persists, report to the planning thread.
 - D26 says the first model file is "~150 GB". DSV4.1 Flash with MXFP4 experts + Q8 rest is ≈ 298 GB weights
   + 203 GB Engram ≈ 501 GB (Unsloth Q8_K_XL backbone 508 GB); 150 GB matches **V4** Flash (284B). Asked the
   planning thread which file is meant. Planner handles both; no lane blocked.

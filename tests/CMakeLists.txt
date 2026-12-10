@@ -401,12 +401,28 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-mxfp4-repack.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-mxfp8.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-q8k-snb.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-bf16-snb.cpp     LABEL "main behavior backend"  LINK ggml)
+endif()
+
+# SNB fp16<->fp32 software conversion (AVX1, no F16C): exhaustive bit-exactness test.
+# Compiles ggml/src/ggml-cpu/simd-fp16-snb.h directly, so it needs AVX (and SSE4.1) enabled
+# for this target even when the rest of the build is scalar/SSE.
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64|x86_64h|i[3-6]86)")
+    llama_build_and_test(test-fp16-snb.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-fp16-snb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu)
+    if (MSVC)
+        target_compile_options(test-fp16-snb PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-fp16-snb PRIVATE -mavx)
+    endif()
 endif()
 
 # libmtmd
