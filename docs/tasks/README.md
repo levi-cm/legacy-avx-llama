@@ -55,7 +55,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | # | slug | wave | depends on | status |
 |---|---|---|---|---|
 | 001 | gate-scripts | A | – | open |
-| 002 | costmodel | A | – | open |
+| 002 | costmodel | A | – | merged #2 |
 | 003 | tiny-models-kld | A | – | open |
 | 004 | fp16-free-audit | A | – (gate 001 for merge) | open |
 | 005 | engram-mxfp8 | A | – | open |
@@ -68,6 +68,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 012 | op-inventory | B | (002/003 optional) | open |
 | 013 | server-defaults | B | – | open |
 | 014 | bf16-snb-paths | B | – | open |
+| 015 | numa-exec | B | (010 plan) — Opus lane | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
