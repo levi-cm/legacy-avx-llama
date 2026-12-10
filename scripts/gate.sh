@@ -77,8 +77,15 @@ STATUS="$OUT/status.tsv"   # step<TAB>result<TAB>seconds<TAB>note
 : > "$STATUS"
 
 STEP_TIMEOUT=${GATE_STEP_TIMEOUT:-900}
-TEST_TIMEOUT=${GATE_TEST_TIMEOUT:-300}
 BUILD_TIMEOUT=${GATE_BUILD_TIMEOUT:-3600}
+# qemu TCG on the weak Athlon is ~10-20x slower than native: give Linux tests room.
+if [ -n "${GATE_TEST_TIMEOUT:-}" ]; then
+    TEST_TIMEOUT=$GATE_TEST_TIMEOUT
+elif [ "$PLATFORM" = windows ]; then
+    TEST_TIMEOUT=300
+else
+    TEST_TIMEOUT=1200
+fi
 
 if [ -t 1 ]; then
     C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YEL=$'\033[33m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
@@ -147,6 +154,7 @@ else
         if command -v nice >/dev/null 2>&1; then NICE=(nice -n 19); fi
         GEN=""
         if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+        t0=$(date +%s%N)
         {
             "${NICE[@]}" cmake -S . -B "$BUILD_DIR" "${GEN[@]}" -DCMAKE_BUILD_TYPE=Release \
                 -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_SSE42=ON -DGGML_AVX2=OFF \
@@ -155,9 +163,9 @@ else
                 -DCMAKE_C_FLAGS=-march=sandybridge -DCMAKE_CXX_FLAGS=-march=sandybridge
             "${NICE[@]}" cmake --build "$BUILD_DIR" -j "$JOBS" --target "${TARGETS[@]}"
         } > "$OUT/01-build.log" 2>&1
-        BUILD_RC=$?
-        RC=$BUILD_RC
-        MS=0
+        RC=$?
+        t1=$(date +%s%N)
+        MS=$(( (t1 - t0) / 1000000 ))
     fi
     if [ "$RC" -eq 0 ]; then
         record build PASS "$MS" "--"
