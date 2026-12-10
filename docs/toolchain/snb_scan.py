@@ -506,8 +506,9 @@ PROBES = (
 
 ARCH_PROFILE_MSVC = {"avx": "/arch:AVX", "avx2": "/arch:AVX2", "fma": "/arch:AVX2",
                      "f16c": "/arch:AVX2", "bmi2": "/arch:AVX2"}
+# bextr is BMI1, pext/bzhi are BMI2 -> the bmi2 probe needs both on gcc/clang.
 ARCH_PROFILE_GCC = {"avx": ["-mavx"], "avx2": ["-mavx2"], "fma": ["-mavx", "-mfma"],
-                    "f16c": ["-mavx", "-mf16c"], "bmi2": ["-mavx", "-mbmi2"]}
+                    "f16c": ["-mavx", "-mf16c"], "bmi2": ["-mavx", "-mbmi", "-mbmi2"]}
 
 
 @dataclass
