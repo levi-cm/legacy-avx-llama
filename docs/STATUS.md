@@ -50,10 +50,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 012 op-inventory | – | – | starting |
 | 013 server-defaults | – | – | starting |
 | 014 bf16-snb-paths | – | – | starting |
+| 015 numa-exec (Opus) | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
-- Q8_0 TG kernel (after 008 lands the SNB repack framework), mbind loader + per-node replication
-  (consumes 010's plan), per-node expert execution, fused MoE up/gate, IQ4_NL/Q4_0 kernels.
+- Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
+  (after 015's design), fused MoE up/gate, IQ4_NL/Q4_0 kernels.
 
 ### Known facts / gotchas
 - `test-backend-ops` without `-b CPU` skips CPU and tests nothing. `-b CPU` compares against the CPU
