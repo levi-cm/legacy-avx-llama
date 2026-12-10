@@ -408,6 +408,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-bf16-snb.cpp     LABEL "main behavior backend"  LINK ggml)
 endif()
 
 # SNB fp16<->fp32 software conversion (AVX1, no F16C): exhaustive bit-exactness test.

@@ -3727,8 +3727,33 @@ void ggml_cpu_fp16_to_fp32(const ggml_fp16_t * x, float * y, int64_t n) {
     }
 }
 
+#if defined(__AVX__) && !defined(__AVX2__)
+// 4 fp32 -> 4 bf16, each in the low 16 bits of its dword, bit-identical to GGML_FP32_TO_BF16
+// (ggml_compute_fp32_to_bf16): round to nearest even, NaNs keep their payload and get the
+// quiet bit forced (no subnormal flush). 128-bit integer ops only -> no AVX2 needed.
+static inline __m128i ggml_fp32x4_to_bf16(__m128 v) {
+    const __m128i u    = _mm_castps_si128(v);
+    const __m128i lsb  = _mm_and_si128(_mm_srli_epi32(u, 16), _mm_set1_epi32(1));
+    const __m128i rnd  = _mm_srli_epi32(_mm_add_epi32(u, _mm_add_epi32(_mm_set1_epi32(0x7fff), lsb)), 16);
+    const __m128i nan  = _mm_or_si128(_mm_srli_epi32(u, 16), _mm_set1_epi32(64));
+    const __m128i mask = _mm_castps_si128(_mm_cmpunord_ps(v, _mm_setzero_ps()));
+
+    return _mm_or_si128(_mm_and_si128(mask, nan), _mm_andnot_si128(mask, rnd));
+}
+#endif
+
 void ggml_cpu_fp32_to_bf16(const float * x, ggml_bf16_t * y, int64_t n) {
     int64_t i = 0;
+#if defined(__AVX__) && !defined(__AVX2__)
+    for (; i + 7 < n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+
+        const __m128i lo = ggml_fp32x4_to_bf16(_mm256_castps256_ps128(v));
+        const __m128i hi = ggml_fp32x4_to_bf16(_mm256_extractf128_ps(v, 1));
+
+        _mm_storeu_si128((__m128i *) (y + i), _mm_packus_epi32(lo, hi));
+    }
+#endif
     for (; i < n; ++i) {
         y[i] = GGML_FP32_TO_BF16(x[i]);
     }
@@ -3763,6 +3788,15 @@ void ggml_cpu_bf16_to_fp32(const ggml_bf16_t * x, float * y, int64_t n) {
                                     _mm_loadu_si128(
                                         (const __m128i *)(x + i))),
                                 16)));
+    }
+#elif defined(__AVX__)
+    // bf16 -> fp32 is "bits << 16": punpck{l,h}wd against zero, one p15 uop each, no p0 uops
+    const __m128i z = _mm_setzero_si128();
+    for (; i + 7 < n; i += 8) {
+        const __m128i v = _mm_loadu_si128((const __m128i *) (x + i));
+
+        _mm_storeu_ps(y + i,     _mm_castsi128_ps(_mm_unpacklo_epi16(z, v)));
+        _mm_storeu_ps(y + i + 4, _mm_castsi128_ps(_mm_unpackhi_epi16(z, v)));
     }
 #elif defined(__riscv_v) && defined(__riscv_zvfbfmin)
     // calculate step size
