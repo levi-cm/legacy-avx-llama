@@ -13,6 +13,14 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **008 merged (#8)** (Opus lane): MXFP4 TG path for SNB — repack at load into 4-row
+  interleave (`GGML_REPACK_MXFP4_R4_SNB`, AVX1-without-AVX2 builds only, rows % 4 == 0, MUL_MAT + MUL_MAT_ID),
+  E8M0 scale kept as 1 byte (4.25 bpw, no traffic increase), GEMV for 1–4 columns (larger batches in chunks of 4).
+  uiCA SNB: 7.71 weights/cycle (1 col) vs old 3.52; p0 3.75 uops/32 weights; target needs 2.43 → 3.2× headroom.
+  Integer dots bit-identical; float reduction order differs (KLD ≤ 7.4e-5 on tiny qwen3moe/deepseek41 vs
+  `--no-repack`, full 003 KLD pending). New `tests/test-mxfp4-repack.cpp` (test-backend-ops never uses the repack
+  buffer). Accepted: scale bytes 0/1 (values < 2e-37) decode to 0. Orchestrator resolved a CMakeLists conflict
+  with #7 and re-ran test-mxfp4-repack 102/102, test-mxfp8, test-quantize-fns under SDE on the merged tree.
 - 2026-12-11 · **005 merged (#7)**: DSV4.1 Engram MXFP8 bug fixed. Root cause (real file header, range
   request only): Unsloth's `…-engram-MXFP8.gguf` labels `per_layer_token_embd.weight` as F8_E4M3 (type 43) but
   stores 33-byte MXFP8 blocks ([E8M0][32×E4M3]); being the only tensor in its shard, no bounds check fires and
@@ -71,7 +79,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 005 engram-mxfp8 | pi | #7 | **merged** |
 | 006 topology-autotune-skeleton | pi | #1 | **merged** |
 | 007 backend-ops-ref-gate | – | – | starting |
-| 008 mxfp4-tg-kernel (Opus) | – | – | starting |
+| 008 mxfp4-tg-kernel (Opus) | claude | #8 | **merged** |
 | 009 hier-barrier | – | – | starting |
 | 010 numa-placement-planner | – | – | starting |
 | 011 field-kit-v1 | pi | #4 | **merged** |
@@ -100,6 +108,15 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- MXFP4 (#8): `test-backend-ops` mode that places weights in the repack buffer (fits 007); dedicated MXFP4 PP kernel;
+  up/gate quantize the same input twice (018 covers); prefetch distance + HT on the target; NUMA placement of
+  repacked experts (015); activation scratch 5 B/value (≈ 18 MB at ubatch 512, K=7168).
+- **Scanner whitelist (MSVC):** baseline `ggml-cpu.dll` has `vpcmpeqb ymm`, `vpmovmskb ymm`, `vpmaskmovd ymm`,
+  `vpand ymm`, `tzcnt` at 0x1800D9290–0x1800D92F4 (dumpbin). Orchestrator checked: they sit behind
+  `mov eax,[__isa_enabled]; test al,20h; je` = MSVC STL vectorized-algorithm runtime dispatch
+  (`__isa_enabled & 1<<__ISA_AVAILABLE_AVX2`), never taken on SNB (SDE never trapped). Whitelist that
+  function in the dumpbin backend of snb_scan.py (task 001), like dr_flac's lzcnt on Linux. Not a target bug.
+- snb_scan.py: legal 128-bit forms (e.g. `vpmulld xmm`) flagged → 996 false hits on the generic repack object (lane 008).
 - Engram MXFP8: end-to-end proof on a tiny `deepseek41` with an MXFP8 Engram table once 003 lands (#7 used gemma4).
 - fp16 converter: exact fast path — movemask check "all 8 lanes normal" → 3.5-cycle normals path, else full path.
 - snb_scan.py reports 97 pre-existing heuristic hits on the baseline MSVC binaries (seen by lane 004) → triage in 001.
