@@ -1,0 +1,71 @@
+{
+  "_doc": "Target-machine constants for tools/costmodel.py. Every value has a source (see 'sources'). Numbers come from docs/research/target-hardware.md ('Numbers the plan should use') unless marked otherwise. Do NOT put dev-hardware timings here: D30 says target speed comes only from these roofline numbers + uiCA/llvm-mca.",
+  "machine": {
+    "name": "4 x Xeon E5-4650 (Sandy Bridge-EP), 4 NUMA nodes, DDR3-1333",
+    "nodes": 4,
+    "cores_per_socket": 8,
+    "threads_per_socket": 16,
+    "clock_ghz_all_core": 2.9,
+    "clock_ghz_base": 2.7,
+    "sources": "docs/research/target-hardware.md S18 (turbo bins 2/2/3/3/3/5/6/6 -> all-core 2.9 GHz), S3"
+  },
+  "memory": {
+    "bw_theoretical_total_gbps": 170.7,
+    "bw_theoretical_per_socket_gbps": 42.7,
+    "bw_local_per_socket_gbps": 30.0,
+    "bw_total_gbps": 120.0,
+    "stream_triad_measured_gbps": 94.8,
+    "single_core_read_gbps": 10.0,
+    "sources": {
+      "theoretical": "4 ch x 8 B x 1333 MT/s = 42.7 GB/s/socket, 170.7 GB/s total (docs/research/target-hardware.md 2.1)",
+      "realistic": "read-only weight streaming ~28-31 GB/s/socket, ~115-125 GB/s total = 70% of theoretical (target-hardware.md 2.2, S5 + inference)",
+      "stream_triad": "one measured 4x E5-4650 / 32 DIMM / 1333 box: 94.8 GB/s (S5)"
+    }
+  },
+  "remote": {
+    "bw_8thread_one_hop_gbps": 4.4,
+    "bw_8thread_two_hop_gbps": 3.8,
+    "bw_all_cores_serving_one_node_gbps": 12.5,
+    "qpi_raw_per_link_gbps_per_direction": 16.0,
+    "qpi_payload_per_link_gbps_per_direction": 14.0,
+    "latency_local_ns": 90,
+    "latency_hop1_ns": 140,
+    "latency_hop2_ns": 190,
+    "sources": {
+      "bw_8thread": "STREAM, 8 threads on socket 0 reading socket 1 (target-hardware.md 0., S5)",
+      "bw_all_cores_serving": "'all 32 cores hammering one node ~= 12-13 GB/s' (target-hardware.md 1., S5) -> used as per-source serving limit",
+      "qpi": "2 x 8.0 GT/s per socket = 16 GB/s/dir/link raw, ~14 GB/s/dir payload after flit overhead (target-hardware.md 1., S6 + inference)",
+      "latency": "local 81.5 ns on 2S E5-2670 DDR3-1600 -> ~90 ns target; remote 1-hop 134 ns -> 140; 2-hop inferred 190 (S13)"
+    }
+  },
+  "sync": {
+    "barrier_us": 1.25,
+    "line_handoff_hop1_ns": 140,
+    "sources": "hierarchical barrier over 32-64 threads on 4 sockets ~1-1.5 us (target-hardware.md 1., inferred)"
+  },
+  "compute": {
+    "fp32_gflops_per_socket": 371.0,
+    "fp32_gflops_total": 1484.0,
+    "fp32_macs_per_socket": 185.5,
+    "int8_gmacs_per_socket_peak": 371.0,
+    "int8_gmacs_per_socket_realistic": 186.0,
+    "int8_gmacs_total_peak": 1484.0,
+    "int8_gmacs_total_realistic": 744.0,
+    "p0_uops_per_cycle_per_socket": 8,
+    "sources": {
+      "fp32": "16 FLOP/clk/core x 8 cores x 2.9 GHz = 371 GFLOPS/socket; 4 sockets = 1.48 TFLOP/s (target-hardware.md 4.)",
+      "int8": "16 MAC/clk/core pmaddubsw peak = 371 GMAC/s/socket; realistic with pmaddwd sharing p0 ~186 GMAC/s/socket (target-hardware.md 4.)"
+    }
+  },
+  "ram": {
+    "total_gb": 1024.0,
+    "usable_frac": 0.95,
+    "per_node_gb": 256.0,
+    "sources": "D20: box ~95% dedicated to AI; 32 x 32 GB LRDIMM, 256 GB/node (target-hardware.md 2.1)"
+  },
+  "defaults": {
+    "pp_batch": 512,
+    "ctx": 131072,
+    "kv_policy_note": "D8: KV cache Q8 is the only allowed lossy default; native profiles model the shipped dtype."
+  }
+}
