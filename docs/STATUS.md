@@ -13,6 +13,20 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-10 · **002 merged (#2)**: `tools/costmodel.py` (+ `tools/costmodel/target.json`, configs). Selftest 53/53
+  vs models.md. Target TG ceilings (120 GB/s, batch 1, sparse KV):
+
+  | model | profile | GB/token | ideal | replicate | shard | naive | RAM 1× |
+  |---|---|---:|---:|---:|---:|---:|---:|
+  | DSV4.1 | native | 13.02 | 9.21 | 9.14 | 7.25 | 5.11 | 501 GB |
+  | DSV4.1 | d26 | 12.82 | 9.35 | 9.28 | 7.34 | 5.19 | 501 GB |
+  | DSV4.1 | q4k | 9.49 | 12.62 | 12.49 | 9.08 | 7.01 | 515 GB |
+  | GLM-5.3 | q8 | 42.93 | 2.79 | 2.77 | 2.04 | 1.55 | 791 GB |
+  | GLM-5.3 | q4k | 23.08 | 5.10 | 5.05 | 3.74 | 2.83 | 420 GB |
+
+  PP ceiling (batch 512, int8 realistic): DSV4.1 ≈ 40 t/s, GLM ≈ 14 t/s. No profile fits ×4 replication
+  → PLAN §2.1 corrected. Doc fixes found: gate biases are [384] vectors (models.md §1.2/1.3 shape text),
+  index-K scan is 18.9 MB/token at 128K over all 8 sources (not 4.4 MB).
 - 2026-12-10 · **006 merged (#1)**: `llama-snb-tune` (tools/snb-tune): sysfs topology, BW/latency/barrier
   microbenches, profile schema v1 (`tools/snb-tune/PROFILE.md`), 4-node + 1-node sysfs fixtures, ctest
   `snb-tune-profile`. SDE `-snb` + QEMU SandyBridge exit 0. Target `--quick` estimate ≈ 13–15 s, 352 MiB/node.
@@ -23,7 +37,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | task | lane | PR | state |
 |---|---|---|---|
 | 001 gate-scripts | – | – | starting |
-| 002 costmodel | – | – | starting |
+| 002 costmodel | pi | #2 | **merged** |
 | 003 tiny-models-kld | – | – | starting |
 | 004 fp16-free-audit | – | – | starting |
 | 005 engram-mxfp8 | – | – | starting |
@@ -51,6 +65,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Open questions / needs
+- D26 says the first model file is "~150 GB". DSV4.1 Flash with MXFP4 experts + Q8 rest is ≈ 298 GB weights
+  + 203 GB Engram ≈ 501 GB (Unsloth Q8_K_XL backbone 508 GB); 150 GB matches **V4** Flash (284B). Asked the
+  planning thread which file is meant. Planner handles both; no lane blocked.
 - PBJLEUE WSL has only other projects' distros (asg-build, sweep-build, cliproxy-test; Debian 12, 4 cores,
   5 GB). No dedicated distro for this repo. Fake-NUMA (`numa=fake=4`) also needs a custom WSL kernel
   cmdline. Until decided, NUMA logic is tested with sysfs fixtures + QEMU on the Athlon.
