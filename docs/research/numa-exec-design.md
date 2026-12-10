@@ -95,7 +95,8 @@ Cost per token (DSV4.1, 40 layers):
 ### 3.1 How it works (this PR)
 
 * `ggml_numa_init(GGML_NUMA_STRATEGY_REPLICATE)` (`--numa replicate`) registers an extra CPU buffer
-  type `CPU_NUMA_REPL` in front of the other extra buffer types (`numa-repl.cpp`, branch). Its
+  type `CPU_NUMA_REPL` after the other extra buffer types (`numa-repl.cpp`, branch), so llama's
+  buffer-type list tries repack first and replicas only take plain-layout weights. Its
   buffers hold one **byte-identical replica per node**; `tensor->data` points into replica 0; every
   write (`set/memset/cpy_tensor`, `clear`) goes to all replicas; `is_host = false`, so the model loader
   writes through `set_tensor` (mmap and no-mmap paths, `llama-model-loader.cpp:1918`, `:2008`).
@@ -122,7 +123,7 @@ Cost per token (DSV4.1, 40 layers):
 |---|---|
 | invasiveness in mul_mat/mul_mat_id work split | none for replicas (any thread may compute any row, it reads its own copy); 10 read sites switched to `ggml_cpu_src_data`. Node-partitioned experts (M2) need a node-aware static split — §5 |
 | barrier count | unchanged (no added sync); still ≈ 4 005 cross-socket barriers/token — task 009 (hierarchical) and the fusion list of op-inventory §8 are the levers |
-| repack extra buffer (task 008) | on SNB the repack buffer is inactive today (Q4_0 8x8 etc. need AVX2, `repack.cpp:4980`). `CPU_NUMA_REPL` sits in front of it, so a replicated weight is never repacked. When 008 adds SNB layouts, replicas must hold the repacked layout (replica wrapper around any CPU extra buffer: repack once, copy N times) — follow-up |
+| repack extra buffer (task 008) | 008 (merged, #8) repacks MXFP4 weights to R4 on SNB; the other repack layouts still need AVX2. `CPU_NUMA_REPL` is registered *after* repack, so a weight repack accepts (MXFP4: the D26 routed experts) stays x1 in the repacked layout and only plain-layout weights (Q8_0 dense at D26) are replicated. Replicas of repacked layouts (repack once, copy N times) — follow-up |
 | `--numa` first-touch | replicas are bound by mbind, so the loader thread's node does not matter for them; x1 tensors (experts, Engram) still follow the process policy → run with `numactl --interleave=all` until an explicit interleave buffer exists (follow-up) |
 | DSV4.1 ops / KV cache | all ops run unchanged (same graph); other ops reading a replicated weight see replica 0 (correct, possibly remote; only norm/mHC-sized tensors). KV cache stays where first-touch puts it (26 MB/token on the sparse path; matters at dense fallback 3.8 GB/token) — follow-up |
 
