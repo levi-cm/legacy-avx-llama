@@ -70,7 +70,8 @@ Exit 0 only when build, scan and every test pass. On Windows the static scan is 
 AVX2 parts of the STL from `msvcprt.lib`, so scan hits cannot be zero by construction — the
 SDE run decides. Use `--strict-scan` to fail on them anyway. On Linux hits fail the gate.
 
-Runtime: ~6 min on PCAlina (3.5 min build, ~100 s gate), ~30 min on the Athlon (build included).
+Runtime: ~6 min on PCAlina (most of it CMake+Ninja rebuild, the gate itself is ~1 min),
+~13 min on the Athlon (2 min build, the qemu run of `test-quantize-fns` is ~10 min there).
 The scanner alone: `python docs/toolchain/snb_scan.py --self-test` (denylist regression probes)
 and `python docs/toolchain/snb_scan.py bin/*.exe`.
 

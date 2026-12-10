@@ -205,10 +205,9 @@ class ObjdumpBackend(Disassembler):
     name = "objdump"
 
     def __init__(self, exe: Optional[str] = None, llvm: bool = False):
-        self.exe = exe or shutil.which("objdump")
         self.llvm = llvm
-        if llvm:
-            self.name = "llvm-objdump"
+        self.name = "llvm-objdump" if llvm else "objdump"
+        self.exe = exe or shutil.which(self.name)
 
     def available(self) -> bool:
         return bool(self.exe)
