@@ -1,0 +1,45 @@
+{
+  "_doc": "Per-token barrier/sync budget for tools/costmodel.py (task 021). Barrier COUNTS come from docs/research/op-inventory.md (task 012) - they are mainline ggml-cpu's `ggml_barrier` calls with one threadpool spanning all 4 sockets. Barrier COSTS come from docs/research/target-hardware.md 'Cache-line ping-pong / barriers' + target.json 'sync'. Every entry carries its source; anything not directly in a doc is marked 'assumed'.",
+  "counts": {
+    "dsv41": {
+      "node_barriers": 3415,
+      "pack_barriers": 588,
+      "split_end_barriers": 1,
+      "layers": 40,
+      "src": "docs/research/op-inventory.md §7 table rows (1) node barriers 3 415, (2) pack barriers 588, (3) split end 1 -> total 4 005 (§0 headline row 'barriers per token, 32 threads')",
+      "pack_barriers_after_reuse": 200,
+      "pack_barriers_after_reuse_derivation": "op-inventory §5 groups the 588 packs (14.7/layer) by activation owner: after attn_norm (wq_a + wkv + compressor + indexer), after ffn_norm (gate_inp/up/gate_exps + shexp), MoE down input, q_nope->wk_b, attn-out->wo_a = 5 distinct src1 tensors/layer x 40 layers. Assumed: one pack (and one pack barrier) per distinct activation, i.e. task 018's 'shared src1 pack'. Estimate, not measured."
+    },
+    "glm53": {
+      "node_barriers": 4057,
+      "pack_barriers": 1062,
+      "split_end_barriers": 1,
+      "layers": 78,
+      "src": "docs/research/op-inventory.md §7 table rows (1) 4 057, (2) 1 062, (3) 1 -> total 5 123 (§0)",
+      "pack_barriers_after_reuse": 546,
+      "pack_barriers_after_reuse_derivation": "op-inventory §5: attn_norm (indexer_k + q_a), qr (q_b), kv_a_norm, ffn_norm (gate_inp/up_exps/gate_exps/shexp x2), MoE down, fattn_mla input, wo input = 7 distinct src1 tensors/layer x 78 layers. Estimate, not measured."
+    }
+  },
+  "cost": {
+    "flat": {
+      "formula": "threads x line_handoff_ns",
+      "line_handoff_ns": 140,
+      "src": "docs/research/op-inventory.md §7 'Flat-barrier cost = N arrivals x ~150 ns serialized cross-socket line transfers'; docs/research/target-hardware.md §1 '1 contended line handoff ~50 ns in-socket, ~130-150 ns 1-hop, ~200 ns 2-hop'; target.json sync.line_handoff_hop1_ns = 140. Cross-check in op-inventory §7: 32 thr ~5 us, 64 thr ~10 us (this model: 4.5 / 9.0 us).",
+      "threads_default": 32,
+      "threads_options": [16, 32, 64]
+    },
+    "hier": {
+      "us": 1.25,
+      "src": "target.json sync.barrier_us = 1.25; docs/research/target-hardware.md §1 'Hierarchical (per-socket counter -> 4 socket leaders -> release flag per socket) ~1-1.5 us'; op-inventory §7 row 'hierarchical barrier ~1.25 us (task 009)'"
+    }
+  },
+  "options": {
+    "tiny_node_fusion_divisor": 3,
+    "tiny_node_fusion_src": "docs/research/op-inventory.md §7 row 'hierarchical + tiny-node fusion (/3 nodes)' = 1.7 ms (DSV4.1) / 2.1 ms (GLM): the table applies the /3 to the whole per-token barrier count (4 005 / 3 = 1 335 x 1.25 us = 1.67 ms). Same convention here. The /3 itself is op-inventory §8.1 item 1 (mHC block fusion, -920 barriers = 27 % of DSV4.1's nodes) plus items 2-3; assumed to survive review."
+  },
+  "not_modelled": [
+    "Load imbalance at each barrier (the slowest thread sets the pace) - op-inventory §7 says this 'adds to all rows' but gives no number.",
+    "Barrier cost of a per-node worker-group design (task 015): op-inventory §7 says a NUMA design replaces the 4 000 node barriers with <= 40 / 78 cross-node reduces per token; only the flat-mainline and hierarchical-4-socket pools are modelled here.",
+    "Futex/syscall fallbacks: the model assumes spin-wait barriers (target-hardware.md §5 'Sync: hierarchical barrier ... spin-wait, no futex sleep')."
+  ]
+}
