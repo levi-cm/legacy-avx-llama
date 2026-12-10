@@ -61,7 +61,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 001 | gate-scripts | A | – | open |
 | 002 | costmodel | A | – | merged #2 |
 | 003 | tiny-models-kld | A | – | open (tiny models already in `.dev/models/tiny/`) |
-| 004 | fp16-free-audit | A | – (gate 001 for merge) | open |
+| 004 | fp16-free-audit | A | – | merged #6 |
 | 005 | engram-mxfp8 | A | – | open |
 | 006 | topology-autotune-skeleton | A | – | merged #1 |
 | 007 | backend-ops-ref-gate | A+ | (001 for wiring) | open |
@@ -77,6 +77,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 017 | avx1-tiny-ops | B | (012 findings) | open |
 | 018 | src1-pack-reuse | B | (012 findings) | open |
 | 019 | avx1-src1-quantizers | B | (012 findings) | open |
+| 020 | q8_0-tg-kernel | B | (008 repack framework; coordinate) | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
