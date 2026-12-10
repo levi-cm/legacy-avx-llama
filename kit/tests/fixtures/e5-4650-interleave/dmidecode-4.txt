@@ -1,0 +1,75 @@
+Handle 0x0040, DMI type 4, 42 bytes
+	Processor Information
+		Socket Designation: CPU01
+		Type: Central Processor
+		Family: Xeon
+		Manufacturer: Intel(R) Corporation
+		ID: E5 06 02 00 FF FB EB BF
+		Signature: Type 0, Family 6, Model 45, Stepping 7
+		Version: Intel(R) Xeon(R) CPU E5-4650 0 @ 2.70GHz
+		Voltage: 1.3 V
+		External Clock: 100 MHz
+		Max Speed: 4000 MHz
+		Current Speed: 2700 MHz
+		Status: Populated, Enabled
+		Core Count: 8
+		Core Enabled: 8
+		Thread Count: 16
+		Characteristics: 64-bit capable
+
+Handle 0x0041, DMI type 4, 42 bytes
+	Processor Information
+		Socket Designation: CPU02
+		Type: Central Processor
+		Family: Xeon
+		Manufacturer: Intel(R) Corporation
+		ID: E5 06 02 00 FF FB EB BF
+		Signature: Type 0, Family 6, Model 45, Stepping 7
+		Version: Intel(R) Xeon(R) CPU E5-4650 0 @ 2.70GHz
+		Voltage: 1.3 V
+		External Clock: 100 MHz
+		Max Speed: 4000 MHz
+		Current Speed: 2700 MHz
+		Status: Populated, Enabled
+		Core Count: 8
+		Core Enabled: 8
+		Thread Count: 16
+		Characteristics: 64-bit capable
+
+Handle 0x0042, DMI type 4, 42 bytes
+	Processor Information
+		Socket Designation: CPU03
+		Type: Central Processor
+		Family: Xeon
+		Manufacturer: Intel(R) Corporation
+		ID: E5 06 02 00 FF FB EB BF
+		Signature: Type 0, Family 6, Model 45, Stepping 7
+		Version: Intel(R) Xeon(R) CPU E5-4650 0 @ 2.70GHz
+		Voltage: 1.3 V
+		External Clock: 100 MHz
+		Max Speed: 4000 MHz
+		Current Speed: 2700 MHz
+		Status: Populated, Enabled
+		Core Count: 8
+		Core Enabled: 8
+		Thread Count: 16
+		Characteristics: 64-bit capable
+
+Handle 0x0043, DMI type 4, 42 bytes
+	Processor Information
+		Socket Designation: CPU04
+		Type: Central Processor
+		Family: Xeon
+		Manufacturer: Intel(R) Corporation
+		ID: E5 06 02 00 FF FB EB BF
+		Signature: Type 0, Family 6, Model 45, Stepping 7
+		Version: Intel(R) Xeon(R) CPU E5-4650 0 @ 2.70GHz
+		Voltage: 1.3 V
+		External Clock: 100 MHz
+		Max Speed: 4000 MHz
+		Current Speed: 2700 MHz
+		Status: Populated, Enabled
+		Core Count: 8
+		Core Enabled: 8
+		Thread Count: 16
+		Characteristics: 64-bit capable

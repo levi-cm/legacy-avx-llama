@@ -1,0 +1,2 @@
+numactl-H.txt 127
+numastat.txt 127

@@ -1,0 +1,191 @@
+Handle 0x0010, DMI type 17, 34 bytes
+	Memory Device
+		Array Handle: 0x0034
+		Error Information Handle: Not Provided
+		Total Width: 72 bits
+		Data Width: 64 bits
+		Size: 16 GB
+		Form Factor: DIMM
+		Set: None
+		Locator: DIMM_A1
+		Bank Locator: Not Specified
+		Type: DDR3
+		Type Detail: Synchronous Registered (Buffered)
+		Speed: 1333 MT/s
+		Manufacturer: 0x2C00
+		Serial Number: 00000000
+		Asset Tag: Not Specified
+		Part Number: 36JSF4G72PZ-1G4E1
+		Rank: 4
+		Configured Clock Speed: 1333 MT/s
+		Minimum Voltage: 1.5 V
+		Maximum Voltage: 1.5 V
+		Configured Voltage: 1.5 V
+
+Handle 0x0011, DMI type 17, 34 bytes
+	Memory Device
+		Array Handle: 0x0034
+		Error Information Handle: Not Provided
+		Total Width: 72 bits
+		Data Width: 64 bits
+		Size: 16 GB
+		Form Factor: DIMM
+		Set: None
+		Locator: DIMM_B1
+		Bank Locator: Not Specified
+		Type: DDR3
+		Type Detail: Synchronous Registered (Buffered)
+		Speed: 1333 MT/s
+		Manufacturer: 0x2C00
+		Serial Number: 00000000
+		Asset Tag: Not Specified
+		Part Number: 36JSF4G72PZ-1G4E1
+		Rank: 4
+		Configured Clock Speed: 1333 MT/s
+		Minimum Voltage: 1.5 V
+		Maximum Voltage: 1.5 V
+		Configured Voltage: 1.5 V
+
+Handle 0x0012, DMI type 17, 34 bytes
+	Memory Device
+		Array Handle: 0x0034
+		Error Information Handle: Not Provided
+		Total Width: 72 bits
+		Data Width: 64 bits
+		Size: 16 GB
+		Form Factor: DIMM
+		Set: None
+		Locator: DIMM_C1
+		Bank Locator: Not Specified
+		Type: DDR3
+		Type Detail: Synchronous Registered (Buffered)
+		Speed: 1333 MT/s
+		Manufacturer: 0x2C00
+		Serial Number: 00000000
+		Asset Tag: Not Specified
+		Part Number: 36JSF4G72PZ-1G4E1
+		Rank: 4
+		Configured Clock Speed: 1333 MT/s
+		Minimum Voltage: 1.5 V
+		Maximum Voltage: 1.5 V
+		Configured Voltage: 1.5 V
+
+Handle 0x0013, DMI type 17, 34 bytes
+	Memory Device
+		Array Handle: 0x0034
+		Error Information Handle: Not Provided
+		Total Width: 72 bits
+		Data Width: 64 bits
+		Size: 16 GB
+		Form Factor: DIMM
+		Set: None
+		Locator: DIMM_D1
+		Bank Locator: Not Specified
+		Type: DDR3
+		Type Detail: Synchronous Registered (Buffered)
+		Speed: 1333 MT/s
+		Manufacturer: 0x2C00
+		Serial Number: 00000000
+		Asset Tag: Not Specified
+		Part Number: 36JSF4G72PZ-1G4E1
+		Rank: 4
+		Configured Clock Speed: 1333 MT/s
+		Minimum Voltage: 1.5 V
+		Maximum Voltage: 1.5 V
+		Configured Voltage: 1.5 V
+
+Handle 0x0014, DMI type 17, 34 bytes
+	Memory Device
+		Array Handle: 0x0034
+		Error Information Handle: Not Provided
+		Total Width: 72 bits
+		Data Width: 64 bits
+		Size: 16 GB
+		Form Factor: DIMM
+		Set: None
+		Locator: DIMM_E1
+		Bank Locator: Not Specified
+		Type: DDR3
+		Type Detail: Synchronous Registered (Buffered)
+		Speed: 1333 MT/s
+		Manufacturer: 0x2C00
+		Serial Number: 00000000
+		Asset Tag: Not Specified
+		Part Number: 36JSF4G72PZ-1G4E1
+		Rank: 4
+		Configured Clock Speed: 1333 MT/s
+		Minimum Voltage: 1.5 V
+		Maximum Voltage: 1.5 V
+		Configured Voltage: 1.5 V
+
+Handle 0x0015, DMI type 17, 34 bytes
+	Memory Device
+		Array Handle: 0x0034
+		Error Information Handle: Not Provided
+		Total Width: 72 bits
+		Data Width: 64 bits
+		Size: 16 GB
+		Form Factor: DIMM
+		Set: None
+		Locator: DIMM_F1
+		Bank Locator: Not Specified
+		Type: DDR3
+		Type Detail: Synchronous Registered (Buffered)
+		Speed: 1333 MT/s
+		Manufacturer: 0x2C00
+		Serial Number: 00000000
+		Asset Tag: Not Specified
+		Part Number: 36JSF4G72PZ-1G4E1
+		Rank: 4
+		Configured Clock Speed: 1333 MT/s
+		Minimum Voltage: 1.5 V
+		Maximum Voltage: 1.5 V
+		Configured Voltage: 1.5 V
+
+Handle 0x0016, DMI type 17, 34 bytes
+	Memory Device
+		Array Handle: 0x0034
+		Error Information Handle: Not Provided
+		Total Width: 72 bits
+		Data Width: 64 bits
+		Size: 16 GB
+		Form Factor: DIMM
+		Set: None
+		Locator: DIMM_G1
+		Bank Locator: Not Specified
+		Type: DDR3
+		Type Detail: Synchronous Registered (Buffered)
+		Speed: 1333 MT/s
+		Manufacturer: 0x2C00
+		Serial Number: 00000000
+		Asset Tag: Not Specified
+		Part Number: 36JSF4G72PZ-1G4E1
+		Rank: 4
+		Configured Clock Speed: 1333 MT/s
+		Minimum Voltage: 1.5 V
+		Maximum Voltage: 1.5 V
+		Configured Voltage: 1.5 V
+
+Handle 0x0017, DMI type 17, 34 bytes
+	Memory Device
+		Array Handle: 0x0034
+		Error Information Handle: Not Provided
+		Total Width: 72 bits
+		Data Width: 64 bits
+		Size: 16 GB
+		Form Factor: DIMM
+		Set: None
+		Locator: DIMM_H1
+		Bank Locator: Not Specified
+		Type: DDR3
+		Type Detail: Synchronous Registered (Buffered)
+		Speed: 1333 MT/s
+		Manufacturer: 0x2C00
+		Serial Number: 00000000
+		Asset Tag: Not Specified
+		Part Number: 36JSF4G72PZ-1G4E1
+		Rank: 4
+		Configured Clock Speed: 1333 MT/s
+		Minimum Voltage: 1.5 V
+		Maximum Voltage: 1.5 V
+		Configured Voltage: 1.5 V

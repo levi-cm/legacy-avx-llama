@@ -1,0 +1,6 @@
+/sys/module/intel_idle/parameters/max_cstate=4
+state0 name=POLL latency=0 disable=0
+state1 name=C1 latency=1 disable=0
+state2 name=C1E latency=10 disable=1
+state3 name=C3 latency=40 disable=1
+state4 name=C6 latency=85 disable=1
