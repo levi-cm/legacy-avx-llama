@@ -14,5 +14,13 @@
 - Cherry-pick method (no shared history): `git -C <mainline clone> format-patch -1 <sha>` →
   `git am -3 --directory=` as needed → resolve → note the upstream sha in the commit message
   (`upstream: <sha>`).
-- Known upstream issue to watch: DeepSeek V4.1 Flash external Engram tables in MXFP8 are
-  misread as F8_E4M3 since b12233 (see docs/research/models.md). Verify/fix before M1.
+- **Fixed here (was: known upstream issue).** DeepSeek-V4.1-Flash external Engram tables in MXFP8 were
+  misread as plain F8_E4M3 (models.md §1.6). The Unsloth file stores 33 bytes per 32 values (1 E8M0
+  scale + 32 OCP E4M3) but labels the tensor `GGML_TYPE_F8_E4M3` (43), and it is the only tensor in its
+  file, so no GGUF offset/size check fires. Task 005 added `GGML_TYPE_MXFP8` (id 44, block = 1 E8M0 +
+  32 E4M3, GET_ROWS only) plus a loader check that re-labels a table whose stored size is exactly 33
+  bytes per 32 values. Upstream has the same type id and layout in **ggml-org/llama.cpp#33316**
+  ("Support mxfp8 pass-through", open, not merged as of 2026-12-10), so this is not a cherry-pick:
+  when it lands, compare the type id, block layout and `GGUF_QUANT_SIZES` and drop our copy if they
+  match. Note the loader-side detection (the mislabeled file) is ours; #33316 only makes *newly
+  converted* files carry type 44.
