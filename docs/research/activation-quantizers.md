@@ -138,4 +138,6 @@ see Follow-ups.
    `vpmaskmovd ymm`, `vpand ymm`, `vpmovmskb ymm` ×2 — identical counts before and after this PR);
    they would `#UD` on SNB if ever executed. Needs its own investigation.
 5. `docs/toolchain/snb_scan.py` flags `andnps` (SSE1, legal) because of the `andn` BMI1 prefix, and
-   flags VEX.128 `vpmulld`/`vpcmpeqb` (AVX1-legal) — the denylist could check operand width.
+   flags VEX.128 `vpmulld`/`vpcmpeqb` (AVX1-legal) — the denylist could check operand width. Today
+   `main`'s `ggml-cpu.dll` reports 97 hits and this branch 98: the single extra one is the AVX1
+   `vpcmpeqb xmm` of the q8_K saturation guard, which SDE `-snb` executes without faulting.
