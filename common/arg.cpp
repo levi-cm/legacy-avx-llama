@@ -14,6 +14,7 @@
 #include "preset.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -265,6 +266,21 @@ static std::string clean_file_name(const std::string & fname) {
     string_replace_all(clean_fname, "\\", "_");
     string_replace_all(clean_fname, "/", "_");
     return clean_fname;
+}
+
+// --api-key / --api-key-file: keys are compared byte for byte, so strip what an editor, a quoted CSV
+// field or a CRLF file leaves behind - a trailing '\r' silently makes every request fail with 401
+static std::string api_key_strip_whitespace(const std::string & key) {
+    static const std::string bom = "\xEF\xBB\xBF"; // what a Windows editor puts in front of the first line
+    size_t start = key.compare(0, bom.size(), bom) == 0 ? bom.size() : 0;
+    while (start < key.size() && std::isspace(static_cast<unsigned char>(key[start]))) {
+        start++;
+    }
+    size_t end = key.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(key[end - 1]))) {
+        end--;
+    }
+    return key.substr(start, end - start);
 }
 
 struct handle_model_result {
@@ -1506,7 +1522,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP}));
     add_opt(common_arg(
         {"-t", "--threads"}, "N",
-        string_format("number of CPU threads to use during generation (default: %d)", params.cpuparams.n_threads),
+        string_format("number of CPU threads to use during generation (default: %d); on the target the field kit's machine profile sets this, so leave it unset there", params.cpuparams.n_threads),
         [](common_params & params, int value) {
             params.cpuparams.n_threads = value;
             if (params.cpuparams.n_threads <= 0) {
@@ -1516,7 +1532,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_THREADS"));
     add_opt(common_arg(
         {"-tb", "--threads-batch"}, "N",
-        "number of threads to use during batch and prompt processing (default: same as --threads)",
+        "number of threads to use during batch and prompt processing (default: same as --threads); the field kit's machine profile sets this on the target",
         [](common_params & params, int value) {
             params.cpuparams_batch.n_threads = value;
             if (params.cpuparams_batch.n_threads <= 0) {
@@ -2434,7 +2450,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format(
             "KV cache data type for K\n"
             "allowed values: %s\n"
-            "(default: %s)",
+            "(default: %s - the fork default, the only lossy default it allows; pass f16 for a lossless cache)",
             get_all_kv_cache_types().c_str(),
             ggml_type_name(params.cache_type_k)
         ),
@@ -2447,7 +2463,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format(
             "KV cache data type for V\n"
             "allowed values: %s\n"
-            "(default: %s)",
+            "(default: %s - the fork default; a quantized V cache requires flash-attn, so it is enabled automatically)",
             get_all_kv_cache_types().c_str(),
             ggml_type_name(params.cache_type_v)
         ),
@@ -3558,18 +3574,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RERANKING"));
     add_opt(common_arg(
         {"--api-key"}, "KEY",
-        "API key to use for authentication, multiple keys can be provided as a comma-separated list (default: none)",
+        "API key to use for authentication, multiple keys can be provided as a comma-separated list; surrounding whitespace is stripped (default: none)",
         [](common_params & params, const std::string & value) {
             for (const auto & key : parse_csv_row(value)) {
-                if (!key.empty()) {
-                    params.api_keys.push_back(key);
+                const std::string api_key = api_key_strip_whitespace(key);
+                if (!api_key.empty()) {
+                    params.api_keys.push_back(api_key);
                 }
             }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_API_KEY"));
     add_opt(common_arg(
         {"--api-key-file"}, "FNAME",
-        "path to file containing API keys, one per line; lines starting with a hash are treated as comments (default: none)",
+        "path to file containing API keys, one per line; surrounding whitespace is stripped, so CRLF files work, empty lines and lines starting with a hash are ignored, at least one key is required (default: none)",
         [](common_params & params, const std::string & value) {
             std::ifstream key_file(value);
             if (!key_file) {
@@ -3577,13 +3594,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             std::string key;
             while (std::getline(key_file, key)) {
-                if (!key.empty() && key[0] != '#') {
-                    params.api_keys.push_back(key);
+                key = api_key_strip_whitespace(key);
+                if (key.empty() || key[0] == '#') {
+                    continue;
                 }
+                params.api_keys.push_back(key);
             }
             key_file.close();
+            if (params.api_keys.empty()) {
+                throw std::runtime_error(string_format("error: no API keys found in file '%s'\n", value.c_str()));
+            }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_API_KEY_FILE"));
+    add_opt(common_arg(
+        {"--no-api-key"},
+        "do not require an API key; without this, the server refuses to listen on a non-loopback address when no key is set",
+        [](common_params & params) {
+            params.server_no_api_key = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_NO_API_KEY"));
     add_opt(common_arg(
         {"--ssl-key-file"}, "FNAME",
         "path to file a PEM-encoded SSL private key",
