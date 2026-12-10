@@ -13,6 +13,10 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **014 merged (#9)**: bf16 on SNB, bit-exact — `ggml_vec_dot_bf16` AVX1 widen via `punpck{l,h}wd`
+  (no p0 uops besides vmulps; uiCA 28 → 14 cycles / 32 elements), AVX1 `ggml_cpu_bf16_to_fp32` /
+  `ggml_cpu_fp32_to_bf16` (RNE + NaN rules identical), SET_ROWS/CPY bf16 vectorized; BF16 SmolLM2 logits
+  byte-identical; test-backend-ops bf16 MUL_MAT 241/241, GET_ROWS, CPY, SET_ROWS green under SDE.
 - 2026-12-11 · **008 merged (#8)** (Opus lane): MXFP4 TG path for SNB — repack at load into 4-row
   interleave (`GGML_REPACK_MXFP4_R4_SNB`, AVX1-without-AVX2 builds only, rows % 4 == 0, MUL_MAT + MUL_MAT_ID),
   E8M0 scale kept as 1 byte (4.25 bpw, no traffic increase), GEMV for 1–4 columns (larger batches in chunks of 4).
@@ -85,7 +89,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 011 field-kit-v1 | pi | #4 | **merged** |
 | 012 op-inventory | pi | #3 | **merged** |
 | 013 server-defaults | pi | #5 | **merged** |
-| 014 bf16-snb-paths | – | – | starting |
+| 014 bf16-snb-paths | pi | #9 | **merged** |
 | 015 numa-exec (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
 | 016 indexer-fused | – | – | starting |
 | 017 avx1-tiny-ops | – | – | starting |
