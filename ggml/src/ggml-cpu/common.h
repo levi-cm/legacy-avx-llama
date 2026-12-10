@@ -11,6 +11,7 @@
 
 #ifdef __cplusplus
 
+#include <cstdlib>
 #include <utility>
 
 // convenience functions/macros for use in template calls
@@ -105,5 +106,23 @@ struct ggml_fa_tile_config {
     static constexpr size_t Q  = GGML_FA_TILE_Q;
     static constexpr size_t KV = GGML_FA_TILE_KV;
 };
+
+// AVX1 (Sandy Bridge) versions of the small element-wise ops that run on every token.
+//
+// Only 256-bit *float* is used (AVX1): Sandy Bridge has no 256-bit integer ops, no FMA and no F16C,
+// so all of these are plain add/sub/mul/div/sqrt and compare masks. The scalar loops stay next to them
+// for the tails, for non-f32 types and for builds without AVX; they are the reference.
+//
+// GGML_CPU_DISABLE_SNB_VEC=1 forces the scalar loops in the same binary. That is how bit-exactness of
+// the element-wise ops is proven (identical model output) and how the KLD baseline is produced.
+#if defined(__AVX__)
+static inline bool ggml_cpu_snb_vec_disabled() {
+    static const bool disabled = []() {
+        const char * env = getenv("GGML_CPU_DISABLE_SNB_VEC");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return disabled;
+}
+#endif
 
 #endif
