@@ -31,11 +31,19 @@ extern "C" {
         GGML_NUMA_STRATEGY_ISOLATE    = 2,
         GGML_NUMA_STRATEGY_NUMACTL    = 3,
         GGML_NUMA_STRATEGY_MIRROR     = 4,
+        GGML_NUMA_STRATEGY_REPLICATE  = 5, // distribute threads + per-node weight replicas (CPU_NUMA_REPL buffer type)
         GGML_NUMA_STRATEGY_COUNT
     };
 
     GGML_BACKEND_API void    ggml_numa_init(enum ggml_numa_strategy numa); // call once for better performance on NUMA systems
     GGML_BACKEND_API bool    ggml_is_numa(void); // true if init detected that system has >1 NUMA node
+
+    // NUMA weight replication (GGML_NUMA_STRATEGY_REPLICATE; GGML_NUMA_FAKE_NODES=N fakes N nodes)
+    // buffer type holding one copy of each tensor per node, NULL unless replication is on
+    GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_repl_buffer_type(void);
+    GGML_BACKEND_API int                        ggml_backend_cpu_numa_repl_n_replicas(void);
+    // address of a tensor's copy on node `node`, NULL if the tensor is not in a replica buffer (tests/diagnostics)
+    GGML_BACKEND_API void *                     ggml_backend_cpu_numa_repl_replica_data(const struct ggml_tensor * tensor, int node);
 
     GGML_BACKEND_API struct ggml_tensor * ggml_new_i32(struct ggml_context * ctx, int32_t value);
     GGML_BACKEND_API struct ggml_tensor * ggml_new_f32(struct ggml_context * ctx, float value);

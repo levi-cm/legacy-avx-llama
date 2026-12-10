@@ -74,11 +74,10 @@ std::vector<ggml_backend_buffer_type_t> & ggml_backend_cpu_get_extra_buffer_type
 }
 
 static ggml_backend_buffer_type_t * ggml_backend_cpu_device_get_extra_buffers_type(ggml_backend_dev_t device) {
-    static std::vector<ggml_backend_buffer_type_t> extra_bufts = [] {
-        std::vector<ggml_backend_buffer_type_t> bufts = ggml_backend_cpu_get_extra_buffer_types();
-        bufts.push_back(nullptr);
-        return bufts;
-    }();
+    // rebuilt on each call: ggml_numa_init(GGML_NUMA_STRATEGY_REPLICATE) adds CPU_NUMA_REPL at runtime
+    static std::vector<ggml_backend_buffer_type_t> extra_bufts;
+    extra_bufts = ggml_backend_cpu_get_extra_buffer_types();
+    extra_bufts.push_back(nullptr);
 
     return extra_bufts.data();
 
@@ -436,6 +435,13 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         if (op->src[i] && op->src[i]->buffer &&
             ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
             auto * buf_extra = (ggml::cpu::extra_buffer_type *) op->src[i]->buffer->buft->context;
+            if (op->src[i]->buffer->buft == ggml_backend_cpu_numa_repl_buffer_type()) {
+                // NUMA replicas keep the plain CPU layout: apply the placement policy, then the normal checks
+                if (!buf_extra->supports_op(dev, op)) {
+                    return false;
+                }
+                continue;
+            }
             return buf_extra->supports_op(dev, op);
         }
     }

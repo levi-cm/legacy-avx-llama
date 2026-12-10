@@ -1505,7 +1505,7 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
 
     out = []
     for pl in placements:
-        syncs_per_layer = {"ideal": 0, "replicate": 2, "shard": 3, "naive": 2}[pl]
+        syncs_per_layer = {"ideal": 0, "replicate": 2, "shard": 3, "naive": 2, "repl_dense": 2}[pl]
         barrier = syncs_per_layer * L * barrier_us * 1e-6      # seconds
         qpi_bytes = 0.0
         if pl == "ideal":
@@ -1529,6 +1529,26 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
             t_mem = per_node / bw_node
             detail = (f"experts partitioned by id ({nodes} owners), dense replicated + row-split; "
                       f"expected worst node holds {e_max:.2f} of {topk} active experts")
+        elif pl == "repl_dense":
+            # task 015 prototype: dense weights + KV-path reads local (one replica per node, each
+            # node reads its share of every dense matmul from its own copy); routed experts x1 with
+            # interleaved pages -> 1/nodes of the expert bytes local, the rest remote.
+            # DRAM of a node serves its dense share + all reads of the expert pages it holds
+            # (local and remote); remote reads are limited per source like `naive`.
+            dram_per_node = (D + K) / nodes + E / nodes
+            remote_total = E * (nodes - 1) / nodes
+            per_source = remote_total / nodes
+            t_local = dram_per_node / bw_node
+            t_remote = per_source / src_bw
+            t_mem = max(t_local, t_remote)
+            # pessimistic bound: the same cores stream local and remote bytes back to back
+            t_serial = ((D + K) / nodes + E / nodes / nodes) / bw_node + t_remote
+            qpi_bytes = remote_total
+            per_node = tot / nodes
+            detail = (f"dense replicated x{nodes} (local), experts x1 interleaved: "
+                      f"{(nodes - 1)}/{nodes} of {E / 1e9:.2f} GB expert bytes remote; "
+                      f"overlap model (local DRAM vs remote serving, max); no-overlap bound "
+                      f"{1.0 / (t_serial + barrier):.2f} t/s")
         elif pl == "naive":
             # pages interleaved over all nodes: 1/nodes local, rest remote
             remote_total = tot * (nodes - 1) / nodes
