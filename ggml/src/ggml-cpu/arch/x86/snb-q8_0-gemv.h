@@ -1,0 +1,325 @@
+#pragma once
+
+//
+// SNB (Sandy Bridge) Q8_0 TG path: Q8_0_R4 repacked layout with fp32 block scales and a
+// batch-1..4 GEMV kernel, plus a dequant-to-fp32 fallback for n > 4 columns.
+//
+// Design note: docs/research/kernel-q8_0-tg.md.  Task: docs/tasks/020-q8_0-tg-kernel.md.
+//
+// This header is self-contained (only <immintrin.h> + the repo's SNB fp16 converter) so that
+// tests/test-q8-0-tg-snb.cpp compiles *the same* kernels the backend runs; the backend glue
+// (buffer type, repack hook, threading) is in snb-q8_0.cpp.
+//
+// ---------------------------------------------------------------------------------------------
+// Layout Q8_0_R4 (weights, repacked once at load, D4)
+//
+//   one group = 4 consecutive rows; k is split into Q8_0 blocks of 32 values
+//
+//   group bytes [ b * 128 ................. b * 128 + 127 ]  quants of block b
+//                chunk j of block b (16 B, j = 0..7):
+//                    [r0 k=4j+0..3][r1 k=4j+0..3][r2 k=4j+0..3][r3 k=4j+0..3]
+//   group bytes [ nb*128 + b*16 .......... nb*128 + b*16 + 15 ]  scales of block b:
+//                    4 x fp32, one per row  (was 4 x fp16 in the GGUF -> widened, exact)
+//
+//   group size = nb * 144 B, nb = k/32. Groups are 16-byte aligned, the tensor is 32-byte
+//   aligned, so every quants chunk and every scale vector is 16-byte aligned.
+//   Rows beyond `nrows` in the last group are zero-filled (they compute zeros and are dropped).
+//
+// The 4-byte interleave is what makes the kernel hadd-free: one pmaddwd result holds the partial
+// dot product of *one k-range for the four rows in its four int32 lanes*, so a row never needs a
+// horizontal add. 16 B of quants x 4 rows = 16 values of 4 rows -> 1 pmaddubsw + 1 pmaddwd.
+//
+// Activation layout Q8_0_A4 (one column = one token, built per matrix per token)
+//
+//   quants  nb * 128 B   chunk j of block b: [y4j, y4j+1, y4j+2, y4j+3] repeated 4x
+//                        (the same 4 bytes in all four row slots -> see pmaddubsw below)
+//   scales  nb * 4 B     one fp32 per block
+//   column stride = align64(nb * 132)
+//
+// ---------------------------------------------------------------------------------------------
+// Inner loop per (block, 4 rows, 1 column): 8 x 16 B of weights, 8 x 16 B of activation quants
+//
+//   pabsb  w          (p15)   |w|, unsigned operand of pmaddubsw
+//   psignb y, w       (p15)   sign(w)*y, signed operand
+//   pmaddubsw         (p0)    8 int16 pair sums = sums of 2 products each
+//   pmaddwd ones      (p0)    4 int32 = sums of 4 products, one per row -> exact int32 block dot
+//   paddd             (p15)   accumulate the 8 chunks in int32 (exact, no overflow: |sum| <= 5e5)
+//   vcvtdq2ps         (p1)    exact: |sum| < 2^24
+//   vmulps d[4rows]*dy (p0)   fp32 scale of the block, one multiply for all four rows
+//   vaddps            (p1)    fp32 accumulator, one lane per row
+//
+// so 16 p0 uops + 24 p15 uops + ~18 loads per 128 weights (32 weights x 4 rows), i.e.
+// 0.125 p0/weight for the dot product itself. The old one-row path needs 2 fp16 table lookups
+// per block (256 KB LUT = one SNB core's L2) -- that is what this layout removes.
+//
+// Only SNB-legal instructions: SSE2/SSSE3/SSE4.1 integer in 128-bit lanes, AVX1 256-bit float,
+// no AVX2, no FMA, no F16C, no 256-bit integer ops.
+//
+
+#include <immintrin.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "simd-fp16-snb.h"   // ggml_snb_f16_to_f32_x4: the repo's bit-exact SNB fp16->fp32
+
+#if defined(__AVX__) && !defined(__AVX2__)
+
+#define SNB_Q8_0_QK      32    // values per Q8_0 block
+#define SNB_Q8_0_ROWS     4    // rows per repacked group
+#define SNB_Q8_0_QRUN    128   // bytes of quants per (block, group): 4 rows * 32 int8
+#define SNB_Q8_0_SCALES   16   // bytes of scales per (block, group): 4 * fp32
+#define SNB_Q8_0_BLOCK  144    // SNB_Q8_0_QRUN + SNB_Q8_0_SCALES
+
+// block_q8_0 (ggml-common.h) as this file needs it: ggml_half d + 32 int8. Checked against
+// ggml-common.h in the test (sizeof + offsets).
+struct snb_q8_0_block {
+    uint16_t d;
+    int8_t   qs[SNB_Q8_0_QK];
+};
+static_assert(sizeof(struct snb_q8_0_block) == 34, "block_q8_0 must be 2 + 32 bytes");
+
+static inline int64_t snb_q8_0_nblocks(int64_t k) { return k / SNB_Q8_0_QK; }
+
+// bytes per 4-row group
+static inline size_t snb_q8_0_group_bytes(int64_t k) {
+    return (size_t) snb_q8_0_nblocks(k) * SNB_Q8_0_BLOCK;
+}
+
+// bytes for `nrows` rows (rounded up to a multiple of 4)
+static inline size_t snb_q8_0_tensor_bytes(int64_t k, int64_t nrows) {
+    return (size_t) ((nrows + SNB_Q8_0_ROWS - 1) / SNB_Q8_0_ROWS) * snb_q8_0_group_bytes(k);
+}
+
+// bytes of one packed activation column (rounded to a 64-byte multiple)
+static inline size_t snb_q8_0_act_col_bytes(int64_t k) {
+    return (size_t) snb_q8_0_nblocks(k) * (SNB_Q8_0_QRUN + 4);
+}
+static inline size_t snb_q8_0_act_col_stride(int64_t k) {
+    return (snb_q8_0_act_col_bytes(k) + 63u) & ~(size_t) 63u;
+}
+// per-thread temporary for quantizing one column before it is expanded into Q8_0_A4
+static inline size_t snb_q8_0_act_scratch_bytes(int64_t k) {
+    return ((size_t) snb_q8_0_nblocks(k) * sizeof(struct snb_q8_0_block) + 63u) & ~(size_t) 63u;
+}
+
+// ---------------------------------------------------------------------------------------------
+// repack: plain block_q8_0 rows (each `ggml_row_size(Q8_0, k)` apart) -> Q8_0_R4
+// ---------------------------------------------------------------------------------------------
+static inline void snb_q8_0_repack(int64_t k, int64_t nrows, const void * src, void * dst) {
+    const int64_t nb     = snb_q8_0_nblocks(k);
+    const size_t  srow   = (size_t) nb * sizeof(struct snb_q8_0_block);
+    const size_t  gbytes = snb_q8_0_group_bytes(k);
+    const int64_t ng     = (nrows + SNB_Q8_0_ROWS - 1) / SNB_Q8_0_ROWS;
+
+    const uint8_t * sbase = (const uint8_t *) src;
+    uint8_t *       dbase = (uint8_t *)       dst;
+
+    for (int64_t g = 0; g < ng; ++g) {
+        uint8_t * gq = dbase + (size_t) g * gbytes;
+        uint8_t * gs = gq + (size_t) nb * SNB_Q8_0_QRUN;
+
+        for (int64_t b = 0; b < nb; ++b) {
+            // 4 scales at once: assemble the 4 fp16 deltas of the group into 8 bytes and let the
+            // SNB converter produce the four fp32 values (lanes r0..r3).
+            uint16_t h4[4] = { 0, 0, 0, 0 };
+            for (int r = 0; r < SNB_Q8_0_ROWS; ++r) {
+                const int64_t row = SNB_Q8_0_ROWS * g + r;
+                if (row >= nrows) {
+                    break;
+                }
+                const struct snb_q8_0_block * s =
+                    (const struct snb_q8_0_block *) (sbase + (size_t) row * srow);
+                h4[r] = s[b].d;
+            }
+            _mm_storeu_ps((float *) (gs + 16 * b), ggml_snb_f16_to_f32_x4(h4));
+
+            for (int r = 0; r < SNB_Q8_0_ROWS; ++r) {
+                const int64_t row = SNB_Q8_0_ROWS * g + r;
+                if (row >= nrows) {
+                    for (int j = 0; j < 8; ++j) {              // padding row: zero quants
+                        memset(gq + 128 * b + 16 * j + 4 * r, 0, 4);
+                    }
+                    continue;
+                }
+                const struct snb_q8_0_block * s =
+                    (const struct snb_q8_0_block *) (sbase + (size_t) row * srow);
+                for (int j = 0; j < 8; ++j) {
+                    memcpy(gq + 128 * b + 16 * j + 4 * r, s[b].qs + 4 * j, 4);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// activation pack: one float column -> Q8_0_A4.  `scratch` is snb_q8_0_act_scratch_bytes(k).
+// The int8 quants are produced by the regular Q8_0 `from_float` (so they are bit-identical to
+// the baseline path); only the scale is kept as fp32 instead of fp16.
+// ---------------------------------------------------------------------------------------------
+typedef void (*snb_q8_0_from_float_t)(const float * x, void * vy, int64_t k);
+
+static inline void snb_q8_0_pack_act(int64_t k, const float * x, void * dst, void * scratch,
+                                     snb_q8_0_from_float_t from_float) {
+    const int64_t nb  = snb_q8_0_nblocks(k);
+    uint8_t *     dq  = (uint8_t *) dst;                          // nb * 128 B
+    float *       ds  = (float *)   (dq + (size_t) nb * SNB_Q8_0_QRUN);  // nb * 4 B
+
+    struct snb_q8_0_block * tmp = (struct snb_q8_0_block *) scratch;
+    from_float(x, tmp, k);
+
+    for (int64_t b = 0; b < nb; ++b) {
+        _mm_storeu_ps(ds + b, ggml_snb_f16_to_f32_x4(&tmp[b].d));
+        for (int j = 0; j < 8; ++j) {
+            int32_t v;
+            memcpy(&v, tmp[b].qs + 4 * j, 4);
+            const __m128i q = _mm_set1_epi32(v);   // same 4 values in all four row slots
+            _mm_storeu_si128((__m128i *) (dq + (size_t) b * SNB_Q8_0_QRUN + 16 * j), q);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GEMV: rows [g0, g1) (g0, g1 multiples of 4 except g1 == nrows), 1..NCOLS activation columns.
+// act[c] points at a Q8_0_A4 column, act_col is its stride, dst_col the dst column stride (floats).
+// ---------------------------------------------------------------------------------------------
+template <int NCOLS>
+static inline void snb_q8_0_gemv_impl(int64_t k, int64_t nrows,
+                                      const uint8_t * w, const uint8_t * const * act, size_t act_col,
+                                      float * dst, size_t dst_col, int64_t g0, int64_t g1) {
+    const int64_t nb     = snb_q8_0_nblocks(k);
+    const size_t  gbytes = snb_q8_0_group_bytes(k);
+    const __m128i ones   = _mm_set1_epi16(1);
+
+    for (int64_t g = g0; g < g1; g += SNB_Q8_0_ROWS) {
+        const uint8_t * gq = w + (size_t) (g / SNB_Q8_0_ROWS) * gbytes;
+        const float   * gs = (const float *) (gq + (size_t) nb * SNB_Q8_0_QRUN);
+
+        __m128 acc[NCOLS];
+        for (int c = 0; c < NCOLS; ++c) {
+            acc[c] = _mm_setzero_ps();
+        }
+
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t * xq = gq + (size_t) b * SNB_Q8_0_QRUN;
+            const __m128    dg = _mm_loadu_ps(gs + 4 * b);
+
+            _mm_prefetch((const char *) (xq + 2048), _MM_HINT_T0);
+
+            __m128i xv[8];
+            for (int j = 0; j < 8; ++j) {
+                xv[j] = _mm_loadu_si128((const __m128i *) (xq + 16 * j));
+            }
+
+            for (int c = 0; c < NCOLS; ++c) {
+                const uint8_t * yq = act[c] + (size_t) b * SNB_Q8_0_QRUN;
+                const float   * yd = (const float *) (act[c] + (size_t) nb * SNB_Q8_0_QRUN) + b;
+                const __m128    d  = _mm_mul_ps(dg, _mm_broadcast_ss(yd));
+
+                __m128i isum = _mm_setzero_si128();
+                for (int j = 0; j < 8; j += 2) {
+                    const __m128i y0 = _mm_loadu_si128((const __m128i *) (yq + 16 * (j + 0)));
+                    const __m128i y1 = _mm_loadu_si128((const __m128i *) (yq + 16 * (j + 1)));
+                    __m128i s0 = _mm_madd_epi16(_mm_maddubs_epi16(_mm_abs_epi8(xv[j + 0]), _mm_sign_epi8(y0, xv[j + 0])), ones);
+                    __m128i s1 = _mm_madd_epi16(_mm_maddubs_epi16(_mm_abs_epi8(xv[j + 1]), _mm_sign_epi8(y1, xv[j + 1])), ones);
+                    isum = _mm_add_epi32(isum, _mm_add_epi32(s0, s1));
+                }
+                acc[c] = _mm_add_ps(acc[c], _mm_mul_ps(_mm_cvtepi32_ps(isum), d));
+            }
+        }
+
+        const int64_t nr = (nrows - g < SNB_Q8_0_ROWS) ? (nrows - g) : SNB_Q8_0_ROWS;
+        for (int c = 0; c < NCOLS; ++c) {
+            float * out = dst + (size_t) c * dst_col + g;
+            if (nr == SNB_Q8_0_ROWS) {
+                _mm_storeu_ps(out, acc[c]);
+            } else {
+                float t[SNB_Q8_0_ROWS];
+                _mm_storeu_ps(t, acc[c]);
+                for (int64_t i = 0; i < nr; ++i) {
+                    out[i] = t[i];
+                }
+            }
+        }
+    }
+}
+
+// ncols <= 4 entry point (the batch-1..3 TG case); ncols > 4 is the pp fallback below.
+static inline void snb_q8_0_gemv(int64_t k, int64_t nrows, int ncols,
+                                 const uint8_t * w, const uint8_t * const * act, size_t act_col,
+                                 float * dst, size_t dst_col, int64_t g0, int64_t g1) {
+    switch (ncols) {
+        case 1: snb_q8_0_gemv_impl<1>(k, nrows, w, act, act_col, dst, dst_col, g0, g1); break;
+        case 2: snb_q8_0_gemv_impl<2>(k, nrows, w, act, act_col, dst, dst_col, g0, g1); break;
+        case 3: snb_q8_0_gemv_impl<3>(k, nrows, w, act, act_col, dst, dst_col, g0, g1); break;
+        case 4: snb_q8_0_gemv_impl<4>(k, nrows, w, act, act_col, dst, dst_col, g0, g1); break;
+        default: break;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// n > 4 fallback: dequantize 4 rows of a k-chunk to fp32, then a plain fp32 dot per column.
+// Reuses the fp32 tile for every column, so the dequant cost is amortized and PP does not
+// regress (it reads each weight byte once from DRAM, like the baseline path).
+// ---------------------------------------------------------------------------------------------
+static inline float snb_q8_0_hsum_f32(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+#define SNB_Q8_0_PP_CHUNK 512   // k values per fp32 tile chunk (4 rows * 512 * 4 B = 8 KB)
+
+static inline void snb_q8_0_gemm_f32(int64_t k, int64_t nrows, int64_t ncols,
+                                     const uint8_t * w, const float * x, size_t x_col,
+                                     float * dst, size_t dst_col, int64_t g0, int64_t g1) {
+    const int64_t nb     = snb_q8_0_nblocks(k);
+    const size_t  gbytes = snb_q8_0_group_bytes(k);
+    alignas(32) float tile[SNB_Q8_0_ROWS][SNB_Q8_0_PP_CHUNK];
+
+    for (int64_t g = g0; g < g1; g += SNB_Q8_0_ROWS) {
+        const uint8_t * gq = w + (size_t) (g / SNB_Q8_0_ROWS) * gbytes;
+        const float   * gs = (const float *) (gq + (size_t) nb * SNB_Q8_0_QRUN);
+
+        for (int64_t kc = 0; kc < k; kc += SNB_Q8_0_PP_CHUNK) {
+            const int64_t kn = (k - kc < SNB_Q8_0_PP_CHUNK) ? (k - kc) : SNB_Q8_0_PP_CHUNK;
+
+            for (int64_t j = 0; j < kn / SNB_Q8_0_QK; ++j) {
+                const int64_t b  = kc / SNB_Q8_0_QK + j;
+                const uint8_t * q = gq + (size_t) b * SNB_Q8_0_QRUN;
+                for (int r = 0; r < SNB_Q8_0_ROWS; ++r) {
+                    const __m128 d = _mm_broadcast_ss(gs + 4 * b + r);
+                    for (int t = 0; t < 8; ++t) {
+                        int32_t v;
+                        memcpy(&v, q + 16 * t + 4 * r, 4);                       // 4 int8 of row r
+                        const __m128i qv = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(v));
+                        _mm_storeu_ps(tile[r] + 32 * j + 4 * t, _mm_mul_ps(_mm_cvtepi32_ps(qv), d));
+                    }
+                }
+            }
+
+            for (int64_t c = 0; c < ncols; ++c) {
+                const float * xc = (const float *) ((const char *) x + (size_t) c * x_col) + kc;
+                for (int r = 0; r < SNB_Q8_0_ROWS; ++r) {
+                    if (g + r >= nrows) {
+                        break;
+                    }
+                    const float * y = xc;
+                    const float * a = tile[r];
+                    __m256 s0 = _mm256_setzero_ps();
+                    __m256 s1 = _mm256_setzero_ps();
+                    for (int64_t i = 0; i < kn; i += 16) {
+                        s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i),      _mm256_loadu_ps(y + i)));
+                        s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8),  _mm256_loadu_ps(y + i + 8)));
+                    }
+                    const float dot = snb_q8_0_hsum_f32(_mm256_add_ps(s0, s1));
+                    float * d = dst + (size_t) c * dst_col + g + r;
+                    *d = (kc == 0) ? dot : *d + dot;
+                }
+            }
+        }
+    }
+}
+
+#endif // __AVX__ && !__AVX2__
