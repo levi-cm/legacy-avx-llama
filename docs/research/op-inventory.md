@@ -27,13 +27,16 @@ layer-role table of the real model.
 | bytes of weights read per token | **≈ 12.7 GB** | **≈ 23.1 GB** |
 | bytes per computed node | 3.7 MB | 5.7 MB |
 | nodes that run scalar/ref code (count) | ≈ 2 670 (78 %) | ≈ 2 950 (73 %) |
-| share of token time the barriers can explain | **≈ 0.2–0.5 %** | **≈ 0.2–0.4 %** |
+| share of token time spent in barriers (target, see §7) | **≈ 19–38 %** flat (mainline) · **≈ 5 %** hierarchical | **≈ 13–27 %** flat · **≈ 3 %** hierarchical |
 
-The last row is the important negative result: at batch 1 the models read 3.7–5.7 MB of weights **per
-node**, so one barrier (≈ 100–300 cycles) plus one memory-latency drain (≈ 250 cycles) per node is
-≈ 0.5 % of the node's own streaming time. **Fusion is not a TG speed lever for these two models at batch
-1** — it is a PP lever (§7) and a prerequisite for the NUMA design (fewer cross-socket syncs). The
-levers that do matter for TG are the ones that remove *bytes*, listed in §8.2.
+The last row was corrected in review (orchestrator): the first version assumed ≈ 200 cycles per barrier
+and concluded barriers don't matter for TG. On the 4-socket target that is wrong. Mainline's barrier is
+one flat atomic counter, so each of the N arrivals is a serialized cross-socket RMW on one cache line
+(≈ 140–200 ns per hop-transfer, `target-hardware.md`): ≈ 5 µs at 32 threads, ≈ 10 µs at 64. And
+≈ 78 % of the computed nodes are tiny element-wise/scalar ops on one 5 120-float vector, where the
+barrier *is* the node's cost; the 3.7–5.7 MB/node average is carried by the ~600–1 100 matmuls.
+**Barriers are a real TG lever on the target** (task 009's hierarchical barrier, then node fusion of the
+tiny ops), while the byte removals in §8.2 remain the larger one.
 
 ---
 
@@ -450,9 +453,9 @@ GLM-5.3 at Q4_K, per MoE layer: attention 92.8 MB (`q_a` 7.1, `q_b` 18.9, `kv_a_
 `wv_b` 4.7, `wo` 56.6) + routed 8/256 experts 169.9 MB + shared 21.2 MB + gate 3.1 MB = **287 MB**;
 × 75 = 21.5 GB; 3 dense layers 0.66 GB; indexers 0.11 GB; lm_head 0.78 GB (Q6_K). **Total ≈ 23.1 GB/token.**
 
-Bytes per *computed* node: DSV4.1 3.7 MB, GLM 5.7 MB. That is why the barrier count is not the lever
-(§7) — every node streams for ~31 µs (DSV4.1) / ~47 µs (GLM) at the 30 GB/s-per-socket design budget,
-against 50–100 ns of barrier.
+Bytes per *computed* node (average): DSV4.1 3.7 MB, GLM 5.7 MB — but the bytes sit in the ~600–1 100
+matmul nodes; the other ~78 % of nodes are tiny element-wise ops where a 4-socket barrier (≈ 1.25 µs
+hierarchical, ≈ 5–10 µs flat) dominates. See §7 (corrected in review).
 
 ---
 
@@ -473,14 +476,20 @@ this is **only relevant with ≥ 2 threads** — i.e. always, on the target (32�
 | (2) pack barriers | 588 | 1 062 |
 | (3) split end | 1 | 1 |
 | **total per token** | **≈ 4 005** | **≈ 5 123** |
-| × 200 cycles (spin barrier, 32 threads) | 0.80 M cycles = **0.28 ms** | 1.02 M cycles = **0.35 ms** |
-| token time at the 120 GB/s design budget | 106 ms | 192 ms |
-| **share of token time** | **0.26 %** | **0.18 %** |
+| flat barrier (mainline), 32 thr ≈ 5 µs | 20 ms = **19 %** of 106 ms | 26 ms = **13 %** of 192 ms |
+| flat barrier, 64 thr (HT) ≈ 10 µs | 40 ms = **38 %** | 51 ms = **27 %** |
+| hierarchical barrier ≈ 1.25 µs (task 009) | 5.0 ms = **4.7 %** | 6.4 ms = **3.3 %** |
+| hierarchical + tiny-node fusion (÷3 nodes) | 1.7 ms = **1.6 %** | 2.1 ms = **1.1 %** |
 
-Even with a pessimistic 1 µs per barrier (cross-socket) the share is 1.4 % / 1.4 %. Two conclusions:
+Token time = 120 GB/s design budget (106 ms / 192 ms). Flat-barrier cost = N arrivals × ~150 ns
+serialized cross-socket line transfers (`target-hardware.md` line handoff 140–200 ns); hierarchical
+≈ 1–1.5 µs from the same doc. Not included: load imbalance at each barrier (the slowest thread sets the
+pace), which adds to all rows. *(Corrected in review; the first version used 200 cycles/barrier and got
+0.2–0.5 %.)* Conclusions:
 
-* **Fusion cannot deliver a visible TG win through barriers.** The PLAN §2.2 target "barriers/token ↓3×"
-  is easy to reach (mHC fusion alone removes 27 % of DSV4.1's nodes) but it buys ≤ 0.5 %.
+* **Barrier cost is a TG lever on the 4-socket box**: the hierarchical barrier (task 009) is worth
+  ≈ 15–30 % of token time vs mainline's flat counter; fusing the tiny nodes (mHC = 27 % of DSV4.1's
+  nodes) buys another ≈ 2–3 %.
 * The barrier budget still matters for **PP** (ubatch ≥ 8 turns matmuls into tiled GEMMs, where each
   node does ~1/`n_layers` of the token's work but takes the same 4 000 barriers — the same 4 000
   barriers then sit next to ~30 ms of work instead of 106 ms, and the per-node *load imbalance*
@@ -489,7 +498,8 @@ Even with a pessimistic 1 µs per barrier (cross-socket) the share is 1.4 % / 1.
 
 The real per-node overhead at batch 1 is the loss of *overlap*: the chain `node → barrier → node` drains
 the memory pipeline (DDR3 + QPI latency ≈ 250 cycles) at every sync. With 3.7 MB/node that is another
-≈ 0.3 %. So: node count is a quality metric, bytes are the lever.
+≈ 0.3 %. So: bytes are the largest lever, the barrier (flat → hierarchical) is the second, node fusion
+of the tiny ops the third.
 
 ---
 
