@@ -430,11 +430,22 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64|x86_64h|i[3-6]86)")
     else()
         target_compile_options(test-fp16-snb PRIVATE -mavx)
     endif()
+
+    # SNB Q8_0 TG path (task 020): Q8_0_R4 repack + batch-1..4 GEMV + PP fallback. Compiles
+    # ggml/src/ggml-cpu/arch/x86/snb-q8_0-gemv.h directly, so it has the same AVX-only shape.
+    llama_build_and_test(test-q8-0-tg-snb.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-q8-0-tg-snb PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu/arch/x86)
+    if (MSVC)
+        target_compile_options(test-q8-0-tg-snb PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-q8-0-tg-snb PRIVATE -mavx -msse4.2)
+    endif()
 endif()
 
 # libmtmd
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
-
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
 
 llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
