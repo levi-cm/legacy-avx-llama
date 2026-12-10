@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -3170,9 +3171,63 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
 }
 
+// analysis aid (task 012): LLAMA_OP_DUMP=<file prefix> writes the op list of every computed graph,
+// LLAMA_OP_DUMP=1 writes it to stderr. Unset (the default) and this is a no-op: it only reads the graph.
+static void llama_op_dump(ggml_cgraph * gf, bool batched) {
+    const char * env = getenv("LLAMA_OP_DUMP");
+    if (env == nullptr || *env == '\0') {
+        return;
+    }
+
+    static int n_graph = 0;
+
+    FILE * fp = stderr;
+    std::string path;
+    if (strcmp(env, "1") != 0) {
+        path = format("%s.%03d.txt", env, n_graph);
+        fp = fopen(path.c_str(), "w");
+        if (fp == nullptr) {
+            return;
+        }
+    }
+
+    const int n_nodes = ggml_graph_n_nodes(gf);
+
+    int n_compute = 0;
+    for (int i = 0; i < n_nodes; ++i) {
+        // same two skips as ggml_graph_compute_thread: empty ops and nodes not marked for compute
+        const enum ggml_op op = ggml_graph_node(gf, i)->op;
+        const bool empty = op == GGML_OP_NONE || op == GGML_OP_RESHAPE || op == GGML_OP_TRANSPOSE ||
+                           op == GGML_OP_VIEW || op == GGML_OP_PERMUTE;
+        n_compute += !empty && (ggml_graph_node(gf, i)->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    }
+
+    fprintf(fp, "# graph %d: n_nodes %d n_compute %d batched %d\n", n_graph, n_nodes, n_compute, (int) batched);
+    fprintf(fp, "# idx\top\tdst_type\tne0\tne1\tne2\tsrc0_type\tsrc1_type\tname\n");
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * t = ggml_graph_node(gf, i);
+        const enum ggml_op op = t->op;
+        const bool empty = op == GGML_OP_NONE || op == GGML_OP_RESHAPE || op == GGML_OP_TRANSPOSE ||
+                           op == GGML_OP_VIEW || op == GGML_OP_PERMUTE;
+        const bool skip = empty || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
+        fprintf(fp, "%d\t%s\t%s\t%lld\t%lld\t%lld\t%s\t%s\t%s%s\n",
+                i, ggml_op_name(t->op), ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2],
+                t->src[0] ? ggml_type_name(t->src[0]->type) : "-",
+                t->src[1] ? ggml_type_name(t->src[1]->type) : "-",
+                t->name, skip ? " (skipped)" : "");
+    }
+
+    if (fp != stderr) {
+        fclose(fp);
+    }
+    n_graph++;
+}
+
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+    llama_op_dump(gf, batched);
+
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
