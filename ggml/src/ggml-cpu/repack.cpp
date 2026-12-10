@@ -4232,6 +4232,82 @@ static int repack_mxfp4_to_mxfp4_8_bl(struct ggml_tensor * t, int interleave_blo
     GGML_UNUSED(data_size);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// MXFP4 R4 SNB layout (task 008): activation side + scalar reference kernel. Layout: see repack.h.
+// ---------------------------------------------------------------------------------------------------------------
+
+size_t ggml_mxfp4_r4_snb_act_stride(int64_t n) {
+    const int64_t nb = n / QK_MXFP4;
+    return (size_t) ((nb + 1) / 2) * GGML_MXFP4_R4_SNB_ACT_PAIR;
+}
+
+// x points at the first float of block b0; vy is the start of the column's activation buffer
+void ggml_mxfp4_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t b0, int64_t b1) {
+    static_assert(QK_MXFP4 == QK8_0, "QK_MXFP4 and QK8_0 must be the same");
+
+    // same quantizer as the plain MXFP4 path (vec_dot_type Q8_0), so the integer dot products are identical
+    const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+
+    for (int64_t b = b0; b < b1; ++b, x += QK8_0) {
+        block_q8_0 q;
+        from_float(x, &q, QK8_0);
+
+        uint8_t * pair = (uint8_t *) vy + (b / 2) * GGML_MXFP4_R4_SNB_ACT_PAIR;
+        int8_t  * yq   = (int8_t *) pair + (b % 2) * 128;
+        float   * yd   = (float *) (pair + 256) + (b % 2) * 4;
+        int32_t * ys   = (int32_t *) (pair + 288) + (b % 2) * 4;
+
+        int32_t sum = 0;
+        for (int j = 0; j < QK8_0; ++j) {
+            sum += q.qs[j];
+        }
+        for (int quad = 0; quad < 8; ++quad) {
+            for (int r = 0; r < 4; ++r) {
+                memcpy(yq + quad * 16 + r * 4, q.qs + quad * 4, 4);
+            }
+        }
+        const float d = GGML_CPU_FP16_TO_FP32(q.d);
+        for (int r = 0; r < 4; ++r) {
+            yd[r] = d;
+            ys[r] = 12 * sum;
+        }
+    }
+}
+
+// scalar reference on the repacked layout: signed LUT values, no unsigned-offset trick
+void ggml_gemv_mxfp4_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s) {
+    const int nb = n / QK_MXFP4;
+    for (int g = 0; g < ngroups; ++g) {
+        const uint8_t * qs = (const uint8_t *) vx + (size_t) g * gstride;
+        const uint8_t * es = qs + (size_t) nb * 64;
+        for (int c = 0; c < ncols; ++c) {
+            float sumf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t * pair = (const uint8_t *) vy[c] + (size_t) (b / 2) * GGML_MXFP4_R4_SNB_ACT_PAIR;
+                const int8_t  * yq   = (const int8_t *) pair + (b % 2) * 128;
+                const float     dy   = ((const float *) (pair + 256))[(b % 2) * 4];
+                for (int r = 0; r < 4; ++r) {
+                    int sumi = 0;
+                    for (int L = 0; L < 4; ++L) {
+                        for (int j = 0; j < 4; ++j) {
+                            const uint8_t v = qs[b * 64 + L * 16 + r * 4 + j];
+                            sumi += kvalues_mxfp4[v & 0xf] * yq[(L + 0) * 16 + j];
+                            sumi += kvalues_mxfp4[v >>  4] * yq[(L + 4) * 16 + j];
+                        }
+                    }
+                    const uint32_t bits = (uint32_t) es[b * 4 + r] << 23;
+                    float dx;
+                    memcpy(&dx, &bits, sizeof(float));
+                    sumf[r] += (dx * dy) * (float) sumi;
+                }
+            }
+            for (int r = 0; r < 4; ++r) {
+                s[c][4 * g + r] = sumf[r];
+            }
+        }
+    }
+}
+
 namespace ggml::cpu::repack {
 // repack
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS>
@@ -4925,6 +5001,257 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
     }
 };
 
+#if defined(__AVX__) && !defined(__AVX2__)
+#define GGML_REPACK_MXFP4_R4_SNB
+#endif
+
+#ifdef GGML_REPACK_MXFP4_R4_SNB
+// MXFP4 R4 SNB (task 008): 4-row interleaved MXFP4 for Sandy Bridge (AVX1 float + 128-bit integer only).
+// One kernel serves GEMV (1..4 columns per call) and, in 4-column chunks over L2-sized row tiles, larger batches.
+// Layout: repack.h. Design and cost model: docs/research/kernel-mxfp4-tg.md.
+class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
+    typedef void (*gemv_fn)(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols,
+                            const void * const * vy, float * const * s);
+
+    struct mmid_row_mapping {
+        int32_t i1;
+        int32_t i2;
+    };
+
+    static char * align64(void * p) {
+        return (char *) GGML_PAD((uintptr_t) p, 64);
+    }
+
+    static gemv_fn select_gemv(const ggml_compute_params * params) {
+        // use_ref (test-backend-ops reference mode): scalar kernel on the same repacked layout
+        return params->use_ref ? ggml_gemv_mxfp4_r4_snb_generic : ggml_gemv_mxfp4_r4_snb;
+    }
+
+    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+        const ggml_tensor * src1    = op->src[1];
+        const size_t        ystride = ggml_mxfp4_r4_snb_act_stride(src1->ne[0]);
+        switch (op->op) {
+            case GGML_OP_MUL_MAT:
+                size = 64 + ystride * (size_t) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
+                return true;
+            case GGML_OP_MUL_MAT_ID:
+                {
+                    const int64_t n_as = op->src[0]->ne[2];
+                    const int64_t ne12 = src1->ne[2];
+                    size = 64 + GGML_PAD(ystride * (size_t) (src1->ne[1] * ne12), 64) +
+                           sizeof(int64_t) * n_as + sizeof(mmid_row_mapping) * n_as * ne12;
+                    return true;
+                }
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        switch (op->op) {
+            case GGML_OP_MUL_MAT:
+                forward_mul_mat(params, op);
+                return true;
+            case GGML_OP_MUL_MAT_ID:
+                forward_mul_mat_id(params, op);
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    // quantize ncols src1 columns into activation buffers; the work is split over (column, block) units so that
+    // a single TG column is shared by all threads
+    static void quantize_src1(const ggml_compute_params * params, const ggml_tensor * src1, char * ybuf, size_t ystride,
+                              int64_t ncols) {
+        const int64_t ne11  = src1->ne[1];
+        const int64_t ne12  = src1->ne[2];
+        const int64_t nb    = src1->ne[0] / QK_MXFP4;
+        const int64_t total = ncols * nb;
+        const int64_t u0    = total * params->ith / params->nth;
+        const int64_t u1    = total * (params->ith + 1) / params->nth;
+
+        float tmp[QK_MXFP4];
+        for (int64_t u = u0; u < u1;) {
+            const int64_t col = u / nb;
+            const int64_t b0  = u % nb;
+            const int64_t b1  = MIN(nb, b0 + (u1 - u));
+            const int64_t i11 = col % ne11;
+            const int64_t i12 = (col / ne11) % ne12;
+            const int64_t i13 = col / (ne11 * ne12);
+
+            const char * x = (const char *) src1->data + i11 * src1->nb[1] + i12 * src1->nb[2] + i13 * src1->nb[3];
+            char *       y = ybuf + col * ystride;
+            if (src1->nb[0] == sizeof(float)) {
+                ggml_mxfp4_r4_snb_quantize_act((const float *) x + b0 * QK_MXFP4, y, b0, b1);
+            } else {
+                for (int64_t b = b0; b < b1; ++b) {
+                    for (int j = 0; j < QK_MXFP4; ++j) {
+                        tmp[j] = *(const float *) (x + (b * QK_MXFP4 + j) * src1->nb[0]);
+                    }
+                    ggml_mxfp4_r4_snb_quantize_act(tmp, y, b, b + 1);
+                }
+            }
+            u += b1 - b0;
+        }
+    }
+
+    // groups [g0, g1) of 4 rows times ncols columns; yptr(c) / sptr(c) give activation buffer / dst row of column c
+    template <typename YF, typename SF>
+    static void run(gemv_fn gemv, int n, const char * w, size_t gstride, int64_t g0, int64_t g1, int64_t ncols,
+                    const YF & yptr, const SF & sptr) {
+        if (g0 >= g1 || ncols <= 0) {
+            return;
+        }
+        // > 4 columns: row tiles of ~64 KiB of weights stay in L2 while the 4-column chunks pass over them
+        const int64_t gt = ncols <= 4 ? g1 - g0 : MAX(1, 65536 / (int64_t) gstride);
+        for (int64_t gb = g0; gb < g1; gb += gt) {
+            const int64_t ng = MIN(gt, g1 - gb);
+            for (int64_t c0 = 0; c0 < ncols; c0 += 4) {
+                const int    nc = (int) MIN(4, ncols - c0);
+                const void * y[4];
+                float *      s[4];
+                for (int j = 0; j < nc; ++j) {
+                    y[j] = yptr(c0 + j);
+                    s[j] = sptr(c0 + j) + 4 * gb;
+                }
+                gemv(n, (int) ng, w + gb * gstride, gstride, nc, y, s);
+            }
+        }
+    }
+
+    void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        ggml_tensor *       dst  = op;
+
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        GGML_ASSERT(ne0 == ne01 && ne1 == ne11 && ne2 == ne12 && ne3 == ne13);
+        GGML_ASSERT(nb0 == sizeof(float));
+        GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(ne02 == 1 && ne03 == 1);
+        GGML_ASSERT(ne01 % 4 == 0);
+
+        const size_t  ystride = ggml_mxfp4_r4_snb_act_stride(ne00);
+        const int64_t ncols   = ne11 * ne12 * ne13;
+        char *        ybuf    = align64(params->wdata);
+        GGML_ASSERT(ybuf + ystride * ncols <= (char *) params->wdata + params->wsize);
+
+        quantize_src1(params, src1, ybuf, ystride, ncols);
+        ggml_barrier(params->threadpool);
+
+        // static split of 4-row groups; each thread streams one contiguous weight range
+        const int64_t ngroups = ne01 / 4;
+        const int64_t g0      = ngroups * params->ith / params->nth;
+        const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
+
+        run(select_gemv(params), (int) ne00, (const char *) src0->data, 4 * nb01, g0, g1, ncols,
+            [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
+            [&](int64_t c) {
+                const int64_t i11 = c % ne11;
+                const int64_t i12 = (c / ne11) % ne12;
+                const int64_t i13 = c / (ne11 * ne12);
+                return (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3);
+            });
+    }
+
+    void forward_mul_mat_id(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        const ggml_tensor * ids  = op->src[2];
+        ggml_tensor *       dst  = op;
+
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        GGML_ASSERT(nb0 == sizeof(float));
+        GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne3 == 1);
+        GGML_ASSERT(ne01 % 4 == 0);
+
+        const int     n_ids   = ids->ne[0];  // n_expert_used
+        const int64_t n_as    = ne02;        // n_expert
+        const size_t  ystride = ggml_mxfp4_r4_snb_act_stride(ne00);
+        const int64_t ncols   = ne11 * ne12;
+
+        char *             ybuf   = align64(params->wdata);
+        int64_t *          counts = (int64_t *) (ybuf + GGML_PAD(ystride * ncols, 64));  // [n_as]
+        mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][ne12]
+        GGML_ASSERT((char *) (rows + n_as * ne12) <= (char *) params->wdata + params->wsize);
+
+        quantize_src1(params, src1, ybuf, ystride, ncols);
+
+        if (params->ith == 0) {
+            memset(counts, 0, n_as * sizeof(int64_t));
+            for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                for (int id = 0; id < n_ids; ++id) {
+                    const int32_t i02 =
+                        *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+
+                    GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
+
+                    if (i02 == -1) {
+                        memset((char *) dst->data + id * nb1 + iid1 * nb2, 0, ne0 * sizeof(float));
+                        continue;
+                    }
+                    rows[i02 * ne12 + counts[i02]] = { id, (int32_t) iid1 };
+                    counts[i02] += 1;
+                }
+            }
+        }
+
+        ggml_barrier(params->threadpool);
+
+        const int64_t ngroups = ne01 / 4;
+        const int64_t g0      = ngroups * params->ith / params->nth;
+        const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
+        const gemv_fn gemv    = select_gemv(params);
+
+        for (int64_t a = 0; a < n_as; ++a) {
+            const int64_t cne1 = counts[a];
+            if (cne1 == 0) {
+                continue;
+            }
+            const mmid_row_mapping * rm = rows + a * ne12;
+            run(gemv, (int) ne00, (const char *) src0->data + a * nb02, 4 * nb01, g0, g1, cne1,
+                [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
+                [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
+        }
+    }
+
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_ASSERT(t->type == GGML_TYPE_MXFP4);
+        GGML_ASSERT(t->ne[1] % 4 == 0);
+
+        const int64_t nb    = t->ne[0] / QK_MXFP4;
+        const int64_t nrows = ggml_nrows(t);
+        GGML_ASSERT(data_size == (size_t) (nrows * nb) * sizeof(block_mxfp4));
+
+        GGML_LOG_DEBUG("%s: repack tensor %s with %s_r4_snb\n", __func__, t->name, ggml_type_name(t->type));
+
+        const block_mxfp4 * src = (const block_mxfp4 *) data;
+        uint8_t *           dst = (uint8_t *) t->data;
+        for (int64_t g = 0; g < nrows / 4; ++g) {
+            const block_mxfp4 * x  = src + g * 4 * nb;
+            uint8_t *           qs = dst + g * 4 * nb * (int64_t) sizeof(block_mxfp4);
+            uint8_t *           es = qs + nb * 64;
+            for (int64_t b = 0; b < nb; ++b) {
+                for (int r = 0; r < 4; ++r) {
+                    const block_mxfp4 & blk = x[r * nb + b];
+                    for (int L = 0; L < 4; ++L) {
+                        memcpy(qs + b * 64 + L * 16 + r * 4, blk.qs + 4 * L, 4);
+                    }
+                    es[b * 4 + r] = blk.e > 1 ? (uint8_t) (blk.e - 1) : 0;
+                }
+            }
+        }
+        return 0;
+    }
+};
+#endif  // GGML_REPACK_MXFP4_R4_SNB
+
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
@@ -4959,6 +5286,10 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     // instance for MXFP4
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 4, 4, GGML_TYPE_Q8_0> mxfp4_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 8, 8, GGML_TYPE_Q8_0> mxfp4_8x8_q8_0;
+
+#ifdef GGML_REPACK_MXFP4_R4_SNB
+    static const ggml::cpu::repack::tensor_traits_mxfp4_r4_snb mxfp4_r4_snb;
+#endif
 
     // instance for Q8_0
     static const ggml::cpu::repack::tensor_traits<block_q8_0, 4, 4, GGML_TYPE_Q8_0> q8_0_4x4_q8_0;
@@ -5116,6 +5447,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 return &mxfp4_4x4_q8_0;
             }
         }
+#ifdef GGML_REPACK_MXFP4_R4_SNB
+        // Sandy Bridge (AVX1, no AVX2): 4-row interleave, task 008
+        if (cur->ne[1] % 4 == 0) {
+            return &mxfp4_r4_snb;
+        }
+#endif
     } else if (cur->type == GGML_TYPE_Q8_0) {
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 4 == 0) {
