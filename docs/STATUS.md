@@ -13,6 +13,14 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **011 merged (#4)**: field kit v1 `kit/run.sh` (probe → deps → build → ISA scan → tests → tune →
+  bench → server config → redacted `REPORT.md` + tarball), `kit/serve.sh`, owner README, 38 unit tests on 5
+  machine fixtures; Athlon probe/report run with 0 key / 0 hostname leaks. **Review fixes:** API key moved
+  out of `llama-server` argv (env only, test added); default ctx 16K → 128K (D2). Build/test/tune/bench stages
+  only dry-run-verified (no Linux toolchain here).
+- 2026-12-11 · **013 merged (#5)**: server refuses non-loopback binds without a key (`--no-api-key` escape),
+  `--api-key-file` handles CRLF/BOM, KV cache default `q8_0` (flash-attn auto); PPL q8_0 60.0398 vs f16 60.0445
+  on SmolLM2-135M. Note: q8_0 KV is now the default for every tool (perplexity/KLD runs included).
 - 2026-12-11 · **012 merged (#3)**: `docs/research/op-inventory.md` + env-gated `LLAMA_OP_DUMP` graph dump
   (off by default, bit-identical). Per token: DSV4.1 ≈ 3.4k computed nodes / ≈ 4.0k barriers, GLM ≈ 4.1k / 5.1k;
   ≈ 78 % of nodes run scalar code; every matmul re-packs the same activation. **Review fix:** the lane's
@@ -54,9 +62,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 008 mxfp4-tg-kernel (Opus) | – | – | starting |
 | 009 hier-barrier | – | – | starting |
 | 010 numa-placement-planner | – | – | starting |
-| 011 field-kit-v1 | – | – | starting |
+| 011 field-kit-v1 | pi | #4 | **merged** |
 | 012 op-inventory | pi | #3 | **merged** |
-| 013 server-defaults | – | – | starting |
+| 013 server-defaults | pi | #5 | **merged** |
 | 014 bf16-snb-paths | – | – | starting |
 | 015 numa-exec (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
 | 016 indexer-fused | – | – | starting |
@@ -74,6 +82,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 - `snb_scan.py` denylist has false positives (`vpcmpeqb`/`vpinsrb`/`vpextrb` xmm are AVX1-legal) and gaps (task 001).
 - Linux oracle: Athlon X4 (qemu `-cpu SandyBridge`, gcc/clang/cmake) via `.dev/ssh/athlon.sh`; it is
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
+
+### Follow-ups queued (from reviews)
+- kit: `LLAMA_THREADS` = all CPUs incl. HT until the tune stage writes a profile; wire 001 gate / 006 tune /
+  007 tbo / 003 tiny models into the kit when they land; `--allow-non-snb` dev flag (kit PR open question).
+- Lanes started before 2026-12-11 don't know `scripts/oracle-run.sh`; check their SDE usage in review.
 
 ### Open questions / needs
 - D26 says the first model file is "~150 GB". DSV4.1 Flash with MXFP4 experts + Q8 rest is ≈ 298 GB weights
