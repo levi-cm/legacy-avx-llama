@@ -136,6 +136,23 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
     *s = sumf;
 }
 
+#if defined(__AVX__) && !defined(__AVX2__)
+// bf16 -> fp32 for 8 values using 128-bit integer ops only.
+//
+// bf16 -> fp32 is just "bits << 16", so punpck{l,h}wd against zero gives the same fp32 bits
+// as pmovzxwd + pslld 16. On Sandy Bridge pslld is a p0 uop (two uops: p0 + p15) and so is
+// pmovzxwd on p15, while punpck{l,h}wd is a single p15 uop: the widening then costs no p0
+// slot, and on SNB p0 is the only port that can issue the 256-bit vmulps of the loop.
+static inline __m256 __avx_bf16x8_to_f32(const ggml_bf16_t * p) {
+    const __m128i v  = _mm_loadu_si128((const __m128i *) p);
+    const __m128i z  = _mm_setzero_si128();
+    const __m128  lo = _mm_castsi128_ps(_mm_unpacklo_epi16(z, v));
+    const __m128  hi = _mm_castsi128_ps(_mm_unpackhi_epi16(z, v));
+
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+}
+#endif
+
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);
@@ -173,7 +190,7 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
 #if defined(__AVX2__)
 #define LOAD(p) _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p))), 16))
 #else
-#define LOAD(p) _mm256_castsi256_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(_mm_slli_epi32(_mm_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p))), 16)), (_mm_slli_epi32(_mm_cvtepu16_epi32(_mm_bsrli_si128(_mm_loadu_si128((const __m128i *)(p)), 8)), 16)), 1))
+#define LOAD(p) __avx_bf16x8_to_f32(p)
 #endif
     __m256 c1 = _mm256_setzero_ps();
     __m256 c2 = _mm256_setzero_ps();
