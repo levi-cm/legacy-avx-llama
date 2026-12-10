@@ -27,9 +27,15 @@
 #   scripts/tbo.sh --list
 #
 # Env: TBO_BIN, TBO_SDE, TBO_LOG_DIR, TBO_MAIN_CHECKOUT, TBO_JOBS (default 2),
-#      TBO_TIMEOUT (per group: 1200 s, native-full 5400 s), TBO_SDE_BUDGET (whole SDE subset, default 600 s),
+#      TBO_TIMEOUT (per group: 1200 s, native-full 5400 s),
+#      TBO_SDE_BUDGET (whole SDE subset, default 600 s),
 #      TBO_THREADS (default 2: the device thread count handed to test-backend-ops through
 #      TEST_ARG_HARDWARE_CONCURRENCY, PCAlina rule D29).
+#
+# Load: tbo.sh takes no machine-wide run slot of its own. To keep other lanes safe on PCAlina,
+# wrap the whole run in scripts/oracle-run.sh (do not pass its --sde: tbo.sh adds SDE itself):
+#   bash scripts/oracle-run.sh --timeout 900 -- bash scripts/tbo.sh --sde-subset
+# Nested slot locks would deadlock, which is why this is left to the caller.
 #
 # Exit codes: 0 all selected cases passed (or were only "not supported"), 1 test FAILs,
 #             2 usage error / binary or SDE missing / a group selected no case / unexpected
@@ -159,17 +165,17 @@ fi
 pick_bin() {
     local c
     if [ -n "$BIN" ]; then
-        [ -f "$BIN" ] || die "no such binary: $BIN"
-        printf '%s\n' "$BIN"
-        return
+        [ -f "$BIN" ] || { echo "tbo: no such binary: $BIN" >&2; return 1; }
+        return 0
     fi
     for c in .dev/build-snb/bin/test-backend-ops.exe .dev/build-snb/bin/test-backend-ops \
              .dev/build-snb-msvc/bin/test-backend-ops.exe .dev/build-snb-msvc/bin/test-backend-ops; do
-        [ -f "$c" ] && { printf '%s\n' "$c"; return; }
+        [ -f "$c" ] && { BIN=$c; return 0; }
     done
-    die "test-backend-ops not found (build: bash scripts/snb-build.sh .dev/build-snb test-backend-ops, or pass --bin)"
+    echo "tbo: test-backend-ops not found (build: bash scripts/snb-build.sh .dev/build-snb test-backend-ops, or pass --bin)" >&2
+    return 1
 }
-BIN=$(pick_bin)
+pick_bin || exit 2
 case $BIN in /*|[A-Za-z]:*) ;; *) BIN="./$BIN" ;; esac
 
 # ---------------------------------------------------------------------------------------------
@@ -180,14 +186,14 @@ MAIN_CHECKOUT=${TBO_MAIN_CHECKOUT:-C:/Users/alina/levi-cm-projects/legacy-avx-ll
 pick_sde() {
     local c
     if [ -n "$SDE" ]; then
-        [ -f "$SDE" ] || die "no such SDE binary: $SDE"
-        printf '%s\n' "$SDE"
-        return
+        [ -f "$SDE" ] || { echo "tbo: no such SDE binary: $SDE" >&2; return 1; }
+        return 0
     fi
     for c in "$ROOT"/.dev/sde-external-*/sde.exe "$MAIN_CHECKOUT"/.dev/sde-external-*/sde.exe; do
-        [ -f "$c" ] && { printf '%s\n' "$c"; return; }
+        [ -f "$c" ] && { SDE=$c; return 0; }
     done
-    die "Intel SDE not found (pass --sde PATH or set TBO_SDE)"
+    echo "tbo: Intel SDE not found (pass --sde PATH or set TBO_SDE)" >&2
+    return 1
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -305,7 +311,7 @@ budget_hit=0
 case $MODE in
     sde-subset)
         USE_SDE=1
-        SDE=$(pick_sde)
+        pick_sde || exit 2
         echo "tbo: binary  $BIN"
         echo "tbo: sde     $SDE -snb"
         echo "tbo: log dir $LOG_DIR (budget ${SDE_BUDGET}s, 1 worker, device threads $THREADS)"
@@ -316,7 +322,7 @@ case $MODE in
             n=$((n + 1))
             if [ $(( $(date +%s) - start )) -ge "$SDE_BUDGET" ]; then
                 echo "tbo: SDE budget ${SDE_BUDGET}s exhausted, not running group '$label'" >&2
-                printf '%s\t0\t4\t0\t(not run: budget)\n' "$label" >> "$GROUPS_TSV"
+                printf '%s\t0\t-\t0\t(not run: budget)\n' "$label" >> "$GROUPS_TSV"
                 budget_hit=1
                 continue
             fi
@@ -390,7 +396,7 @@ fi
 
 empty=""
 while IFS=$'\t' read -r label wall g_rc cases log; do
-    if [ "${cases:-0}" = 0 ] && [ "$g_rc" != 4 ]; then
+    if [ "${cases:-0}" = 0 ] && [ "$g_rc" != - ]; then
         empty="$empty $label"
     fi
 done < "$GROUPS_TSV"
@@ -403,12 +409,12 @@ bad_exit=""
 while IFS=$'\t' read -r label wall g_rc cases log; do
     case $g_rc in
         0) ;;
+        -) bad_exit="$bad_exit $label(not run: SDE budget)"; [ "$verdict" = PASS ] && { verdict=BUDGET; rc=4; } ;;
         124|137|143) bad_exit="$bad_exit $label(timeout)"; [ "$verdict" = PASS ] && { verdict=TIMEOUT; rc=3; } ;;
-        4) ;;
         *) bad_exit="$bad_exit $label(exit=$g_rc)"; [ "$verdict" = PASS ] && { verdict=ERROR; rc=2; } ;;
     esac
 done < "$GROUPS_TSV"
-[ -n "$bad_exit" ] && notes="$notes\nERROR: group(s) with a non-zero exit:$bad_exit"
+[ -n "$bad_exit" ] && notes="$notes\nERROR: group(s) did not pass cleanly:$bad_exit"
 
 if [ "${fail:-0}" != 0 ] || [ "${other:-0}" != 0 ]; then
     verdict=FAIL; rc=1
