@@ -111,6 +111,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 021 costmodel-v2 | pi | #10 | **merged** |
 | 022 fused-moe-gate-up (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
 | 023 backend-ops-repack-mode | – | – | starting |
+| 024 numa-planner-v2 | – | – | starting |
+| 025 q4_K-tg-kernel | – | – | starting |
+| 026 fa-q8_0-decode | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution

@@ -64,10 +64,10 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 004 | fp16-free-audit | A | – | merged #6 |
 | 005 | engram-mxfp8 | A | – | merged #7 |
 | 006 | topology-autotune-skeleton | A | – | merged #1 |
-| 007 | backend-ops-ref-gate | A+ | (001 for wiring) | open |
+| 007 | backend-ops-ref-gate | A+ | (001 for wiring) | merged #11 |
 | 008 | mxfp4-tg-kernel | B | (003 for KLD) — Opus lane | merged #8 |
 | 009 | hier-barrier | B | – | open |
-| 010 | numa-placement-planner | B | (006 schema) | open |
+| 010 | numa-placement-planner | B | (006 schema) | merged #12 |
 | 011 | field-kit-v1 | B | (001/006/007 optional) | merged #4 |
 | 012 | op-inventory | B | (002/003 optional) | merged #3 |
 | 013 | server-defaults | B | – | merged #5 |
@@ -78,9 +78,12 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 018 | src1-pack-reuse | B | (012 findings) | open |
 | 019 | avx1-src1-quantizers | B | (012 findings) | open |
 | 020 | q8_0-tg-kernel | B | (008 repack framework; coordinate) | open |
-| 021 | costmodel-v2 | B | (002, 012, 004) | open |
+| 021 | costmodel-v2 | B | (002, 012, 004) | merged #10 |
 | 022 | fused-moe-gate-up | B/M2 | (008) — Opus lane | open |
 | 023 | backend-ops-repack-mode | B | (008) | open |
+| 024 | numa-planner-v2 | B | (010, 021) | open |
+| 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | open |
+| 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
