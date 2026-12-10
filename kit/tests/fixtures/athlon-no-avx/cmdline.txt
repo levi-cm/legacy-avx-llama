@@ -1,0 +1,1 @@
+BOOT_IMAGE=/vmlinuz-6.18.66_1 root=UUID=abcd ro quiet

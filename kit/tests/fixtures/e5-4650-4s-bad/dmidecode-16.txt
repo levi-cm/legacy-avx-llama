@@ -1,0 +1,8 @@
+Handle 0x0034, DMI type 16, 23 bytes
+	Physical Memory Array
+		Location: System Board Or Motherboard
+		Use: System Memory
+		Error Correction Type: Multi-bit ECC
+		Maximum Capacity: 1536 GB
+		Error Information Handle: Not Provided
+		Number Of Devices: 48
