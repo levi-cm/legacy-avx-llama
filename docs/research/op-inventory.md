@@ -530,7 +530,8 @@ of the tiny ops the third.
 
 ### 8.3 What I would do first, given the numbers
 
-1. Nothing in §8.1 buys TG time; do them where they also cut bytes or serve PP/NUMA (#3, #4, #7).
+1. *(Revised in review, see §7.)* §8.1 does buy TG time on the 4-socket box once the barrier is
+   hierarchical (tiny-node fusion ≈ 2–3 %), and far more against mainline's flat barrier (task 009 first).
 2. The TG levers are all in §8.2 — indexer fusion is worth ~6 % of the GLM token at 128K context, mHC
    weight quantization ~1 % of the DSV4.1 token, and both are cheap.
 3. Do not spend M2 budget on a "fusion pass" for its own sake. Spend it on the MXFP4 GEMV (task 008),

@@ -36,6 +36,7 @@ owner decisions: `docs/DECISIONS.md`, upstream rules: `UPSTREAM.md`.
   Must never be restarted; nothing that needs a reboot (no WSL install). Other projects run here
   too: builds `-j4` max, `timeout` long commands, clean up processes.
   - Builds: only via `scripts/snb-build.sh` (machine-wide lock: ≤2 concurrent compiles, `-j4` each).
+  - Test/oracle/model runs: via `scripts/oracle-run.sh [--sde] -- <prog>` (machine-wide lock: ≤4 runs at once).
   - Models (D29): only random-weight tiny same-arch GGUFs or real models well under 1B
     (≈100–500M preferred). Nothing heavier.
   - Threads (D29): every model run, test or benchmark uses 1–2 threads (`-t 1`/`-t 2`,
