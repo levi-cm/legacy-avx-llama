@@ -3,16 +3,17 @@
 CPU-only inference engine for **large MoE LLMs on legacy multi-socket AVX servers**, based on
 llama.cpp, using ik_llama.cpp's CPU optimizations as a reference.
 
-> **Status:** planning. Research is in [docs/research/](docs/research/). The plan comes next.
+> **Status:** setup. Code = mainline llama.cpp snapshot (see [UPSTREAM.md](UPSTREAM.md)), GPU backends removed.
+> Research: [docs/research/](docs/research/) · decisions: [docs/DECISIONS.md](docs/DECISIONS.md) · plan: docs/PLAN.md (next).
 
 ## Target
 
 | | |
 |---|---|
 | Server | Cisco UCS C420 M3 (2012) |
-| CPUs | 4 × Intel Xeon E5-4650 (Sandy Bridge-EP), 32 cores / 64 threads, 2.7 GHz (3.3 turbo) |
+| CPUs | 4 × Intel Xeon E5-4650 (Sandy Bridge-EP), 32 cores / 64 threads, 2.7 GHz (3.3 turbo, ~2.9 all-core) |
 | ISA | AVX (256-bit float), SSE4.2, SSSE3. **No** AVX2, FMA, F16C or AVX-512 |
-| Memory | 1 TB DDR3 ECC, 16 channels, 4 NUMA nodes × 256 GB, up to 204.8 GB/s theoretical |
+| Memory | 1 TB DDR3 ECC, 16 channels, 4 NUMA nodes × 256 GB, DDR3-1333 → 170.6 GB/s theoretical, ~120 GB/s realistic |
 | OS | Linux, CPU only |
 
 Priority models: DeepSeek V4.1 Flash and GLM-5.3.
@@ -30,6 +31,16 @@ The target server is not available. Code is built and tested on modern machines 
 instruction-set restricted emulation (Intel SDE `-snb`), static throughput models (uiCA,
 llvm-mca) and theoretical analysis. Speed measured on modern hardware is **not** representative
 of the target.
+
+## Build (target-equivalent ISA)
+
+```bash
+cmake -B build -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF \
+      -DCMAKE_C_FLAGS=-march=sandybridge -DCMAKE_CXX_FLAGS=-march=sandybridge
+cmake --build build -j 4
+```
+
+On the target itself the field kit (coming in M1) does this plus tuning and tests.
 
 ## License
 

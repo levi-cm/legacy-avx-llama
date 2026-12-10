@@ -18,3 +18,11 @@
 | D14 | Swarm | as many DeepSeek V4.1 Flash (max) lanes as useful; PCAlina can take 15–20 if orchestrated; orchestrator = Claude Opus 5.5 high |
 | D15 | NUMA | "smart routing" across the 4 CPUs is very important: 256 GB/node, limited inter-socket BW |
 | D16 | Hosts | PCAlina: no restart (∴ no WSL there). Linux/WSL work → DESKTOP-PBJLEUE WSL. Agents must clean up resources after WSL/remote use |
+| D17 | Target access | remote access to the Cisco box: not sure yet → plan fully offline; field kit first |
+| D18 | Delivery | build on the box: one script (apt deps → build `-march=sandybridge` → quick tune → tests → report) |
+| D19 | Results | owner gives server owner GitHub access to the private repo; he files results as issue/PR (kit prepares the report text/files) |
+| D20 | RAM budget | box ≈95% dedicated to AI → per-node model replication OK (leave ~5% RAM/cores headroom by default) |
+| D21 | Upstream | base = mainline llama.cpp snapshot 39e0748 (2026-12-10), NO regular sync. Cherry-pick only what helps (model-arch support, CPU fixes). Drop GPU/other-ISA backends; never add AVX2/AVX-512 paths |
+| D22 | Autonomy | auto-merge after gates (SNB scan + QEMU/SDE tests + KLD quality check + Opus review); summary per milestone |
+| D23 | Name | keep `legacy-avx-llama`, llama.cpp binary names (llama-server, …) |
+| D24 | Pace | ramp: ~6 DeepSeek lanes for setup/baseline → 15–20 once task specs + oracles exist; builds capped so PCAlina's other projects keep running |

@@ -1,14 +1,46 @@
 # AGENTS.md
 
-Rules for coding agents working on this repo.
+Rules for every coding agent on this repo (Claude, Codex, Pi/DeepSeek). Read fully before work.
 
-- **Private repo.** Never change its visibility.
-- **Target ISA is Sandy Bridge:** AVX (256-bit float only), SSE4.2, SSSE3. Never emit AVX2, FMA,
-  F16C, AVX-512 or BMI1/2 instructions in target builds (`-march=sandybridge`). Every target
-  binary must pass the forbidden-instruction scan before merge.
-- **No performance claims from modern hardware.** Benchmarks on dev machines are only for
-  relative comparisons of the same kernel. Target performance comes from the cost models
-  (uiCA/llvm-mca for Sandy Bridge) and the roofline analysis in `docs/`.
-- **Correctness first:** every kernel has a reference implementation and a test that runs
-  under Intel SDE `-snb`.
-- Keep changes small and scoped to one task; report what you ran and its output.
+## What this is
+CPU-only llama.cpp fork for ONE machine class: 4 × Xeon E5-4650 (Sandy Bridge-EP), 4 NUMA nodes,
+DDR3-1333, Linux. Goal: fastest batch-1 token generation + good prompt processing for big MoE
+models (DeepSeek V4.1 Flash first, GLM-5.3), without quality loss. Background: `docs/research/`,
+owner decisions: `docs/DECISIONS.md`, upstream rules: `UPSTREAM.md`.
+
+## Hard rules
+- **Private repo.** Never change visibility. Never push to any upstream/public remote.
+- **Sandy Bridge ISA only:** AVX (256-bit float), SSE4.2, SSSE3, POPCNT, AES, PCLMUL.
+  Forbidden in target code: AVX2, FMA, F16C, BMI1/2, LZCNT, MOVBE, AVX-512, AMX, VNNI.
+  Integer SIMD is 128-bit only. No fp16 conversion instructions → use bf16/fp32 scales.
+  Every target binary must pass `docs/toolchain/snb_scan.py` (forbidden-instruction scan).
+- **No performance claims from dev hardware.** Dev machines (Zen/Haswell/…) only give relative
+  numbers for the same kernel. Target speed comes from uiCA / llvm-mca `-mcpu=sandybridge`,
+  port-0 budgets and the roofline numbers in `docs/research/target-hardware.md`.
+- **Correctness first:** each kernel has a scalar reference + test; tests must pass under an ISA
+  oracle (Intel SDE `-snb` on Intel/Windows hosts, `qemu-x86_64 -cpu SandyBridge` on Linux).
+  Quality changes need a KLD/perplexity check vs. the reference path.
+- **Lossless by default.** Only KV cache Q8 is an allowed lossy default. Quant floor is Q4.
+- **No new AVX2/AVX-512/GPU paths.** Don't keep non-x86 arch code alive for its own sake.
+- **Small scoped changes:** one task → one branch → one PR. Report exactly what you ran + output.
+
+## Merge gate (auto-merge when all pass)
+1. Build with SNB flags (README) succeeds, no new warnings in touched files.
+2. `snb_scan.py` clean on all built binaries.
+3. Unit/kernel tests pass under the ISA oracle.
+4. Quality check (KLD vs reference) for anything touching numerics.
+5. Reviewed by the orchestrator (Opus).
+
+## Dev hosts
+- **PCAlina** (Windows, main dev): repo at `C:\Users\alina\levi-cm-projects\legacy-avx-llama`.
+  Must never be restarted; nothing that needs a reboot (no WSL install). Other projects run here
+  too: builds `-j4` max, `timeout` long commands, clean up processes.
+- **DESKTOP-PBJLEUE WSL Debian:** Linux + NUMA code paths (fake NUMA / qemu `-numa`). Stop
+  anything you started there when done.
+- **Athlon X4 (Linux):** QEMU SandyBridge ISA oracle + uiCA cost model. Weak CPU: `nice`, `-j2`.
+
+## Resource rules (all hosts)
+- Cap output (`| head -200`), no unbounded searches of home dirs or agent history stores
+  (`~/.claude`, `~/.codex`, `~/.pi`, `~/.local/share/opencode`, `~/.t3`).
+- No polling loops, no daemons left running, no system changes (drivers, services, PATH).
+- Temp files in `tmp/` inside your worktree (gitignored). Dev models: < 4B params only.
