@@ -712,7 +712,7 @@ stage_server() {
         "LLAMA_MODEL=${MODEL:-}"
         "LLAMA_HOST=$host"
         "LLAMA_PORT=8080"
-        "LLAMA_CTX=16384"
+        "LLAMA_CTX=131072"   # D2: 128K-256K must stay fast; KV is small (DSV4.1 ~890 B/token)
         "LLAMA_THREADS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)"
         'LLAMA_EXTRA_ARGS="-ctk q8_0 -ctv q8_0"'
     )
@@ -760,7 +760,7 @@ stage_server() {
         printf -- '- API key: generated, stored only in `kit/server.env` (mode 600); not in this report or archive.\n'
         printf -- '- Bind address: %s:%s (auto-detected LAN IPv4; not printed into this report)\n' \
             "$([ "$ip_fallback" = 1 ] && printf '127.0.0.1' || printf '<lan-ip>')" "8080"
-        printf -- '- KV cache: `-ctk q8_0 -ctv q8_0`; context `LLAMA_CTX=16384`; threads `LLAMA_THREADS`.\n'
+        printf -- '- KV cache: `-ctk q8_0 -ctv q8_0`; context `LLAMA_CTX=131072`; threads `LLAMA_THREADS`.\n'
         printf -- '- Start (the kit never starts it): `bash kit/serve.sh /path/to/model.gguf`\n'
         printf -- '- Clients: `curl -H "Authorization: Bearer <key from kit/server.env>" http://%s:8080/v1/models`\n' \
             "$([ "$ip_fallback" = 1 ] && printf '127.0.0.1' || printf '<lan-ip>')"

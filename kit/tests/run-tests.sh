@@ -125,6 +125,7 @@ mkdir -p "$TMP/bin"
 cat >"$TMP/bin/llama-server" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$@"
+printf 'ENV_LLAMA_API_KEY=%s\n' "${LLAMA_API_KEY:-}"
 EOS
 chmod +x "$TMP/bin/llama-server"
 : >"$TMP/model.gguf"
@@ -140,13 +141,19 @@ LLAMA_API_KEY=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
 EOS
 if KIT_SERVER_ENV=$TMP/serve.env bash "$KIT/serve.sh" >"$TMP/serve-argv.log" 2>&1; then
     for needle in "--host 127.0.0.1" "--port 8080" "-c 4096" "-t 4" "-ctk q8_0" "-ctv q8_0" \
-                  "--api-key deadbeef"; do
+                  "ENV_LLAMA_API_KEY=deadbeef"; do
         if tr '\n' ' ' <"$TMP/serve-argv.log" | grep -qF -- "$needle"; then
             ok "serve.sh passes '$needle'"
         else
             bad "serve.sh does not pass '$needle'"
         fi
     done
+    # the key must reach the server via the environment only, never via argv (visible in ps)
+    if grep -v '^ENV_LLAMA_API_KEY=' "$TMP/serve-argv.log" | grep -q -e '--api-key' -e 'deadbeef'; then
+        bad "serve.sh leaks the API key into argv"
+    else
+        ok "serve.sh keeps the API key out of argv"
+    fi
     if [ "$(grep -cx -- '-ctk' "$TMP/serve-argv.log" || true)" = 1 ]; then
         ok "serve.sh passes -ctk exactly once"
     else
