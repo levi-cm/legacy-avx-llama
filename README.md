@@ -4,7 +4,7 @@ CPU-only inference engine for **large MoE LLMs on legacy multi-socket AVX server
 llama.cpp, using ik_llama.cpp's CPU optimizations as a reference.
 
 > **Status:** setup. Code = mainline llama.cpp snapshot (see [UPSTREAM.md](UPSTREAM.md)), GPU backends removed.
-> Research: [docs/research/](docs/research/) · decisions: [docs/DECISIONS.md](docs/DECISIONS.md) · plan: docs/PLAN.md (next).
+> Research: [docs/research/](docs/research/) · decisions: [docs/DECISIONS.md](docs/DECISIONS.md) · plan: [docs/PLAN.md](docs/PLAN.md).
 
 ## Target
 
