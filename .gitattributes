@@ -1,3 +1,7 @@
 # keep shell/python scripts LF so bash works in Windows worktrees
 *.sh text eol=lf
 *.py text eol=lf
+
+# snb-tune sysfs fixtures are byte-exact fixtures (tests compare them to the
+# generator); never apply CRLF conversion to them
+tools/snb-tune/tests/fixtures/** -text

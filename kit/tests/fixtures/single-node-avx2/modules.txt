@@ -1,0 +1,2 @@
+intel_idle 65536 0
+acpi_cpufreq 28672 0

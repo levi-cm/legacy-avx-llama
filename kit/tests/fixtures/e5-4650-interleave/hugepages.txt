@@ -1,0 +1,5 @@
+hugepages-1048576kB 0
+hugepages-2048kB 0
+HugePages_Total:       0
+HugePages_Free:        0
+Hugepagesize:       2048 kB

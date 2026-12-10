@@ -452,6 +452,14 @@ inline static void ggml_vec_mad_f16_f32(const int n, float * GGML_RESTRICT y, co
         const __m256 ax = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(x + i)));
         _mm256_storeu_ps(y + i, GGML_F32x8_FMA(_mm256_loadu_ps(y + i), ax, vx));
     }
+#elif defined(GGML_SNB_FP16) && defined(__AVX__)
+    // Sandy Bridge: no F16C and no vcvtph2ps, convert 8 values per step in software
+    // (bit-identical to the scalar loop: y[i] = y[i] + f32(x[i])*v, no FMA on this ISA)
+    const __m256 vx = _mm256_set1_ps(v);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 ax = ggml_snb_f16_to_f32_x8(x + i);
+        _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(y + i), _mm256_mul_ps(ax, vx)));
+    }
 #elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__ARM_FP16_FORMAT_IEEE)
     const float32x4_t vx = vdupq_n_f32(v);
     for (; i + 8 <= n; i += 8) {

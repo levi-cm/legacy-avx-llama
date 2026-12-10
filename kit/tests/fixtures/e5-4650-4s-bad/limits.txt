@@ -1,0 +1,3 @@
+real-time non-blocking time  (microseconds, -R) unlimited
+max locked memory         (kbytes, -l) 65536
+open files                         (-n) 1024

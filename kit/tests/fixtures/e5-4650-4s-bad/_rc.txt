@@ -1,0 +1,2 @@
+hugepages.txt 0
+numactl-H.txt 0

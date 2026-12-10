@@ -9,38 +9,108 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 - 2026-12-10 · First SNB-flag MSVC build on PCAlina (`.dev/build-snb-msvc`, 200/200, exit 0).
   Under SDE `-snb`: `llama-cli --version` exit 0, `test-quantize-fns` exit 0 (~9 s).
 - 2026-12-10 · `scripts/snb-build.sh`: SNB/ref-profile MSVC build with a machine-wide 2-slot lock (`-j4`).
+- 2026-12-10 · Linux baseline (planning thread, `f5827e4`): mainline builds clean with gcc `-march=sandybridge`;
+  `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
+  CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
+  port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **005 merged (#7)**: DSV4.1 Engram MXFP8 bug fixed. Root cause (real file header, range
+  request only): Unsloth's `…-engram-MXFP8.gguf` labels `per_layer_token_embd.weight` as F8_E4M3 (type 43) but
+  stores 33-byte MXFP8 blocks ([E8M0][32×E4M3]); being the only tensor in its shard, no bounds check fires and
+  get_rows reads 256-byte strides over 264-byte rows. Fix: `GGML_TYPE_MXFP8 = 44` (same id as open upstream
+  #33316; scalar dequant, GET_ROWS, gguf-py), loader re-types F8_E4M3 tensors whose stored size is exactly
+  33/32× (logged), `deepseek41` validates the Engram table (hard error on mismatch). Proof: test-mxfp8 bit-exact
+  vs Python reference under SDE; tiny gemma4 e2e KLD 0 / top-1 100 % vs unfixed KLD 1.06 / 84.6 %.
+- 2026-12-11 · **004 merged (#6)**: `docs/research/fp16-audit.md` + `simd-fp16-snb.h` (branch-free SNB fp16↔fp32,
+  bit-exact on all 2^16 / 2^32 inputs natively and under SDE; wired into `GGML_F32Cx8/Cx4_LOAD/STORE`,
+  `ggml_vec_dot_f16_f32`, new AVX1 `ggml_vec_mad_f16_f32`); logits byte-identical to baseline. 8 lanes =
+  10.3 cycles (uiCA) vs 4-cycle budget — kept exact (lossless default). **Key finding:** per-block fp16 scale
+  lookups in quantized vec_dot ≈ 13–18 % of DSV4.1 TG cycles → repack with fp32 scales (task 020 for Q8_0).
+- 2026-12-11 · **011 merged (#4)**: field kit v1 `kit/run.sh` (probe → deps → build → ISA scan → tests → tune →
+  bench → server config → redacted `REPORT.md` + tarball), `kit/serve.sh`, owner README, 38 unit tests on 5
+  machine fixtures; Athlon probe/report run with 0 key / 0 hostname leaks. **Review fixes:** API key moved
+  out of `llama-server` argv (env only, test added); default ctx 16K → 128K (D2). Build/test/tune/bench stages
+  only dry-run-verified (no Linux toolchain here).
+- 2026-12-11 · **013 merged (#5)**: server refuses non-loopback binds without a key (`--no-api-key` escape),
+  `--api-key-file` handles CRLF/BOM, KV cache default `q8_0` (flash-attn auto); PPL q8_0 60.0398 vs f16 60.0445
+  on SmolLM2-135M. Note: q8_0 KV is now the default for every tool (perplexity/KLD runs included).
+- 2026-12-11 · **012 merged (#3)**: `docs/research/op-inventory.md` + env-gated `LLAMA_OP_DUMP` graph dump
+  (off by default, bit-identical). Per token: DSV4.1 ≈ 3.4k computed nodes / ≈ 4.0k barriers, GLM ≈ 4.1k / 5.1k;
+  ≈ 78 % of nodes run scalar code; every matmul re-packs the same activation. **Review fix:** the lane's
+  barrier cost (200 cycles) was far too low for 4 sockets; corrected model: flat mainline barrier ≈ 13–38 %
+  of token time, hierarchical ≈ 3–5 % → task 009 is a real TG lever. Byte levers: indexer F32 staging
+  (≈ 1.4 GB/token GLM @128K → task 016), mHC F32 weights (−78…115 MB), comp_k F32 casts (−40 MB).
+- 2026-12-11 · `scripts/oracle-run.sh`: machine-wide run lock (≤ 4 test/SDE/model runs at once), in AGENTS.md
+  and the lane protocol (Defender + many SDE runs had PCAlina at 100 % CPU).
+- 2026-12-10 · **002 merged (#2)**: `tools/costmodel.py` (+ `tools/costmodel/target.json`, configs). Selftest 53/53
+  vs models.md. Target TG ceilings (120 GB/s, batch 1, sparse KV):
+
+  | model | profile | GB/token | ideal | replicate | shard | naive | RAM 1× |
+  |---|---|---:|---:|---:|---:|---:|---:|
+  | DSV4.1 | native | 13.02 | 9.21 | 9.14 | 7.25 | 5.11 | 501 GB |
+  | DSV4.1 | d26 | 12.82 | 9.35 | 9.28 | 7.34 | 5.19 | 501 GB |
+  | DSV4.1 | q4k | 9.49 | 12.62 | 12.49 | 9.08 | 7.01 | 515 GB |
+  | GLM-5.3 | q8 | 42.93 | 2.79 | 2.77 | 2.04 | 1.55 | 791 GB |
+  | GLM-5.3 | q4k | 23.08 | 5.10 | 5.05 | 3.74 | 2.83 | 420 GB |
+
+  PP ceiling (batch 512, int8 realistic): DSV4.1 ≈ 40 t/s, GLM ≈ 14 t/s. No profile fits ×4 replication
+  → PLAN §2.1 corrected. Doc fixes found: gate biases are [384] vectors (models.md §1.2/1.3 shape text),
+  index-K scan is 18.9 MB/token at 128K over all 8 sources (not 4.4 MB).
+- 2026-12-10 · **006 merged (#1)**: `llama-snb-tune` (tools/snb-tune): sysfs topology, BW/latency/barrier
+  microbenches, profile schema v1 (`tools/snb-tune/PROFILE.md`), 4-node + 1-node sysfs fixtures, ctest
+  `snb-tune-profile`. SDE `-snb` + QEMU SandyBridge exit 0. Target `--quick` estimate ≈ 13–15 s, 352 MiB/node.
+  Unverified until the box: mbind/THP behaviour, real wall time.
 - 2026-12-10 · Wave A task specs 001–006 + lane protocol (`docs/tasks/README.md`).
 
 ### Running (Wave A, Pi DeepSeek V4.1 Flash lanes)
 | task | lane | PR | state |
 |---|---|---|---|
 | 001 gate-scripts | – | – | starting |
-| 002 costmodel | – | – | starting |
+| 002 costmodel | pi | #2 | **merged** |
 | 003 tiny-models-kld | – | – | starting |
-| 004 fp16-free-audit | – | – | starting |
-| 005 engram-mxfp8 | – | – | starting |
-| 006 topology-autotune-skeleton | – | – | starting |
+| 004 fp16-free-audit | pi | #6 | **merged** |
+| 005 engram-mxfp8 | pi | #7 | **merged** |
+| 006 topology-autotune-skeleton | pi | #1 | **merged** |
 | 007 backend-ops-ref-gate | – | – | starting |
 | 008 mxfp4-tg-kernel (Opus) | – | – | starting |
 | 009 hier-barrier | – | – | starting |
 | 010 numa-placement-planner | – | – | starting |
-| 011 field-kit-v1 | – | – | starting |
-| 012 op-inventory | – | – | starting |
-| 013 server-defaults | – | – | starting |
+| 011 field-kit-v1 | pi | #4 | **merged** |
+| 012 op-inventory | pi | #3 | **merged** |
+| 013 server-defaults | pi | #5 | **merged** |
+| 014 bf16-snb-paths | – | – | starting |
+| 015 numa-exec (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
+| 016 indexer-fused | – | – | starting |
+| 017 avx1-tiny-ops | – | – | starting |
+| 018 src1-pack-reuse | – | – | starting |
+| 019 avx1-src1-quantizers | – | – | starting |
+| 020 q8_0-tg-kernel | – | – | starting |
+| 021 costmodel-v2 | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
-- Q8_0 TG kernel (after 008 lands the SNB repack framework), mbind loader + per-node replication
-  (consumes 010's plan), per-node expert execution, fused MoE up/gate, IQ4_NL/Q4_0 kernels.
+- Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
+  (after 015's design), fused MoE up/gate, IQ4_NL/Q4_0 kernels.
 
 ### Known facts / gotchas
 - `test-backend-ops` without `-b CPU` skips CPU and tests nothing. `-b CPU` compares against the CPU
   `use_ref` reference path: a real oracle, but slow under SDE (MUL_MAT alone > 10 min) → filtered subsets (007).
-- PCAlina has no objdump; `snb_scan.py` needs a dumpbin backend (task 001).
+- PCAlina has no objdump; `snb_scan.py` needs a dumpbin backend (task 001). Linux/ELF gate scanner:
+  `docs/toolchain/scan-isa.sh` (whitelist the dr_flac `lzcnt` hits in libmtmd).
 - `snb_scan.py` denylist has false positives (`vpcmpeqb`/`vpinsrb`/`vpextrb` xmm are AVX1-legal) and gaps (task 001).
 - Linux oracle: Athlon X4 (qemu `-cpu SandyBridge`, gcc/clang/cmake) via `.dev/ssh/athlon.sh`; it is
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
+### Follow-ups queued (from reviews)
+- Engram MXFP8: end-to-end proof on a tiny `deepseek41` with an MXFP8 Engram table once 003 lands (#7 used gemma4).
+- fp16 converter: exact fast path — movemask check "all 8 lanes normal" → 3.5-cycle normals path, else full path.
+- snb_scan.py reports 97 pre-existing heuristic hits on the baseline MSVC binaries (seen by lane 004) → triage in 001.
+- kit: `LLAMA_THREADS` = all CPUs incl. HT until the tune stage writes a profile; wire 001 gate / 006 tune /
+  007 tbo / 003 tiny models into the kit when they land; `--allow-non-snb` dev flag (kit PR open question).
+- Lanes started before 2026-12-11 don't know `scripts/oracle-run.sh`; check their SDE usage in review.
+
 ### Open questions / needs
+- D26 says the first model file is "~150 GB". DSV4.1 Flash with MXFP4 experts + Q8 rest is ≈ 298 GB weights
+  + 203 GB Engram ≈ 501 GB (Unsloth Q8_K_XL backbone 508 GB); 150 GB matches **V4** Flash (284B). Asked the
+  planning thread which file is meant. Planner handles both; no lane blocked.
 - PBJLEUE WSL has only other projects' distros (asg-build, sweep-build, cliproxy-test; Debian 12, 4 cores,
   5 GB). No dedicated distro for this repo. Fake-NUMA (`numa=fake=4`) also needs a custom WSL kernel
   cmdline. Until decided, NUMA logic is tested with sysfs fixtures + QEMU on the Athlon.
