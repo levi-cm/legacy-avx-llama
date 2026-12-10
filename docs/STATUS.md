@@ -13,6 +13,14 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **012 merged (#3)**: `docs/research/op-inventory.md` + env-gated `LLAMA_OP_DUMP` graph dump
+  (off by default, bit-identical). Per token: DSV4.1 ≈ 3.4k computed nodes / ≈ 4.0k barriers, GLM ≈ 4.1k / 5.1k;
+  ≈ 78 % of nodes run scalar code; every matmul re-packs the same activation. **Review fix:** the lane's
+  barrier cost (200 cycles) was far too low for 4 sockets; corrected model: flat mainline barrier ≈ 13–38 %
+  of token time, hierarchical ≈ 3–5 % → task 009 is a real TG lever. Byte levers: indexer F32 staging
+  (≈ 1.4 GB/token GLM @128K → task 016), mHC F32 weights (−78…115 MB), comp_k F32 casts (−40 MB).
+- 2026-12-11 · `scripts/oracle-run.sh`: machine-wide run lock (≤ 4 test/SDE/model runs at once), in AGENTS.md
+  and the lane protocol (Defender + many SDE runs had PCAlina at 100 % CPU).
 - 2026-12-10 · **002 merged (#2)**: `tools/costmodel.py` (+ `tools/costmodel/target.json`, configs). Selftest 53/53
   vs models.md. Target TG ceilings (120 GB/s, batch 1, sparse KV):
 
@@ -47,10 +55,12 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 009 hier-barrier | – | – | starting |
 | 010 numa-placement-planner | – | – | starting |
 | 011 field-kit-v1 | – | – | starting |
-| 012 op-inventory | – | – | starting |
+| 012 op-inventory | pi | #3 | **merged** |
 | 013 server-defaults | – | – | starting |
 | 014 bf16-snb-paths | – | – | starting |
-| 015 numa-exec (Opus) | – | – | starting |
+| 015 numa-exec (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
+| 016 indexer-fused | – | – | starting |
+| 017 avx1-tiny-ops | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
