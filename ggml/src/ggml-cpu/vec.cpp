@@ -435,6 +435,33 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     const size_t vl_red = __riscv_vsetvl_e32m4(n > 0 ? n : 1);
     const vfloat32m1_t vzero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
     sumf = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vsum, vzero, vl_red));
+#elif defined(GGML_SNB_FP16) && defined(__AVX__) && !defined(__F16C__)
+    // Sandy Bridge: convert 8 values at a time in-register instead of one table lookup per
+    // element, keeping the same 64-element chunks and the same ggml_vec_dot_f32 call, so the
+    // summation order (and therefore every result bit) is unchanged.
+    float tx[64];
+    for (; i + 64 <= n; i += 64) {
+        for (int j = 0; j < 64; j += 8) {
+            _mm256_storeu_ps(tx + j, ggml_snb_f16_to_f32_x8(x + i + j));
+        }
+        float v;
+        ggml_vec_dot_f32(64, &v, 0, tx, 0, y + i, 0, 1);
+        sumf += v;
+    }
+    if (i < n) {
+        const int nr = n - i;
+        int j = 0;
+        for (; j + 8 <= nr; j += 8) {
+            _mm256_storeu_ps(tx + j, ggml_snb_f16_to_f32_x8(x + i + j));
+        }
+        for (; j < nr; ++j) {
+            tx[j] = GGML_CPU_FP16_TO_FP32(x[i + j]);
+        }
+        float v;
+        ggml_vec_dot_f32(nr, &v, 0, tx, 0, y + i, 0, 1);
+        sumf += v;
+        i = n;
+    }
 #elif defined(GGML_SIMD)
     // convert chunks of x to F32 and reuse the F32 SIMD dot
     // TODO: convert F16 to F32 in-register and fuse the dot (needs a new SIMD macro); also avoid the per-chunk call overhead for tiny k
