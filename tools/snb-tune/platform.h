@@ -1,0 +1,48 @@
+// Small platform helpers: clock, affinity, NUMA memory binding, THP probing.
+// Sandy Bridge only: the spin hint is PAUSE, no other CPU-specific code here.
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+#if defined(_MSC_VER)
+#include <immintrin.h>
+#endif
+
+namespace snbtune {
+namespace platform {
+
+// Monotonic wall clock in seconds (steady_clock: no TSC assumptions).
+double now_seconds(void);
+
+// Pins the calling thread to one logical CPU. Returns false if the OS refused.
+bool pin_current_thread(int cpu);
+
+// Binds an anonymous memory range to a NUMA node.
+// Returns 0 on success, >0 on OS error (errno / GetLastError), -1 if the
+// platform or the build has no memory binding (Windows dev fallback).
+int bind_memory_to_node(void * addr, std::size_t len, int node);
+
+// Asks the kernel for transparent huge pages on [addr, addr+len).
+bool madvise_hugepage(void * addr, std::size_t len);
+
+// Huge-page backed bytes in [addr, addr+len) according to /proc/self/smaps.
+// -1 = unknown / not Linux.
+long anon_hugepages_kb(const void * addr, std::size_t len);
+
+const char * os_name(void);              // "linux" | "windows"
+std::string kernel_version(void);        // "6.12.0" | "Windows 10.0.26200"
+std::string hostname(void);
+int logical_cpus(void);
+
+// Spin-wait hint (PAUSE on SNB; no-op elsewhere).
+inline void relax_cpu(void) {
+#if defined(_MSC_VER)
+    _mm_pause();
+#else
+    __builtin_ia32_pause();
+#endif
+}
+
+}  // namespace platform
+}  // namespace snbtune
