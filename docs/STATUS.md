@@ -13,6 +13,18 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **007 merged (#11)**: `scripts/tbo.sh` — `--sde-subset` (18 op/type groups under SDE: 261/261 OK
+  in 134 s) and `--native-full` (`-b CPU -j 2`: 27 642 OK / 0 FAIL / 3 110 unsupported, none on the M1 path, in
+  25 min). Run it under `scripts/oracle-run.sh`. Gate wiring waits for 001's gate.sh.
+- 2026-12-11 · **021 merged (#10)**: cost model v2 — expert replicas r × routing (owner / least-loaded /
+  local-first), per-token sync term (op-inventory counts, flat vs hier barrier), per-type compute ceilings.
+  Orchestrator re-derived E[max]: owner 2.807 (DSV4.1) / 3.512 (GLM), r=2 least-loaded 2.086 — match.
+  **Recommended target config:** dense replicated, experts ×2 least-loaded, hierarchical barrier, fp32 scales →
+  DSV4.1 d26 ≈ 7.8 t/s (205 GB/node), GLM q4k ≈ 4.2 t/s (216 GB/node); compute ceilings 39.6 → 55.9 t/s (DSV4.1)
+  after fp32-scale repack — TG stays memory-bound.
+- 2026-12-11 · **010 merged (#12)**: NUMA placement planner (`src/llama-numa-plan.{h,cpp}`, `llama-numa-plan` tool,
+  `tests/test-numa-plan.cpp`, `docs/research/numa-plan.md`). DSV4.1 native on 4×256 GB: replicate 9.9 GB dense,
+  shard experts + Engram rows → 132 GB/node (55 %), 3.2 GB local reads/node/token, 15 MB cross-node/token.
 - 2026-12-11 · **014 merged (#9)**: bf16 on SNB, bit-exact — `ggml_vec_dot_bf16` AVX1 widen via `punpck{l,h}wd`
   (no p0 uops besides vmulps; uiCA 28 → 14 cycles / 32 elements), AVX1 `ggml_cpu_bf16_to_fp32` /
   `ggml_cpu_fp32_to_bf16` (RNE + NaN rules identical), SET_ROWS/CPY bf16 vectorized; BF16 SmolLM2 logits
@@ -82,10 +94,10 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 004 fp16-free-audit | pi | #6 | **merged** |
 | 005 engram-mxfp8 | pi | #7 | **merged** |
 | 006 topology-autotune-skeleton | pi | #1 | **merged** |
-| 007 backend-ops-ref-gate | – | – | starting |
+| 007 backend-ops-ref-gate | pi | #11 | **merged** |
 | 008 mxfp4-tg-kernel (Opus) | claude | #8 | **merged** |
 | 009 hier-barrier | – | – | starting |
-| 010 numa-placement-planner | – | – | starting |
+| 010 numa-placement-planner | pi | #12 | **merged** |
 | 011 field-kit-v1 | pi | #4 | **merged** |
 | 012 op-inventory | pi | #3 | **merged** |
 | 013 server-defaults | pi | #5 | **merged** |
@@ -96,7 +108,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 018 src1-pack-reuse | – | – | starting |
 | 019 avx1-src1-quantizers | – | – | starting |
 | 020 q8_0-tg-kernel | – | – | starting |
-| 021 costmodel-v2 | – | – | starting |
+| 021 costmodel-v2 | pi | #10 | **merged** |
 | 022 fused-moe-gate-up (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
 | 023 backend-ops-repack-mode | – | – | starting |
 
@@ -114,6 +126,10 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- NUMA planner v2: expert replication factor r=2 with least-loaded routing (costmodel v2 recommendation; 109 GB/node
+  free under the ×1 plan). Costmodel: r=4 row reports row-split semantics (E[max] 1.50); also model r=2 with experts
+  split across both holders.
+- Wire `scripts/tbo.sh --sde-subset` into `scripts/gate.sh` when 001 lands.
 - MXFP4 (#8): `test-backend-ops` mode that places weights in the repack buffer (fits 007); dedicated MXFP4 PP kernel;
   up/gate quantize the same input twice (018 covers); prefetch distance + HT on the target; NUMA placement of
   repacked experts (015); activation scratch 5 B/value (≈ 18 MB at ubatch 512, K=7168).
