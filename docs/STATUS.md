@@ -97,6 +97,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 019 avx1-src1-quantizers | – | – | starting |
 | 020 q8_0-tg-kernel | – | – | starting |
 | 021 costmodel-v2 | – | – | starting |
+| 022 fused-moe-gate-up (Opus) | – | – | starting |
+| 023 backend-ops-repack-mode | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
