@@ -9,6 +9,10 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 - 2026-12-10 · First SNB-flag MSVC build on PCAlina (`.dev/build-snb-msvc`, 200/200, exit 0).
   Under SDE `-snb`: `llama-cli --version` exit 0, `test-quantize-fns` exit 0 (~9 s).
 - 2026-12-10 · `scripts/snb-build.sh`: SNB/ref-profile MSVC build with a machine-wide 2-slot lock (`-j4`).
+- 2026-12-10 · Linux baseline (planning thread, `f5827e4`): mainline builds clean with gcc `-march=sandybridge`;
+  `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
+  CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
+  port ideas, not code. See `docs/research/build-baseline.md`.
 - 2026-12-10 · Wave A task specs 001–006 + lane protocol (`docs/tasks/README.md`).
 
 ### Running (Wave A, Pi DeepSeek V4.1 Flash lanes)
@@ -35,7 +39,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ### Known facts / gotchas
 - `test-backend-ops` without `-b CPU` skips CPU and tests nothing. `-b CPU` compares against the CPU
   `use_ref` reference path: a real oracle, but slow under SDE (MUL_MAT alone > 10 min) → filtered subsets (007).
-- PCAlina has no objdump; `snb_scan.py` needs a dumpbin backend (task 001).
+- PCAlina has no objdump; `snb_scan.py` needs a dumpbin backend (task 001). Linux/ELF gate scanner:
+  `docs/toolchain/scan-isa.sh` (whitelist the dr_flac `lzcnt` hits in libmtmd).
 - `snb_scan.py` denylist has false positives (`vpcmpeqb`/`vpinsrb`/`vpextrb` xmm are AVX1-legal) and gaps (task 001).
 - Linux oracle: Athlon X4 (qemu `-cpu SandyBridge`, gcc/clang/cmake) via `.dev/ssh/athlon.sh`; it is
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
