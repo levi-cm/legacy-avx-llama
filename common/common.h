@@ -619,8 +619,10 @@ struct common_params {
 
     bool single_turn       = false; // single turn chat conversation
 
-    ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
-    ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    // legacy-avx-llama: q8_0 KV is the only lossy default this fork allows (D8); the build is CPU-only
+    // (D21) and a quantized V cache makes llama enable flash-attn on its own. Pass f16/b32 for a lossless cache.
+    ggml_type cache_type_k = GGML_TYPE_Q8_0; // KV cache data type for the K
+    ggml_type cache_type_v = GGML_TYPE_Q8_0; // KV cache data type for the V
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
@@ -695,6 +697,7 @@ struct common_params {
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 
     std::vector<std::string> api_keys;
+    bool server_no_api_key = false; // serve a non-loopback bind without an API key (this fork refuses that by default, D27)
 
     std::string ssl_file_key  = "";                                                                         // NOLINT
     std::string ssl_file_cert = "";                                                                         // NOLINT
