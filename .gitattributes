@@ -1,3 +1,5 @@
 # keep shell/python scripts LF so bash works in Windows worktrees
 *.sh text eol=lf
 *.py text eol=lf
+# the fixed KLD corpus must be byte-identical on every host (token ids depend on it)
+scripts/tiny-models/kld-text.txt text eol=lf
