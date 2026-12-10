@@ -1,0 +1,3 @@
+# keep shell/python scripts LF so bash works in Windows worktrees
+*.sh text eol=lf
+*.py text eol=lf
