@@ -1,0 +1,230 @@
+{
+  "_doc": "Per-ggml-type TG (batch-1 GEMV) compute cost on Sandy Bridge for tools/costmodel.py (task 021 item 3). Unit: cycles per 32 weights on ONE SNB core, at the issue/p0 level, plus the fp16-scale-LUT lookups per 32 weights. Nothing here is measured on dev hardware (D30): every number is either a uop count of a kernel in this tree over the SNB port table (docs/research/target-hardware.md §3) or a uiCA/llvm-mca figure quoted from docs/research/fp16-audit.md §6.3 - see 'derivation'/'src' per row. 'today' = the code in this tree (mainline AVX1/SSSE3 branches); 'repacked' = after the D4 load-time repack (fp32 scales, nibbles pre-arranged, int16 accumulation) that PLAN §2.3 / target-hardware.md §3 'The p0 problem' describe. Each row's 'derivation' shows the arithmetic: cycles/32w = max(p0_uops/32w, total_uops/4/32w) (+ the scale-LUT term, which tools/costmodel.py adds separately from scale_lut.cycles_per_lookup).",
+  "machine": {
+    "clock_ghz": 2.9,
+    "cores_per_socket": 8,
+    "bw_local_per_socket_gbps": 30.0,
+    "src": "target.json machine.clock_ghz_all_core / cores_per_socket / memory.bw_local_per_socket_gbps; SNB issue width 4 uops/cycle and p0 = 1 uop/cycle: docs/research/target-hardware.md §3 (pmaddubsw, pmaddwd, psrlw/psllw and vmulps all execute only on p0)"
+  },
+  "mac_cost": {
+    "cycles_per_mac": 0.125,
+    "src": "docs/research/target-hardware.md §4 'int8 realistic (+pmaddwd on p0 -> 8 MAC/clk)' = 8 MAC/clk/core; 4 sockets x 8 cores x 2.9 GHz x 8 MAC/clk = 742 GMAC/s = costmodel v1's int8_gmacs_total_realistic 744 (target.json compute). Used for the attention-core and indexer-scan MACs, which have no per-type weight stream."
+  },
+  "scale_lut": {
+    "cycles_per_lookup": 1.3,
+    "src": "docs/research/fp16-audit.md §4 item 1 + §5.1: one 256 KB fp16 table lookup per 32-value weight block (2 per block: weight d and activation d), '3 uops and 1 cache access', 256 KB = exactly one SNB core's L2 (fp16-audit §1.2). Calibrated so that the d26 profile reproduces the audit's measured share: ~0.5-1.1 G lookups/token = 13-18 % of the DSV4.1 TG cycle budget (fp16-audit §1.3/§4). tools/costmodel.py --selftest checks that share.",
+    "assumed": true,
+    "caveat": "The lookup is load-port bound and evicts L1 (fp16-audit §1.2), so on a real run it costs more than 1.3 cycles; the audit calls its own 3-4 cycles/lookup 'deliberately conservative ... assuming L2 hits'. 1.3 is the throughput cost of 3 uops + 1 load in a 4-wide loop, i.e. the optimistic end."
+  },
+  "types": {
+    "q4_0": {
+      "block": 32,
+      "today": {"cycles_per_32w": 4.5, "scale_lookups_per_32w": 2.0},
+      "repacked": {"cycles_per_32w": 3.25, "scale_lookups_per_32w": 0.0},
+      "derivation": "AVX1 branch of ggml_vec_dot_q4_0_q8_0 (quants.c:825-880): per 2x32 w blocks 2 psrlw (p0) + 4 pmaddubsw (p0) + 2 pmaddwd (p0) + 1 vmulps (p0) + 1 vaddps (p1) + 6 loads + 6 p15 = 9 p0 / 2 blocks = 4.5 cycles/32 w, other uops ~15 -> (9+15)/4 = 6.0 issue cycles, so p0-bound at 4.5. repacked: nibbles pre-arranged (pand on p015 instead of psrlw) and 8 pmaddubsw accumulated in int16 before 1/4 pmaddwd (target-hardware.md §3 'the p0 problem' (a)(b)) -> 2 pmaddubsw + 0.25 pmaddwd + 1 vmulps = 3.25 p0/32 w, scales fp32 -> no LUT.",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c:783-880 (AVX1 branch, counted 2026-12-11)",
+              "docs/research/target-hardware.md §3 port table + 'The p0 problem'",
+              "docs/research/op-inventory.md §5 (Q8_0 pack per matmul)"],
+      "assumed": true,
+      "note": "Matches costmodel v1 README §4 'a naive Q4_0 SSSE3 path costs ~5-6 p0 uops per 32 weights' (which quotes target-hardware.md §4); this count lands at 4.5."
+    },
+    "q4_1": {
+      "block": 32,
+      "today": {"cycles_per_32w": 5.5, "scale_lookups_per_32w": 2.0},
+      "repacked": {"cycles_per_32w": 4.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "q4_0 + the min term (m x sum(q8) per block): +1 vmulps/vaddps equivalent per block (~1 p0/32 w). Assumed: same file, same shape as q4_0.",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c (ggml_vec_dot_q4_1_q8_0, same structure as q4_0)"],
+      "assumed": true
+    },
+    "q5_0": {
+      "block": 32,
+      "today": {"cycles_per_32w": 6.5, "scale_lookups_per_32w": 2.0},
+      "repacked": {"cycles_per_32w": 4.25, "scale_lookups_per_32w": 0.0},
+      "derivation": "q4_0 + the 5th-bit plane (1 extra load, 2 pand/psllw, 1 extra pmaddubsw per 32 w) -> +2 p0/32 w. Assumed family estimate.",
+      "src": ["docs/research/target-hardware.md §3 (extra shift/unpack work is p0)"],
+      "assumed": true
+    },
+    "q5_1": {
+      "block": 32,
+      "today": {"cycles_per_32w": 7.0, "scale_lookups_per_32w": 2.0},
+      "repacked": {"cycles_per_32w": 4.75, "scale_lookups_per_32w": 0.0},
+      "derivation": "q5_0 + q4_1's min term. Assumed family estimate.",
+      "src": ["docs/research/target-hardware.md §3"],
+      "assumed": true
+    },
+    "q8_0": {
+      "block": 32,
+      "today": {"cycles_per_32w": 4.5, "scale_lookups_per_32w": 2.0},
+      "repacked": {"cycles_per_32w": 3.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "AVX1 branch of ggml_vec_dot_q8_0_q8_0 (quants.c:1477-1500): per 2x32 w blocks 4 pmaddubsw (p0) + 2 pmaddwd (p0) + 2 vmulps (p0) + 1 vaddps + 8 loads + 2 cvt = 9 p0 / 2 blocks = 4.5 cycles/32 w; other uops ~21 -> 7.5 issue cycles, so p0-bound. repacked: scales fp32 (no LUT, no vbroadcastss-from-memory) -> 6 p0/2 blocks = 3.0.",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c:1437-1512 (AVX1 branch, counted 2026-12-11)",
+              "docs/research/target-hardware.md §3 port table"],
+      "assumed": true,
+      "note": "No nibble unpack at all, so q8_0 is *cheaper* per weight than the 4-bit formats - it pays in bytes instead (2x the weight stream). That is exactly the trade-off the per-type table is for."
+    },
+    "mxfp4": {
+      "block": 32,
+      "today": {"cycles_per_32w": 4.0, "scale_lookups_per_32w": 1.25},
+      "repacked": {"cycles_per_32w": 2.75, "scale_lookups_per_32w": 0.0},
+      "derivation": "AVX1 branch of ggml_vec_dot_mxfp4_q8_0 (quants.c:1044-1130): per 2x32 w blocks 2 psrlw (p0) + 2 pmaddubsw (p0) + 2 pmaddwd (p0) + 2 vmulps (p0) + 4 pshufb (p15, the 16-entry E2M1 LUT) + psignb/pand/paddw (p15) + 4 loads = 8 p0 / 2 blocks = 4.0 cycles/32 w. Scale: y.d via the 256 KB fp16 table (1/block) + x.e via the 1 KB E8M0 table (1/block, L1-resident -> counted 0.25) = 1.25 lookups/32 w. repacked: scales fp32, nibbles pre-arranged, int16 accumulate -> 2 pmaddubsw + 0.25 pmaddwd + 0.5 vmulps = 2.75 p0/32 w.",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c:1000-1130 (AVX1 branch, counted 2026-12-11)",
+              "docs/research/target-hardware.md §3 + PLAN §2.4 (pshufb-LUT 4-bit kernels)",
+              "docs/tasks/008-mxfp4-tg-kernel.md (the target kernel)"],
+      "assumed": true,
+      "note": "MXFP4 is the DSV4.1 expert format (D26), so this row decides the biggest single term of that model's TG."
+    },
+    "q4_k": {
+      "block": 256,
+      "today": {"cycles_per_32w": 5.4, "scale_lookups_per_32w": 0.25},
+      "repacked": {"cycles_per_32w": 3.5, "scale_lookups_per_32w": 0.0},
+      "derivation": "AVX1 branch of ggml_vec_dot_q4_K_q8_K (quants.c:2233-2330): per 256-w superblock, inner loop j=0..3 does 2 psrlw + 4 pmaddubsw + 4 pmaddwd = 10 p0 per 64 w -> 40 p0, + 1 pmaddwd + 2 vmulps/cvt = 43 p0 / 256 w = 5.4 cycles/32 w; other uops ~76 -> 30 issue cycles, so p0-bound. Scales: x.d + x.dmin via the fp16 table, 2 per superblock = 0.25/32 w, plus the scalar get_scale_min_k4 unpacking (10 scalar ALU ops per superblock, p0-free but not free). repacked: fp32 d/dmin, nibbles pre-arranged, int16 accumulate -> 2 pmaddubsw + 0.5 pmaddwd + 1 vmulps = 3.5 p0/32 w.",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c:2167-2330 (AVX1 branch, counted 2026-12-11)",
+              "docs/research/target-hardware.md §3/§4 ('complex k-/i-quants can become compute-bound on p0')",
+              "docs/research/fp16-audit.md §4 item 1 (K-quant d/dmin lookups)"],
+      "assumed": true
+    },
+    "q5_k": {
+      "block": 256,
+      "today": {"cycles_per_32w": 6.5, "scale_lookups_per_32w": 0.25},
+      "repacked": {"cycles_per_32w": 4.25, "scale_lookups_per_32w": 0.0},
+      "derivation": "q4_K + the 5th-bit plane (per 64 w: +2 pand, +1 pmaddubsw, +1 paddd) -> +8 p0 per superblock + 1 extra scale lookup (x has d, dmin, qh). Assumed from the q4_K count.",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c (ggml_vec_dot_q5_K_q8_K, same structure)"],
+      "assumed": true
+    },
+    "q6_k": {
+      "block": 256,
+      "today": {"cycles_per_32w": 7.5, "scale_lookups_per_32w": 0.5},
+      "repacked": {"cycles_per_32w": 5.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "6-bit weights are split across two planes and need an extra shift/merge per 32 w (+2 p0/32 w) plus its own 16-entry LUT (pshufb, p15): 7.5 cycles/32 w. Assumed from the q4_K count. Used by the Q4_K preset for lm_head (models.md §1.4/§2.4).",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c (ggml_vec_dot_q6_K_q8_K)"],
+      "assumed": true
+    },
+    "q2_k": {
+      "block": 256,
+      "today": {"cycles_per_32w": 8.5, "scale_lookups_per_32w": 0.5},
+      "repacked": {"cycles_per_32w": 5.5, "scale_lookups_per_32w": 0.0},
+      "derivation": "2-bit weights: 4 values/byte, so 1 byte feeds 4 weights and needs 4 nibble extractions (4 psrlw/psllw + pand per 32 w on p0/p015) + the K-quant scale unpacking. Assumed family estimate.",
+      "src": ["docs/research/target-hardware.md §4"],
+      "assumed": true
+    },
+    "q3_k": {
+      "block": 256,
+      "today": {"cycles_per_32w": 8.0, "scale_lookups_per_32w": 0.5},
+      "repacked": {"cycles_per_32w": 5.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "3-bit weights in two planes with a high-bit mask (-hmask): ~7 p0/32 w + LUT. Assumed family estimate.",
+      "src": ["docs/research/target-hardware.md §4"],
+      "assumed": true
+    },
+    "iq4_nl": {
+      "block": 32,
+      "today": {"cycles_per_32w": 6.0, "scale_lookups_per_32w": 2.0},
+      "repacked": {"cycles_per_32w": 4.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "4-bit non-linear: q4_0's shape + 4 pshufb LUT decode (p15) instead of the +/-8 offset -> 4 p0 (2 pmaddubsw + 1 pmaddwd + 1 vmulps) + 4 more issue slots. Assumed family estimate.",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c (ggml_vec_dot_iq4_nl_q8_0)"],
+      "assumed": true
+    },
+    "iq4_xs": {
+      "block": 256,
+      "today": {"cycles_per_32w": 7.0, "scale_lookups_per_32w": 0.25},
+      "repacked": {"cycles_per_32w": 4.5, "scale_lookups_per_32w": 0.0},
+      "derivation": "q4_K's shape with a non-linear 4-bit LUT and 6-bit scales: 4 pshufb/32 w on p15 + ~4.5 p0. Assumed family estimate.",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c (ggml_vec_dot_iq4_xs_q8_K)"],
+      "assumed": true
+    },
+    "iq2_s": {
+      "block": 256,
+      "today": {"cycles_per_32w": 11.0, "scale_lookups_per_32w": 0.5},
+      "repacked": {"cycles_per_32w": 6.5, "scale_lookups_per_32w": 0.0},
+      "derivation": "2-bit grid codes (1 byte = 4 weights) + a sign plane + a 1024-entry lattice LUT: ~8 p0 + 6-8 p15 uops per 32 w. Assumed family estimate; i-quants are the ones target-hardware.md §4 warns become p0-bound.",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c (ggml_vec_dot_iq2_s_q8_K)",
+              "docs/research/target-hardware.md §4"],
+      "assumed": true
+    },
+    "iq2_xs": {
+      "block": 256,
+      "today": {"cycles_per_32w": 12.0, "scale_lookups_per_32w": 0.5},
+      "repacked": {"cycles_per_32w": 7.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "iq2_s with a 512-entry codebook and 4-bit scales: slightly more LUT work. Assumed family estimate.",
+      "src": ["ggml/src/ggml-cpu/arch/x86/quants.c (ggml_vec_dot_iq2_xs_q8_K)"],
+      "assumed": true,
+      "note": "The iq2 preset uses iq2_s; iq2_xs (2.3125 bpw) is the nearest real type to models.md's nominal 2.5 bpw."
+    },
+    "fp8": {
+      "block": 32,
+      "today": {"cycles_per_32w": 48.0, "scale_lookups_per_32w": 0.0},
+      "repacked": {"cycles_per_32w": 48.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "F8_E4M3 has vec_dot_type F32 and ggml_vec_dot_f8_e4m3_f32 has AVX512/AVX2 branches only (quants.c:1231) - on SNB it falls through to ggml_vec_dot_f8_e4m3_f32_generic (quants.c:1266-1267), a scalar loop doing one 1 KB LUT load + one f32 mul-add per weight: ~1.5 cycles/weight = 48 cycles/32 w. No SNB vector decode exists in the tree and none is cheap (fp8->f32 needs per-value exponent/mantissa surgery, or a 256-entry LUT that only a gather can use); 'repacked' therefore stays at today's cost and the recommendation for fp8-weight models is to repack to q8_0/4-bit at load (D4), not to write an fp8 GEMV.",
+      "src": ["ggml/src/ggml-cpu/ggml-cpu.c:302-307 (F8_E4M3 traits: vec_dot_type F32)",
+              "ggml/src/ggml-cpu/arch/x86/quants.c:1224-1268 (AVX2+ only, else generic)",
+              "docs/research/target-hardware.md §3 (no cheap fp8 decode on SNB: no F16C/AVX2)"],
+      "assumed": true,
+      "note": "This is the reason the DSV4.1/GLM-5.3 *native* (FP8) profiles come out compute-bound while d26/q4k do not."
+    },
+    "fp8_blk32": {
+      "block": 32,
+      "today": {"cycles_per_32w": 49.0, "scale_lookups_per_32w": 0.25},
+      "repacked": {"cycles_per_32w": 49.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "Synthetic checkpoint type (FP8 E4M3 + one E8M0 scale per 32x32 block): fp8 cost + the per-32-value E8M0 scale (1 KB table, L1-resident). Same 'no SNB vector decode' caveat as fp8.",
+      "src": ["tools/costmodel.py SYNTHETIC_TYPES fp8_blk32", "as fp8"],
+      "assumed": true
+    },
+    "fp8_blk128": {
+      "block": 32,
+      "today": {"cycles_per_32w": 48.25, "scale_lookups_per_32w": 0.0625},
+      "repacked": {"cycles_per_32w": 48.25, "scale_lookups_per_32w": 0.0},
+      "derivation": "Synthetic (GLM-5.3: FP8 E4M3 + F32 scale per 128x128 block = 1 scale per 16384 weights): fp8 cost + a negligible scale term. Same caveat as fp8.",
+      "src": ["tools/costmodel.py SYNTHETIC_TYPES fp8_blk128", "as fp8"],
+      "assumed": true
+    },
+    "mxfp8": {
+      "block": 32,
+      "today": {"cycles_per_32w": 49.0, "scale_lookups_per_32w": 0.25},
+      "repacked": {"cycles_per_32w": 49.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "Synthetic (FP8 E4M3 + E8M0 per 32 values; DSV4.1 Engram table): fp8 cost + the E8M0 scale (1 KB table). Same caveat as fp8. Only used for the Engram table (48 random rows/token), so it barely moves the token.",
+      "src": ["tools/costmodel.py SYNTHETIC_TYPES mxfp8", "docs/research/models.md §1.6"],
+      "assumed": true
+    },
+    "fp4_blk16": {
+      "block": 16,
+      "today": {"cycles_per_32w": 4.5, "scale_lookups_per_32w": 2.0},
+      "repacked": {"cycles_per_32w": 3.25, "scale_lookups_per_32w": 0.0},
+      "derivation": "Synthetic (DSV4.1 KV cache: FP4 E2M1 + E4M3 scale per 16 values). Decode is mxfp4-shaped (pshufb LUT), one E4M3 scale per 16 values (1 KB table, L1) -> mxfp4's cycles with 2x the scale rate. Only used for the KV-cache read row, which is < 1 % of a DSV4.1 token.",
+      "src": ["tools/costmodel.py SYNTHETIC_TYPES fp4_blk16", "as mxfp4"],
+      "assumed": true
+    },
+    "bf16": {
+      "block": 32,
+      "today": {"cycles_per_32w": 4.0, "scale_lookups_per_32w": 0.0},
+      "repacked": {"cycles_per_32w": 4.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "ggml_vec_dot_bf16 (vec.cpp:139): widening is punpcklwd/zero (2 values/uop, p15, exact, no LUT - fp16-audit §1.6) + 4 vmulps (p0) + 4 vaddps (p1) per 32 w -> 4 p0 = 4.0 cycles/32 w; other uops ~12 -> 4 issue cycles. No scale at all, so repacking changes nothing.",
+      "src": ["ggml/src/ggml-cpu/vec.cpp:139 (ggml_vec_dot_bf16)",
+              "docs/research/fp16-audit.md §1.6 ('bf16 is the SNB-friendly 16-bit format')",
+              "docs/tasks/014-bf16-snb-paths.md"],
+      "assumed": true
+    },
+    "f16": {
+      "block": 32,
+      "today": {"cycles_per_32w": 36.0, "scale_lookups_per_32w": 0.0},
+      "repacked": {"cycles_per_32w": 30.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "f16->f32 needs the 256 KB table (no F16C): GGML_F32Cx8_LOAD = 8 scalar table loads + a stack store + a 256-bit reload, 9.00 cycles per 8 values (llvm-mca Block RThroughput; uiCA 8.00) (fp16-audit §6.3) -> 1.125 c/weight = 36 cycles/32 w, load-port bound. 'repacked' = this tree's branch-free converter, 7.50 cycles per 8 values (llvm-mca; uiCA 10.33 decoder-bound, 7.5 is the uop-cache steady state, fp16-audit §6.3) = 0.94 c/w = 30 cycles/32 w; still ~1 weight/cycle, which is why fp16-audit §5.3 says f16 'must not be a weight format on this box'. Both figures are extrapolations x4 of a quoted 8-value block throughput, not per-32-weight measurements.",
+      "src": ["docs/research/fp16-audit.md §6.3 table (uiCA/llvm-mca, 8 values/iteration)",
+              "docs/research/fp16-audit.md §5.3 (f16 weights = 5x over budget)",
+              "ggml/src/ggml-cpu/simd-mappings.h:673-712 (GGML_F32Cx8_LOAD)"],
+      "assumed": false
+    },
+    "f32": {
+      "block": 32,
+      "today": {"cycles_per_32w": 4.0, "scale_lookups_per_32w": 0.0},
+      "repacked": {"cycles_per_32w": 4.0, "scale_lookups_per_32w": 0.0},
+      "derivation": "4 ymm loads + 4 vmulps (p0) + 4 vaddps (p1) per 32 w -> 4 p0 = 4.0 cycles/32 w, other uops 12 -> 3 issue cycles. FP32 peak 371 GFLOPS/socket = 16 FLOP/clk/core (target-hardware.md §4) is the same arithmetic.",
+      "src": ["docs/research/target-hardware.md §3/§4"],
+      "assumed": true
+    }
+  },
+  "family_default": {
+    "_doc": "Fallback for a ggml type with no entry above (e.g. q8_K as a weight type, tq1_0, iq1_s). Chosen by bit width; flagged 'assumed family default' in the report so nobody quotes it as a source.",
+    "by_bits": {"1": 14.0, "2": 11.0, "3": 8.0, "4": 6.0, "5": 7.0, "6": 7.5, "8": 5.0, "16": 34.0, "32": 4.0},
+    "src": "monotone in unpack work per weight; same order as the counted rows above",
+    "assumed": true
+  }
+}
