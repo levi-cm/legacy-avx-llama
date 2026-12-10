@@ -64,11 +64,12 @@ DENY_PREFIX = (
     # BMI1 / BMI2 / ABM scalar bit ops (andn is exact-matched below: andnps/andnpd
     # are plain SSE1 and must stay clean)
     "bextr", "blsi", "blsmsk", "blsr", "tzcnt", "lzcnt", "bzhi",
-    "mulx", "pdep", "pext", "rorx", "sarx", "shlx", "shrx",
+    "mulx", "pdep", "rorx", "sarx", "shlx", "shrx",
     # Haswell/Broadwell scalar additions
     "movbe", "adcx", "adox", "rdrand", "rdseed", "clflushopt", "clwb",
-    # TSX (Haswell)
-    "xbegin", "xend", "xabort", "xtest", "xacquire", "xrelease",
+    # TSX (Haswell). xacquire/xrelease are HLE *hints* only: SNB ignores the prefix and
+    # executes the locked instruction, so they are peeled as prefixes, not denied.
+    "xbegin", "xend", "xabort", "xtest",
     # SHA / GFNI / VAES / VPCLMULQDQ / AVX-VNNI / BF16 / AMX
     "sha1", "sha256", "gf2p8", "vaes", "vpclmul", "vpdpbusd", "vpdpwssd",
     "vcvtne", "tile", "ldtilecfg", "sttilecfg",
@@ -112,9 +113,12 @@ YMM_ONLY_AVX2 = frozenset((
     "vpblendvb", "vpblendw",
 ))
 
-# Exact mnemonics that a prefix rule would over-match (andnps/andnpd are SSE1).
+# Exact mnemonics that a prefix rule would over-match:
+#   andn   - prefix of SSE1 andnps/andnpd
+#   pext   - prefix of SSE2 pextrw and SSE4.1 pextrb/d/q
 DENY_EXACT = frozenset((
     "andn",     # BMI1
+    "pext",     # BMI2
 ))
 
 # Instruction prefixes as separate mnemonic tokens in disassembly text.
@@ -124,7 +128,6 @@ PREFIX_TOKENS = frozenset((
     "lock", "rep", "repe", "repz", "repne", "repnz", "bnd", "notrack",
     "xacquire", "xrelease", "data16", "data32", "addr16", "addr32",
 ))
-TSX_PREFIX_TOKENS = frozenset(("xacquire", "xrelease"))
 
 # {k1}/{k7} masking or a bare k register operand => AVX-512 EVEX encoding.
 K_MASK_RE = re.compile(r"\{k[0-7]\}|(?:^|[ ,{])k[0-7](?![0-9])")
@@ -157,8 +160,6 @@ def classify(mnemonic: str, operands: str) -> Optional[str]:
     # Peel instruction prefixes ("lock add ...", "rep stosd", "xacquire lock add ...").
     toks = low.replace(",", " ").split()
     while mnem in PREFIX_TOKENS and toks:
-        if mnem in TSX_PREFIX_TOKENS:
-            return "tsx-prefix"
         mnem, toks = toks[0], toks[1:]
     low = " ".join(toks)
     if not mnem:
@@ -467,7 +468,11 @@ CLASSIFIER_CASES = (
     ("xend", "", "denylist"),
     ("xabort", "0x1", "denylist"),
     ("xtest", "", "denylist"),
-    ("xacquire", "lock add dword ptr [rax],eax", "tsx-prefix"),
+    ("xacquire", "lock add dword ptr [rax],eax", None),   # HLE hint, ignored by SNB
+    ("xrelease", "lock add dword ptr [rax],eax", None),
+    ("pextrw", "eax,xmm1,1", None),                       # SSE2, must stay clean
+    ("pextrb", "eax,xmm1,1", None),                       # SSE4.1
+    ("pext", "eax,ebx,ecx", "denylist"),
     ("sha1msg1", "xmm0,xmm1", "denylist"),
     ("sha256msg1", "xmm0,xmm1", "denylist"),
     ("gf2p8affineqb", "xmm0,xmm1,0", "denylist"),
