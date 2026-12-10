@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <type_traits>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -4238,6 +4240,45 @@ enum ggml_rms_norm_fuse_op {
     GGML_RMS_NORM_FUSE_OP_MUL,
 };
 
+// sum of squares for rms_norm: AVX1 float multiplies, ggml_float (= double) accumulators, i.e. the same
+// accumulator precision as the scalar loop. Only the summation order changes.
+static inline ggml_float ggml_vec_sum_sq_f32(const int64_t n, const float * x) {
+    ggml_float sum = 0.0;
+    int64_t i = 0;
+
+#if defined(__AVX__)
+    if (!ggml_cpu_snb_vec_disabled()) {
+        __m256d a0 = _mm256_setzero_pd();
+        __m256d a1 = _mm256_setzero_pd();
+        __m256d a2 = _mm256_setzero_pd();
+        __m256d a3 = _mm256_setzero_pd();
+        for (; i + 15 < n; i += 16) {
+            const __m256 v0 = _mm256_mul_ps(_mm256_loadu_ps(x + i    ), _mm256_loadu_ps(x + i    ));
+            const __m256 v1 = _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(x + i + 8));
+            a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm256_castps256_ps128(v0)));
+            a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm256_extractf128_ps(v0, 1)));
+            a2 = _mm256_add_pd(a2, _mm256_cvtps_pd(_mm256_castps256_ps128(v1)));
+            a3 = _mm256_add_pd(a3, _mm256_cvtps_pd(_mm256_extractf128_ps(v1, 1)));
+        }
+        for (; i + 7 < n; i += 8) {
+            const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(x + i));
+            a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm256_castps256_ps128(v)));
+            a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
+        }
+        const __m256d s = _mm256_add_pd(_mm256_add_pd(a0, a1), _mm256_add_pd(a2, a3));
+        __m128d h = _mm_add_pd(_mm256_castpd256_pd128(s), _mm256_extractf128_pd(s, 1));
+        h = _mm_hadd_pd(h, h);
+        sum = (ggml_float) _mm_cvtsd_f64(h);
+    }
+#endif
+
+    for (; i < n; i++) {
+        sum += (ggml_float)(x[i] * x[i]);
+    }
+
+    return sum;
+}
+
 template <ggml_rms_norm_fuse_op FUSE_OP>
 static void ggml_compute_forward_rms_norm_f32(
         const ggml_compute_params * params,
@@ -4272,11 +4313,7 @@ static void ggml_compute_forward_rms_norm_f32(
             for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
-                ggml_float sum = 0.0;
-                // worth switching to explicit SIMD?
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    sum += (ggml_float)(x[i00] * x[i00]);
-                }
+                const ggml_float sum = ggml_vec_sum_sq_f32(ne00, x);
 
                 const float mean  = sum/ne00;
                 const float scale = 1.0f/sqrtf(mean + eps);
@@ -4292,7 +4329,18 @@ static void ggml_compute_forward_rms_norm_f32(
                     const int64_t i13 = i03 % ne13;
                     const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
 
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    int64_t i00 = 0;
+#if defined(__AVX__)
+                    // same per-element formula (x*scale)*w, so bit-identical to the scalar loop
+                    if (!ggml_cpu_snb_vec_disabled()) {
+                        const __m256 vscale = _mm256_set1_ps(scale);
+                        for (; i00 + 7 < ne00; i00 += 8) {
+                            const __m256 vx = _mm256_mul_ps(_mm256_loadu_ps(x + i00), vscale);
+                            _mm256_storeu_ps(y + i00, _mm256_mul_ps(vx, _mm256_loadu_ps(w + i00)));
+                        }
+                    }
+#endif
+                    for (; i00 < ne00; i00++) {
                         y[i00] = x[i00] * scale * w[i00];
                     }
                 } else {
@@ -8849,14 +8897,20 @@ void ggml_compute_forward_timestep_embedding(
 
 // ggml_compute_forward_argsort
 
+// (key, index) pair: the same std::sort algorithm with the same comparison results as sorting the
+// indices through an indirection, but without one extra load per comparison.
+struct ggml_argsort_kv {
+    float   key;
+    int32_t idx;
+};
+
 template<enum ggml_sort_order order>
-struct cmp_argsort {
-    const float * data;
-    bool operator()(int32_t a, int32_t b) const {
+struct cmp_argsort_kv {
+    bool operator()(const ggml_argsort_kv & a, const ggml_argsort_kv & b) const {
         if constexpr (order == GGML_SORT_ORDER_ASC) {
-            return data[a] < data[b];
+            return a.key < b.key;
         } else {
-            return data[a] > data[b];
+            return a.key > b.key;
         }
     }
 };
@@ -8883,21 +8937,26 @@ static void ggml_compute_forward_argsort_f32(
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
+        std::vector<ggml_argsort_kv> kv(ne0);
         for (int64_t j = 0; j < ne0; j++) {
-            dst_data[j] = j;
+            kv[j] = { src_data[j], (int32_t) j };
         }
 
         switch (order) {
             case GGML_SORT_ORDER_ASC:
-                std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_ASC>{src_data});
+                std::sort(kv.begin(), kv.end(), cmp_argsort_kv<GGML_SORT_ORDER_ASC>{});
                 break;
 
             case GGML_SORT_ORDER_DESC:
-                std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_DESC>{src_data});
+                std::sort(kv.begin(), kv.end(), cmp_argsort_kv<GGML_SORT_ORDER_DESC>{});
                 break;
 
             default:
                 GGML_ABORT("invalid sort order");
+        }
+
+        for (int64_t j = 0; j < ne0; j++) {
+            dst_data[j] = kv[j].idx;
         }
     }
 }
@@ -11753,24 +11812,67 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
+    if (gated) {
+        // the weights are a per-element sigmoid (expf): no bit-exact vector form, keep the scalar loop
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t i0 = ir % n_embd;
+            const int64_t it = ir / n_embd;
+
+            float sum = 0.0f;
+            for (int64_t ih = 0; ih < hc; ++ih) {
+                const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2));
+                const float gv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2));
+                const float wv = 1.0f / (1.0f + expf(-gv));
+                sum += xv * wv;
+            }
+
+            *(T *) ((char *) dst->data + i0*nbd0 + it*nbd1) = type_conversion_table<T>::from_f32(scale * sum);
+        }
+        return;
+    }
+
+    // out[i0, it] = scale * sum_ih x[i0, ih, it]*w[ih, it] -- i0 is the contiguous axis, so 8 streams
+    // are done per AVX1 iteration with the same operation order per element (x*w accumulated from 0,
+    // then scaled), i.e. bit-identical to the scalar loop below.
+    for (int64_t ir = ir0; ir < ir1; ) {
         const int64_t i0 = ir % n_embd;
         const int64_t it = ir / n_embd;
+        const int64_t n  = MIN(n_embd - i0, ir1 - ir);
 
-        float sum = 0.0f;
-        for (int64_t ih = 0; ih < hc; ++ih) {
-            const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2));
-            float wv;
-            if (gated) {
-                const float gv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2));
-                wv = 1.0f / (1.0f + expf(-gv));
-            } else {
-                wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
+        int64_t k = 0;
+        if constexpr (std::is_same_v<T, float>) {
+#if defined(__AVX__)
+            if (!ggml_cpu_snb_vec_disabled()) {
+                const __m256 vscale = _mm256_set1_ps(scale);
+                for (; k + 7 < n; k += 8) {
+                    __m256 acc = _mm256_setzero_ps();
+                    for (int64_t ih = 0; ih < hc; ++ih) {
+                        const __m256 xv = _mm256_loadu_ps((const float *) ((const char *) x->data +
+                                    (i0 + k)*nbx0 + ih*nbx1 + it*nbx2));
+                        const __m256 wv = _mm256_set1_ps(*(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
+                        acc = _mm256_add_ps(acc, _mm256_mul_ps(xv, wv));
+                    }
+                    _mm256_storeu_ps((float *) ((char *) dst->data + (i0 + k)*nbd0 + it*nbd1),
+                            _mm256_mul_ps(vscale, acc));
+                }
             }
-            sum += xv * wv;
+#endif
         }
 
-        *(T *) ((char *) dst->data + i0*nbd0 + it*nbd1) = type_conversion_table<T>::from_f32(scale * sum);
+        for (; k < n; ++k) {
+            const int64_t i0k = i0 + k;
+
+            float sum = 0.0f;
+            for (int64_t ih = 0; ih < hc; ++ih) {
+                const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data + i0k*nbx0 + ih*nbx1 + it*nbx2));
+                const float wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
+                sum += xv * wv;
+            }
+
+            *(T *) ((char *) dst->data + i0k*nbd0 + it*nbd1) = type_conversion_table<T>::from_f32(scale * sum);
+        }
+
+        ir += n;
     }
 }
 
@@ -11849,26 +11951,62 @@ static void ggml_compute_forward_dsv4_hc_post_t(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0     = ir % n_embd;
-        const int64_t idst   = (ir / n_embd) % hc;
-        const int64_t it     = ir / (n_embd * hc);
+    // out[i0, idst, it] = x[i0, it]*post[idst, it] + sum_isrc residual[i0, isrc, it]*comb[idst, isrc, it]
+    // i0 is the contiguous axis: 8 of them per AVX1 iteration, same operation order per element as the
+    // scalar loop below (x*p first, then the residual terms in isrc order), so bit-identical.
+    for (int64_t ir = ir0; ir < ir1; ) {
+        const int64_t i0   = ir % n_embd;
+        const int64_t idst = (ir / n_embd) % hc;
+        const int64_t it   = ir / (n_embd * hc);
+        const int64_t n    = MIN(n_embd - i0, ir1 - ir);
 
-        const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data    + i0*nbx0 + it*nbx1));
         const float pv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) post->data + idst*nbp0 + it*nbp1));
 
-        float sum = xv * pv;
-        if (comb) {
-            for (int64_t isrc = 0; isrc < hc; ++isrc) {
-                const float rv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2));
-                const float cv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2));
-                sum += rv * cv;
+        int64_t k = 0;
+        if constexpr (std::is_same_v<T, float>) {
+#if defined(__AVX__)
+            if (!ggml_cpu_snb_vec_disabled()) {
+                const __m256 vpv = _mm256_set1_ps(pv);
+                for (; k + 7 < n; k += 8) {
+                    __m256 acc = _mm256_mul_ps(_mm256_loadu_ps((const float *) ((const char *) x->data +
+                                (i0 + k)*nbx0 + it*nbx1)), vpv);
+                    if (comb) {
+                        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                            const __m256 rv = _mm256_loadu_ps((const float *) ((const char *) residual->data +
+                                        (i0 + k)*nbr0 + isrc*nbr1 + it*nbr2));
+                            const __m256 cv = _mm256_set1_ps(*(const float *) ((const char *) comb->data + idst*nbc0 + isrc*nbc1 + it*nbc2));
+                            acc = _mm256_add_ps(acc, _mm256_mul_ps(rv, cv));
+                        }
+                    } else {
+                        acc = _mm256_add_ps(acc, _mm256_loadu_ps((const float *) ((const char *) residual->data +
+                                    (i0 + k)*nbr0 + idst*nbr1 + it*nbr2)));
+                    }
+                    _mm256_storeu_ps((float *) ((char *) dst->data + (i0 + k)*nbd0 + idst*nbd1 + it*nbd2), acc);
+                }
             }
-        } else {
-            sum += type_conversion_table<T>::to_f32(*(const T *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2));
+#endif
         }
 
-        *(T *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = type_conversion_table<T>::from_f32(sum);
+        for (; k < n; ++k) {
+            const int64_t i0k = i0 + k;
+
+            const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data    + i0k*nbx0 + it*nbx1));
+
+            float sum = xv * pv;
+            if (comb) {
+                for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                    const float rv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) residual->data + i0k*nbr0 + isrc*nbr1 + it*nbr2));
+                    const float cv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2));
+                    sum += rv * cv;
+                }
+            } else {
+                sum += type_conversion_table<T>::to_f32(*(const T *) ((const char *) residual->data + i0k*nbr0 + idst*nbr1 + it*nbr2));
+            }
+
+            *(T *) ((char *) dst->data + i0k*nbd0 + idst*nbd1 + it*nbd2) = type_conversion_table<T>::from_f32(sum);
+        }
+
+        ir += n;
     }
 }
 
