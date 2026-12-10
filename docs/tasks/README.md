@@ -68,13 +68,15 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 008 | mxfp4-tg-kernel | B | (003 for KLD) — Opus lane | open |
 | 009 | hier-barrier | B | – | open |
 | 010 | numa-placement-planner | B | (006 schema) | open |
-| 011 | field-kit-v1 | B | (001/006/007 optional) | open |
+| 011 | field-kit-v1 | B | (001/006/007 optional) | merged #4 |
 | 012 | op-inventory | B | (002/003 optional) | merged #3 |
-| 013 | server-defaults | B | – | open |
+| 013 | server-defaults | B | – | merged #5 |
 | 014 | bf16-snb-paths | B | – | open |
 | 015 | numa-exec | B | (010 plan) — Opus lane | open |
 | 016 | indexer-fused | B | (012 findings) | open |
 | 017 | avx1-tiny-ops | B | (012 findings) | open |
+| 018 | src1-pack-reuse | B | (012 findings) | open |
+| 019 | avx1-src1-quantizers | B | (012 findings) | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
