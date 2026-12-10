@@ -26,3 +26,9 @@
 | D22 | Autonomy | auto-merge after gates (SNB scan + QEMU/SDE tests + KLD quality check + Opus review); summary per milestone |
 | D23 | Name | keep `legacy-avx-llama`, llama.cpp binary names (llama-server, …) |
 | D24 | Pace | ramp: ~6 DeepSeek lanes for setup/baseline → 15–20 once task specs + oracles exist; builds capped so PCAlina's other projects keep running |
+| D25 | Server access | nobody here has access to the server; no early probe run. The server owner tests only with the full kit (M1). The kit must still start with a probe step (topology, DIMMs, bandwidth, BIOS/kernel checks) |
+| D26 | First model file | DeepSeek V4.1 Flash GGUF with native MXFP4 routed experts + Q8/FP8 rest (~150 GB). MXFP4 TG kernel = first kernel priority; K-quants later |
+| D27 | Server exposure | LAN use, API key on by default (`llama-server --api-key`); kit generates a key and binds to the LAN interface; configurable |
+| D28 | Run hours | lanes may run 24/7, no quota cap; only PCAlina load limits apply (≤2 concurrent compiles at -j4, keep RAM headroom) |
+| D29 | PCAlina test load | model runs on PCAlina: only very light models (random-weight tiny same-arch GGUFs, or real models well under 1B, ≈100–500M preferred). Every model run/test/bench there uses 1–2 threads (`-t 1`/`-t 2`, `--threads-batch 2`, test-backend-ops single-threaded). Compiles: ≤2 at once, `-j4` |
+| D30 | Dev scope | never download/run full DSV4.1 Flash / GLM-5.3 or any large model on a dev machine; tiny same-arch models only. **Do not optimize disk→RAM streaming, mmap paging or partial offload** — the target holds the whole model in 1 TB RAM; loading must be correct and NUMA-placed, not fast. Target perf comes from estimation (uiCA/llvm-mca SNB, port-0 budgets, roofline/bytes-per-token from `docs/research/target-hardware.md`) + correctness under SDE/QEMU |
