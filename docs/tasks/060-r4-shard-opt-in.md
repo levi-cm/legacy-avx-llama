@@ -1,29 +1,33 @@
-# 060 — Row-shard opt-in for the Q4_K / IQ4_NL / IQ4_XS / Q4_0 / Q8_0 (/ Q6_K) R4 repacks
+# 060 — NUMA opt-in (node replicas + expert row-shards) for the Q4_K / Q4_0 / IQ4_NL / IQ4_XS (/ Q6_K) R4 repacks
 
-M2 · branch `task/060-r4-shard-opt-in` · **starts after 040 lands** (040 makes repack and NUMA compose; this extends it to every
-format) · builds on #29 (`CPU_NUMA_SHARD`, row-split hook, MXFP4 R4 `numa_shard_ok`), #25 (Q4_K R4), #33/#39 (Q4_0/IQ4 R4),
-#32 (Q8_0 R4), 034 (Q6_K R4, if merged).
+M2 · branch `task/060-r4-numa-opt-in` · **starts after #42 (task 040) lands** · builds on #42 (`CPU_NUMA_REPL_PACKED`, layout
+interface in `traits.h`, plug-in steps in `docs/tasks/README.md` "Repack × NUMA"), #29 (`CPU_NUMA_SHARD`), #25 (Q4_K R4),
+#33/#39 (Q4_0/IQ4 R4 + PP GEMM), 034 (Q6_K R4, if merged).
 
 ## Why
-Only the MXFP4 R4 traits return `numa_shard_ok() == true` (`ggml/src/ggml-cpu/repack.cpp`, `traits.h:42`). On the target, routed
-experts are row-sharded by node (D26-note, #29). Sharded experts of any other format fall back to the plain layout and
-`ggml_compute_forward_mul_mat_id`: no SNB kernel and no in-loop prefetch, so each 4 KiB page of a ~216 KiB slice restarts cold
-(#40, `docs/research/expert-prefetch-model.md` §6.2). GLM-5.3 q4k (the second model) runs every routed expert this way.
+After #42 only MXFP4 R4 and Q8_0 R4 are NUMA-aware. Every other SNB repack stays ×1 in its own buffer under `--numa replicate`:
+dense weights get the SNB kernel but no node-local copy (≈ 3 of 4 reads remote / interleaved), routed experts get no row-shard and
+fall back to the plain layout without in-loop prefetch (#40 §6.2). #42's cost model: GLM-5.3 q4k with dense Q4_K ×1 on the repack
+kernel is the "kernel wins" branch, **5.10 … 3.49 t/s vs 5.03** with placement → GLM-5.3 (second target model) depends on this.
 
 ## Work
-1. For each R4 traits class: implement what #29 needed for MXFP4 R4 (repack per node part, row ranges in multiples of the 4-row
-   interleave, compute on the local rows only) and return `numa_shard_ok() = true`. Reuse 040's code paths; no per-format copies of
-   the shard logic.
-2. MUL_MAT_ID duplicate-id row map sizing (hotfix 3da0ce3 pattern) and the #27 batch-invariance bound must hold per part.
-3. Bytes rule (protocol 6a): no layout change; the per-node part is the same bytes as its rows.
+Follow #42's plug-in steps 1–5 for each format, **Q4_K first** (GLM-5.3), then Q4_0/IQ4_NL/IQ4_XS (one traits template, #33), then
+Q6_K if 034 has merged:
+1. `layout_traits(t)` on the buffer type; `layout_name`, `repack`, `repacked_size`, `layout_supports_op` on the traits.
+2. Every kernel reads the weight via `ggml_cpu_src_data(params, src0)` → `numa_repl_ok() = true`.
+3. MUL_MAT_ID (incl. the PP GEMM of #39 and any fused path) splits rows with `ggml_cpu_mmid_work_init` and reads experts with
+   `ggml_cpu_mmid_expert_data`; the R4 layout keeps row r at `r * nb01` → `numa_shard_ok() = true`. Keep the duplicate-id row-map
+   sizing (hotfix 3da0ce3) and the #27 batch-invariance bound (n ≤ 16 on the per-column path) per part.
+4. No layout or byte change (protocol 6a). No "step aside under NUMA" guards.
 
 ## Oracle / proof
-- `GGML_NUMA_FAKE_NODES=2` and `=4` with `--numa replicate`: `test-numa-shard` extended to every format (incl. odd row counts that are
-  not multiples of 4 × nodes → refusal path), `test-backend-ops -b CPU --repack` MUL_MAT_ID groups, under SDE via
-  `scripts/oracle-run.sh --sde`, single worker.
-- KLD bitexact (sharded vs unsharded, same build) on tiny `glm-dsa` (Q4_K) and `qwen3moe` with IQ4/Q4_0/Q8_0 experts.
-- Linux: one fake-NUMA run on the Athlon (QEMU `-cpu SandyBridge -numa`) per format.
-- `bash scripts/gate.sh` PASS. Builds via `scripts/snb-build.sh` (lock); runs via `scripts/oracle-run.sh`, 1–2 threads (D29).
+- `tests/test-numa-repack.cpp` rows per format (probe + bit-identical vs the format's own buffer + poison), `test-numa-shard`
+  extended, under SDE via `bash scripts/oracle-run.sh --sde -- ...`, single worker, `GGML_NUMA_FAKE_NODES=2` and `=4`.
+- Logits byte-identical NUMA off vs `GGML_NUMA_FAKE_NODES=2 --numa replicate` on tiny `glm-dsa` q4_k, `qwen3moe` q4_0/iq4_nl, and
+  `GGML_NUMA_TRACE=1` showing each weight's buffer type + layout. One 4-node QEMU run on the Athlon (`-cpu SandyBridge`).
+- `tools/costmodel.py` GLM-5.3 q4k row before/after (D30: model only).
+- `bash scripts/gate.sh` PASS. Builds via `scripts/snb-build.sh` (lock); runs via `scripts/oracle-run.sh` (lock), 1–2 threads (D29).
 
 ## Done when
-Every SNB R4 format can serve row-sharded experts with its own kernel; oracles green; the planner (010/024) lists the formats.
+Every SNB R4 format gets node replicas (dense) and row-shards (experts) with its own kernel under `--numa replicate`; logits
+byte-identical; gate green.

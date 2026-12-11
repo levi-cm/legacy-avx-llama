@@ -1,7 +1,7 @@
 # 059 — DSV4.1 mHC: fuse the `hc_mixes` chain (RMSNorm → hc_fn GEMV → pre/post/comb) into one CPU op
 
-M2 · branch `task/059-mhc-mix-fusion` · Opus lane · **starts after 050 lands** (050 bisects the DSV4 graph drift and may touch
-these ops) · builds on #13/#20 (HC_PRE/POST/COMB fused ops, AVX1 tiny ops), #3 (op inventory, `LLAMA_OP_DUMP`).
+M2 · branch `task/059-mhc-mix-fusion` · Codex lane (050 landed as #43: the DSV4.1 drift was q8_0 KV + #32's reduction order,
+not a bug) · builds on #13/#20 (HC_PRE/POST/COMB fused ops, AVX1 tiny ops), #3 (op inventory, `LLAMA_OP_DUMP`).
 
 ## Why
 `docs/research/op-inventory.md` §8.1 #1: mHC is DSV4.1's largest node/barrier block (≈ 27 % of its ≈ 3.4k nodes per token). Every node
@@ -25,7 +25,8 @@ SCALE(_BIAS) each, then the fused HC_COMB. Only HC_PRE / HC_COMB / HC_POST are f
 - `test-backend-ops -b CPU -o DSV4_HC_MIX` (new test cases, incl. n_tokens 1, 2, 7, 64) under SDE via `bash scripts/oracle-run.sh --sde`,
   single worker; add to `scripts/tbo.sh` SUBSET.
 - `bash scripts/kld.sh` on tiny `deepseek41`: fused vs unfused, same build, same flags → **bitexact** mode if the order matches,
-  else numerics mode at the 003 floor. Note 050's finding and use its fixed baseline.
+  else `scripts/kld-truth.sh` (#43): fused and unfused must be equally far from the F32 truth run. Use the f32 tiny model
+  `tiny-deepseek41-f32.gguf` (loads again after the orchestrator's loader fix) and the q8_0 one.
 - Nodes/barriers per token before vs after (op dump) and the costmodel delta for DSV4.1 d26 at 32 threads, hier barrier (D30: no
   timing from PCAlina as a target claim). PP: same node count drop at ubatch 512.
 - `bash scripts/gate.sh` PASS. Builds via `scripts/snb-build.sh` (lock, ≤ 2 at `-j4`); runs via `scripts/oracle-run.sh`, 1–2 threads (D29).
