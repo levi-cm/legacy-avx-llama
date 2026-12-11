@@ -172,7 +172,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 077 | graph-reference-review | review | (all graph/fusion work) — Opus | merged #67 |
 | 078 | server-lan-review | review | (011, 013, 036, 042) — Opus | merged #64 |
 | 079 | server-request-limits | serving | (078 #64) — Opus | open |
-| 080 | glm-latent-norm-eps | model | (077 #67) — Opus | open |
+| 080 | glm-latent-norm-eps | model | (077 #67) — Opus | merged #72 |
 | 081 | q8_0-r4-3d-wo-a | M3 | (020 #32, 043 #69, 040 #42) — Codex | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
