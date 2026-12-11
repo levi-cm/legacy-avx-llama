@@ -41,9 +41,18 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
     token-identical to its cold single-slot reference; shared `scripts/server_test_utils.py`.
   - **098**: the field kit reads `/proc/PID/numa_maps` and reports page residency against the load plan (QEMU 4-node replay: 0
     off-plan pages, all 512 injected redirects detected).
-- 2026-12-12 · **In the gate (train D)**: #94 (101, node-local output head: row-split by node, 0 extra RAM, +3.78 % DS / +2.01 % GLM
-  TG modelled) + #95 (102, shared sparse FA decode setup, +1.02 % GLM TG modelled). Running: 103 (Q8_0 R4 PP schedule), 1 Sol lane
-  (D36 pacing: Codex usage still a little ahead of the line).
+- 2026-12-12 · **Train D merged: 101 (#94), 102 (#95)** (Sol). Gate on main + both PASS (numa-plan/repl/shard/repack/kv, numa-spec,
+  graph-ref, serving-determinism).
+  - **101**: `output.weight` under `--numa replicate` is row-split by node (each node owns and computes a vocab row range, single
+    copy, 0 extra RAM; Q8_0 / Q6_K / F16 / F32); interleave fallback when the split exceeds a node's budget; tied embeddings keep
+    the shared interleaved table. Logits byte-identical NUMA off vs 2/4 fake nodes (SDE). Model: +3.78 % DSV4.1 / +2.01 % GLM TG at
+    128K/32T. Physical Linux placement is checked by the kit's numa_maps report (#79) on the box.
+  - **102**: GLM split-KV decode builds each sparse visible-column list once per (query, 512-row chunk) and shares it across head
+    blocks; Q packed once per head. Chunk grid, merge and #75 flush order unchanged (logits byte-identical). Model: −2.67 ms/token,
+    +1.02 % GLM TG at 128K/32T.
+- 2026-12-12 · **In the gate (train E)**: #96 (103, Q8_0 R4 PP tile 75.75 → 68.00 cycles / 512 MAC = the p0 bound, +4.83 % DSV4.1 PP
+  modelled; GCC QEMU 30 120 PP outputs bit-identical, SmolLM2 truth ratio 1.000, MSVC loop unchanged). No new lanes for now: the
+  remaining v3 levers are ≤ ~1 % / low confidence, and spec-depth selection needs field acceptance data (kit run on the box).
 - 2026-12-11 · **Athlon GCC gate on main 6666475 PASS** (`scripts/gate-linux-remote.sh`, first real run after #84): GCC build 33 min
   (nice, -j2), 48 ELF binaries scan-clean, QEMU SandyBridge subset PASS (backend-ops CPU-ref MUL_MAT, fp16/bf16/mxfp8/mxfp4-glu, tiny
   ops, numa-plan/repl, tune-profile, llama-cli/bench/server smoke); model-backed suites are PCAlina-only by design.
