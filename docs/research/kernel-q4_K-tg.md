@@ -176,9 +176,44 @@ ran on the Athlon X4. All numbers assume L1 hits.
 * **Not measured, needs the field kit:** real DRAM rate per core with 8 threads per socket; whether the
   576 B software prefetch helps; HT on/off.
 
+## 6b. Prompt processing (protocol item 6b)
+
+A repacked weight can only be read by its own kernels, so the repack also owns PP. On this branch the SNB build has no
+Q4_K PP GEMM, so `n > GGML_CPU_BATCH_INVARIANT_N` (16) columns run through the same GEMV kernel in **4-column chunks
+over ~64 KB row tiles** (`tensor_traits_q4_K_r4_snb::run`, L2-resident weight tile). At n = 512 that is 128 chunks per
+row tile. Measured with uiCA `-arch SNB` (L1/L2 hit assumption) against the plain paths, per weight and column:
+
+| path (n = 512 uses this) | unit | uiCA cycles | cyc / weight·column | MAC/cycle |
+|---|---|---|---|---|
+| **this layout, 4-column chunks** | 4 rows × 256 k × 4 cols = 4096 MACs | **384.75** | **0.0939** | **10.65** |
+| plain tiled Q4_K GEMM (`tiled_run_microtile_avx<32,true,0,1>`, #31/#27 path for plain weights) | 256 weights × 4 cols = 1024 MACs: 8 × 17.00 inner (s loop) + 23.50 epilogue | **159.5** | 0.1558 | **6.42** |
+| plain per-column `ggml_vec_dot_q4_K_q8_K` (the ≤ 16 token path) | 256 weights × 1 col | 50.50 | 0.1973 | 5.07 |
+
+* **PP is not slower with the repack: 1.66× the plain tiled Q4_K GEMM** (10.65 vs 6.42 MAC/cycle) and 2.10× the plain
+  per-column loop. The tiled kernel is port-0 bound at **16 p0 uops per 128 MACs** (one `pmaddwd` per `pmaddubsw`,
+  because it folds the int16 scale into every widening) plus a 23.5-cycle scalar epilogue per 1024 MACs (per-column
+  horizontal sums, `vmulss` chain, read-modify-write of the `buf` accumulator). The R4 kernel chains 8 `pmaddubsw` in
+  int16 and reduces with lanes = rows, so it pays 12 `pmaddwd` per 4 rows × 256 k × 4 cols, and no horizontal sum.
+* Modelled GLM-5.3 Q4_K prefill ceiling (weight GEMM only, 32 cores × 2.9 GHz, 4.11e10 weights/token): **41.6 tok/s**
+  here vs 14.5 tok/s for the tiled GEMM (the cost model's old "≈ 14 tok/s" figure) and 11.4 tok/s for the plain loop.
+* Honest limits of that number: L1/L2-hit uiCA model, weight GEMM only (no attention/indexer/KV), and at n = 512 the
+  weights are re-read once per 4-column chunk from the 64 KB L2 tile (≈ 1.5 B/cycle at 10.65 MAC/cycle, well inside L2
+  bandwidth, but not free). A wider column tile is the obvious next step (see task 044 below); extrapolating the
+  measured per-column slope (86.5 cycles per 1024 weights per extra column) an 8-column chunk would give ≈ 11.2
+  MAC/cycle (+5 %), which is why it is not done here.
+* **Batch invariance (#27, `GGML_CPU_BATCH_INVARIANT_N = 16`):** every output element is an independent dot product over
+  the 256-blocks, so m = 1..17 columns are **bit-identical** to m = 1 (the 1..4 / > 4 column chunking only decides which
+  call computes a column). `tests/test-q4k-repack.cpp` asserts exactly that (`m = 2, 9, 16, 17` vs `m = 1`, 0 differing
+  elements), so speculative verification cannot diverge from plain decoding, and the per-column path is kept for
+  5 ≤ n ≤ 16 as the protocol asks.
+* **GEMM-friendly for task 044:** the nibble interleave is 4 rows × 8 k-blocks per 16-byte load, the per-block scales
+  (`+512/+528/+544`, 4 rows × 4 sub-block fields each) and fp16 `d`/`dmin` (`+560`) are at fixed offsets, and the 6-bit
+  unpack is per block and column-independent — a PP GEMM only has to widen the column dimension (2 or 4 accumulator
+  sets) and can keep the whole GEMV block loop as is.
+
 ## 7. Correctness
 
-`tests/test-q4k-repack.cpp` runs 121 cases (1 and 2 threads) and compares up to four paths on the same weights:
+`tests/test-q4k-repack.cpp` runs 128 cases (1 and 2 threads) and compares up to four paths on the same weights:
 
 * `plain` — plain buffer, `ggml_vec_dot_q4_K_q8_K` (AVX1): the independent check of the *load-time layout*;
 * `rep` — CPU_REPACK buffer, the new SIMD kernel;
@@ -194,8 +229,9 @@ bytes than the plain ones (protocol 6a). Shapes: k = 256..6144 (1..24 blocks), n
 batched src1, the real-model shape k = 1536 × n = 576 × m = 1..8 (SmolLM2 `ffn_down`), `MUL_MAT_ID` broadcast
 (`n11 = 1`, up/gate) and per-slot (`n11 = n_used`, down), 6–16 experts, the same shapes with **repeated expert ids
 inside a token's row** (`id = 0` for every slot, so one expert owns `n_ids · n_tokens` map rows — the full
-per-expert capacity), and the shapes the repack must refuse (`ne[1] % 4 != 0`). The test fails if a supported
-shape is not actually repacked (`tensor->extra == nullptr`), so it cannot pass vacuously.
+per-expert capacity), 4 batch-invariance cases (m = 2, 9, 16, 17 columns bit-identical to m = 1, §6b), and the
+shapes the repack must refuse (`ne[1] % 4 != 0`). The test fails if a supported shape is not actually repacked
+(`tensor->extra == nullptr`), so it cannot pass vacuously.
 
 `MUL_MAT_ID` row map: `ggml` allows the same expert id to appear more than once in a token's id row, so the
 per-expert map (and `work_size`) is sized `n_ids · n_tokens` per expert, not `n_tokens`. Getting this wrong is
@@ -231,7 +267,8 @@ The numbers are also **identical to the previous (4.75 bpw) revision of this PR*
   loop-invariant constants + the fp16 converter's own). uiCA's port-0 figure is 117.0, the measured throughput
   130.0; if the field kit ever shows the kernel within 2× of the memory bound, revisit (`-O3`, a tighter
   constant set, or processing 2 sub-block pairs per iteration).
-* PP: a real GEMM on this layout (U4S, `ik-llamacpp-cpu.md` §5.2) instead of the 4-column chunking.
+* PP: a real GEMM on this layout (**task 044**): 8- or 16-column tiles with 2/4 accumulator sets, one 6-bit unpack
+  and one fp16 conversion per block instead of per 4 columns (§6b has the layout requirements and the expected +5..10 %).
 * Q5_K / Q6_K on the same pattern (task 034 does Q6_K: the R4 nibble interleave + packed 6-bit scales with a
   per-block in-register unpack generalizes directly).
 * GLM-5.3's other 10 % are Q6_K / Q8_0 → task 034 / 020 keep their own types; nothing here is shared.
