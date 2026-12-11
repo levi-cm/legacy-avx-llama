@@ -39,7 +39,7 @@ nothing.
 | 4 | scan | `docs/toolchain/snb_scan.py` over every built binary: rejects AVX2/FMA/F16C/BMI/LZCNT/AVX-512 | < 1 min |
 | 5 | tests | `test-quantize-fns` + `scripts/tbo.sh --native-subset` (CPU backend vs its own reference implementation) + `scripts/gate.sh --quick` as a cross-check | 5–15 min |
 | 6 | tune | `llama-snb-tune --quick` → `report/profile.json` (`--dev` under an exec prefix); says "not available in this version" until that tool lands | 0–5 min |
-| 7 | bench | tiny-model smoke test (`--tiny-model PATH` or `scripts/tiny-models/gen_tiny.py`); with `--model`: `llama-bench` TG/PP for several thread counts and NUMA modes | 2–20 min |
+| 7 | bench | tiny-model smoke test (`--tiny-model PATH` or `scripts/tiny-models/gen_tiny.py`); with `--model`: `llama-bench` TG/PP for several thread counts and NUMA modes; then a short decode run with the per-op profiler for every {`--numa distribute`, `--numa replicate`} x {barrier flat, hier} combination → `report/op-profile/` | 3–25 min |
 | 8 | server | generates an API key, writes `kit/server.env` (mode 600) and `report/server.md`. **Never starts the server.** | < 1 s |
 | 9 | report | redacts host name/IP/serials, writes `report/REPORT.md` + `report.tar.gz` | < 1 s |
 
@@ -57,6 +57,14 @@ nproc/2, nproc` threads, once normally, once with `numactl --interleave=all`, an
 to CPU/memory node 0. Each run has a hard time limit (`--bench-timeout`, default 900 s).
 These are real numbers from the real box — that is exactly what we cannot measure anywhere
 else.
+
+Stage 7 then profiles a short decode run (`--profile-tokens`, default 32) with `GGML_CPU_PROFILE=1`
+for `--numa distribute` and `--numa replicate`, each with `GGML_BARRIER=flat` and `hier`, at the
+tuned thread count (from `report/profile.json`, else the largest `--bench-threads` entry). Each run
+writes `report/op-profile/<tag>-<numa>-<barrier>.json|.md`: time and achieved GB/s per op and
+weight type, the barrier/idle share and the straggler share, per layer role. `REPORT.md` gets a
+summary; `tools/costmodel/calibrate.py` compares a profile with the cost model. `--no-profile`
+skips these runs.
 
 ## Starting the server afterwards
 
@@ -102,6 +110,8 @@ Use `--no-redact` if you need the raw values locally (then do not post the repor
 --bench-timeout SEC   default 900 per llama-bench run
 --bench-threads LIST  default: nproc/8,nproc/4,nproc/2,nproc
 --bench-preset P      quick (pp512/tg32) or full (pp4096/tg128)
+--profile-tokens N    decode tokens per per-op profile run (default: 32)
+--no-profile          skip the per-op profile runs
 --no-sudo             never use sudo (dmidecode and apt are skipped)
 ```
 

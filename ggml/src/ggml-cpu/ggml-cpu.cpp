@@ -5,6 +5,7 @@
 #include "traits.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
+#include "arch/x86/snb-q8_0.h"
 
 #include <cctype>
 #include <string>
@@ -64,6 +65,13 @@ std::vector<ggml_backend_buffer_type_t> & ggml_backend_cpu_get_extra_buffer_type
 #ifdef GGML_USE_CPU_REPACK
         if (ggml_backend_cpu_repack_buffer_type()) {
             bufts.push_back(ggml_backend_cpu_repack_buffer_type());
+        }
+#endif
+
+        // SNB (AVX1-only) Q8_0 repack + GEMV path; returns null when disabled or not applicable
+#if defined(__AVX__) && !defined(__AVX2__)
+        if (ggml_backend_cpu_snb_q8_0_buffer_type()) {
+            bufts.push_back(ggml_backend_cpu_snb_q8_0_buffer_type());
         }
 #endif
 

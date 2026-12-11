@@ -412,6 +412,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-numa-shard.cpp LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-mxfp4-repack.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-iq4-q4_0-repack.cpp LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-mxfp4-moe-glu.cpp LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-mxfp8.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-q8k-snb.cpp  LABEL "main behavior"  LINK ggml)
@@ -435,11 +436,47 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64|x86_64h|i[3-6]86)")
     else()
         target_compile_options(test-fp16-snb PRIVATE -mavx)
     endif()
+
+    # SNB Q8_0 TG path (task 020): Q8_0_R4 repack + batch-1..4 GEMV + PP fallback. Compiles
+    # ggml/src/ggml-cpu/arch/x86/snb-q8_0-gemv.h directly, so it has the same AVX-only shape.
+    llama_build_and_test(test-q8-0-tg-snb.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-q8-0-tg-snb PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu/arch/x86)
+    if (MSVC)
+        target_compile_options(test-q8-0-tg-snb PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-q8-0-tg-snb PRIVATE -mavx -msse4.2)
+    endif()
+
+    # task 039: FA prefill kernel on shared q8_0 K/V rows (header-only, AVX1)
+    llama_build_and_test(test-fa-prefill-snb.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-fa-prefill-snb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src
+                                                           ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu)
+    if (MSVC)
+        target_compile_options(test-fa-prefill-snb PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-fa-prefill-snb PRIVATE -mavx -msse4.1)
+    endif()
+endif()
+
+# Q8_0 flash-attention decode kernels (heads as columns, task 026): scalar-reference test of the
+# inner kernels in ggml/src/ggml-cpu/fa-q8_0-hc.h. Needs AVX (and SSE4.1) for this target even when
+# the rest of the build is scalar/SSE; without AVX the kernels are compiled out and the test skips.
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64|x86_64h|i[3-6]86)")
+    llama_build_and_test(test-fa-q8_0-hc.cpp LABEL "main behavior" LINK ggml)
+    target_include_directories(test-fa-q8_0-hc PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu)
+    if (MSVC)
+        target_compile_options(test-fa-q8_0-hc PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-fa-q8_0-hc PRIVATE -mavx)
+    endif()
 endif()
 
 # libmtmd
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
-
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
 
 llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)

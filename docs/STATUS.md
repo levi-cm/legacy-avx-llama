@@ -13,6 +13,44 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **038 merged (#36)**: opt-in per-node profiler (`ggml-profile.{h,cpp}`, `GGML_CPU_PROFILE`): time, thread-0 work,
+  straggler, barrier/idle gap, weight bytes actually read (MUL_MAT_ID: deduped active experts) → per (op,type,role) JSON + md with the
+  build config; kit stage 7 runs it for {distribute, replicate} × {flat, hier}; `tools/costmodel/calibrate.py` compares a real profile
+  with the model. Logits byte-identical off/on. Full gate + kit tests on #36 + main PASS.
+- 2026-12-11 · **003 merged (#37)** (finished by the orchestrator): `scripts/tiny-models/gen_tiny.py` (5 archs, random weights,
+  peaked logits; models in `.dev/models/tiny/`, used by every lane) + `scripts/kld.sh` (KLD/top-1 harness, numerics / bitexact /
+  cross-isa modes, optional SDE). The lane hung ~6 h in an interactive `git rebase --continue` (editor) → cancelled, vim killed,
+  orchestrator merged main, fixed **bitexact** (llama-perplexity's 16-bit log-prob storage gives −1e-6 / 3.5e-5 on identical runs →
+  bitexact = identical PPL + 100 % top-1 + KLD within that floor; ref-vs-ref PASS, older build FAIL). Noise-floor table (SNB vs SSE2
+  scalar build) in PR #37: random tiny models are chaotic — read A/B KLDs against it. **M1 KLD-gate dependency closed.**
+- 2026-12-11 · **039 merged (#34)** (Opus lane): long-prompt prefill model (`docs/research/prefill-snb.md`, `tools/costmodel.py
+  --prefill`) — **attention dominates long prompts** on main (GLM-5.3: largest single cost at every length; per-row q8_0 FA path ≈ 580
+  SNB cycles per head × visible key). New `fa-prefill-snb.h`: ≤ 32 heads sharing a K/V row processed together (one mask scan + one
+  dequant per row, two small fp32 GEMMs, heads in lanes), only for ≥ 17 query rows (verify batches keep decode arithmetic),
+  `GGML_FA_PREFILL_SNB=0` opt-out. Modelled per prompt token: DSV4.1 8K 19.4 → 15.6 ms, 256K 24.6 → 18.1 ms (128K: 47.8 → 36.6 min);
+  GLM 8K 131 → 88 ms, 256K 182 → 112 ms (128K: 5.8 → 3.7 h). **Orchestrator decision:** fp32 Q (not q8_0-rounded) accepted as default —
+  error vs exact attention 3e-7 vs main's 3e-3; reference path = exact. Next levers → protocol 6b + tasks 043 (Q8_0 PP GEMM), 044
+  (Q4_K PP GEMM with #25), ubatch 2048 for GLM (kit, task 042). Full gate on #34 + main PASS (twice, after #33 conflict).
+- 2026-12-11 · **Hotfix `3da0ce3`** (orchestrator, found by lane 035): SNB MXFP4 R4 MUL_MAT_ID (#8) and fused gate/up (#17) sized the
+  per-expert row map `n_tokens` — ggml allows duplicate expert ids per token row → **buffer overflow**; now `n_ids × n_tokens`
+  (like ggml-cpu.c). MXFP4 added to test-backend-ops' duplicate-id cases: unfixed 0/4 (ERR 0.12–0.14), fixed 4/4 under SDE. Gate PASS.
+- 2026-12-11 · **026 merged (#28)**: FA decode on q8_0 K/V with heads-as-columns (`fa-q8_0-hc.h`): fp16 block scales via #6 converter,
+  one K row × H quantized Q rows, fused V mad (no F32 scratch), n_q 1..4; dispatch only q8_0 K+V, rk2 ≥ 2. KLD 0 / PPL identical vs
+  main; 112/112 SDE FA cases; uiCA 5.0–6.0 MAC/cycle. Gap: head block follows thread count (32 threads → h = 2, rows read 32×) →
+  KV-range split follow-up.
+- 2026-12-11 · **035 merged (#33)**: Q4_0 / IQ4_NL / IQ4_XS R4 repack + AVX1 GEMV, byte-neutral (fp16 scales widened in registers,
+  bit-identical to GGML_CPU_FP16_TO_FP32); uiCA n=1 6.67 / 4.57 / 4.15 weights/cycle (1.7–2.8× margin); IQ4 is p15-bound (signed codebook
+  → psignb). 312/312 unit cases incl. duplicate ids; tbo `--repack` groups for the three formats. Follow-up (protocol 6b): PP GEMM for these
+  formats (n > 4 currently chunked GEMV). Orchestrator merged main (list conflicts) + full gate PASS.
+- 2026-12-11 · **036 merged (#30)**: 1–3 streams — decode graphs for 1 vs 3 slots node-for-node identical, every node keeps its
+  path, only columns scale; no kernel fix needed (4-columns == 1-column bitwise test added). Cost model `--streams`: aggregate
+  1.65× (DSV4.1 d26) / 1.38× (GLM q4k) at 3 streams (extra streams bring their own experts). Concurrent vs sequential differ by
+  1–3 ulps once sequences share a batch (shared-KV attention; per-sequence greedy still valid) → follow-up. `GGML_KERNEL_PATH`
+  trace (off by default). Orchestrator merged main (costmodel: streams × rows policy; test conflicts) + full gate PASS.
+- 2026-12-11 · **020 merged (#32)**: Q8_0 R4 repack + GEMV (`CPU_SNB_Q8_0`), **byte-neutral** (fp16 d converted in registers,
+  protocol 6a), uiCA 5.1 weights/cycle (4.2× margin), KLD 0.0038/0.0050 = fp32 order noise (exact reference ≤ 3.3e-8).
+  **Orchestrator guard:** the buffer type steps aside under `--numa replicate` (otherwise dense Q8_0 ≈ 45 % of DSV4.1 bytes would
+  lose node replication); composing both = task 040. Full gate on #32 + main PASS.
 - 2026-12-11 · **032 merged (#29)** (Opus lane): **M2 core** — with `--numa replicate`, routed experts row-sharded by node
   (`CPU_NUMA_SHARD`: node k holds rows R_k of every expert, stored contiguously per node → ≈ 480 mbinds for DSV4.1 instead of
   ≈ 184 000); generic / tiled K-quant / SNB MXFP4 R4 (incl. #21 GEMM) / fused gate+up MUL_MAT_ID kernels all use one row-split
@@ -174,7 +212,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 |---|---|---|---|
 | 001 gate-scripts | pi | #14 | **merged** |
 | 002 costmodel | pi | #2 | **merged** |
-| 003 tiny-models-kld | – | – | starting |
+| 003 tiny-models-kld | pi → orchestrator | #37 | **merged** |
 | 004 fp16-free-audit | pi | #6 | **merged** |
 | 005 engram-mxfp8 | pi | #7 | **merged** |
 | 006 topology-autotune-skeleton | pi | #1 | **merged** |
@@ -191,13 +229,13 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 017 avx1-tiny-ops | pi | #13 | **merged** |
 | 018 src1-pack-reuse | pi | #23 | **merged** |
 | 019 avx1-src1-quantizers | pi | #15 | **merged** |
-| 020 q8_0-tg-kernel | – | – | starting |
+| 020 q8_0-tg-kernel | pi | #32 | **merged** |
 | 021 costmodel-v2 | pi | #10 | **merged** |
 | 022 fused-moe-gate-up (Opus) | claude | #17 | **merged** |
 | 023 backend-ops-repack-mode | pi | #24 | **merged** |
 | 024 numa-planner-v2 | pi | #22 | **merged** |
 | 025 q4_K-tg-kernel | – | – | starting |
-| 026 fa-q8_0-decode | – | – | starting |
+| 026 fa-q8_0-decode | pi | #28 | **merged** |
 | 027 scan-object-attribution | – | – | starting |
 | 028 tiny-ops-round2 | pi | #20 | **merged** |
 | 029 kit-e2e-qemu | – | – | starting |
@@ -206,12 +244,19 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 032 expert-row-shard (Opus) | claude | #29 | **merged** |
 | 033 autotune-apply | – | – | starting |
 | 034 q6_K-tg-kernel | – | – | starting |
-| 035 iq4-q4_0-tg-kernels | – | – | starting |
-| 036 multi-stream-serving | – | – | starting |
+| 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
+| 036 multi-stream-serving | pi | #30 | **merged** |
 | 037 glm-dsa-long-context | – | – | starting |
-| 038 op-profile-for-kit | – | – | starting |
-| 039 long-prefill (Opus) | – | – | starting |
+| 038 op-profile-for-kit | pi | #36 | **merged** |
+| 039 long-prefill (Opus) | claude | #34 | **merged** |
 | 040 numa-aware-repack (Opus) | – | – | starting |
+| 041 fa-decode-kv-split | – | – | starting |
+| 042 kit-serving-defaults | – | – | starting |
+| 043 q8_0-pp-gemm | – | – | starting |
+| 045 iq4-q4_0-pp-gemm | – | – | starting |
+| 046 fa-prefill-residual | – | – | starting |
+| 048 indexer-prefill-gemm | – | – | starting |
+| 049 prefix-cache | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
@@ -227,6 +272,10 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- Lanes must never run interactive git (`rebase --continue`, `commit` without `-m`/`--no-edit`): protocol note added after 003's hang.
+- #34 (039, prefill): Q4_K PP GEMM on #25's layout must land with/before #25 (task 044 after 025b); ubatch 2048 for GLM (+12–15 %);
+  indexer as GEMM (+4–6 % @256K); prefix-cache reuse check on tiny DSV4.1/GLM; unexplained deepseek41 KLD residual 0.038 with Q-rounding
+  emulation (new FA prefill vs main) — investigate. FA decode heads-as-columns KV-range split (#28 follow-up).
 - **Repack × NUMA (task 040):** SNB repack buffer types are registered before the NUMA ones → on the target a weight gets either
   its SNB kernel or node-local placement. #32 (Q8_0) gets a guard stepping aside under `--numa replicate`; 040 makes them compose.
 - #25 (Q4_K repack, 025): changes required — 4.75 bpw (+5.6 % bytes, ≈ −5 % GLM TG on a memory-bound target) → byte-neutral

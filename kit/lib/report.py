@@ -327,6 +327,75 @@ def kit_value(out, key):
     return ""
 
 
+def human_bytes(n):
+    n = float(n or 0)
+    if n >= 1e9:
+        return "%.2f GB" % (n / 1e9)
+    return "%.1f MB" % (n / 1e6)
+
+
+def op_profile_section(out):
+    files = sorted(glob.glob(os.path.join(out, "op-profile", "*.json")))
+    if not files:
+        return []
+    lines = []
+    for path in files:
+        name = os.path.splitext(os.path.basename(path))[0]
+        data = load_json(path)
+        if not data:
+            lines.append("- `report/op-profile/%s.json` is not valid JSON (see the stage log)." % name)
+            continue
+        build = data.get("build") or {}
+        graphs = data.get("graphs") or {}
+        totals = data.get("totals") or {}
+        barrier = build.get("barrier") or {}
+        numa = build.get("numa") or {}
+        layouts = ", ".join("%s %s" % (l.get("name"), human_bytes(l.get("bytes")))
+                            for l in (build.get("layouts") or []))
+        repack = ", ".join("%s %s" % (r.get("type"), human_bytes(r.get("bytes")))
+                           for r in (build.get("repack_types") or []))
+        lines += ["### `%s`" % name, ""]
+        lines.append("- %s decode graphs (batch %s), %s threads, barrier %s/%s groups, %s NUMA "
+                     "node(s), %s replica(s)%s" % (
+                         graphs.get("recorded"), graphs.get("batch"), build.get("threads"),
+                         barrier.get("mode"), barrier.get("groups"), numa.get("nodes"),
+                         numa.get("replicas"), " (fake nodes)" if numa.get("replicas_fake") else ""))
+        if layouts:
+            lines.append("- weight layouts: %s" % layouts)
+        if repack:
+            lines.append("- repacked weight types: %s" % repack)
+        lines.append("- per token: **%.3f ms** wall = %.3f ms node spans + %.3f ms barrier/idle "
+                     "(%.1f %%), %.1f nodes, %s weights read" % (
+                         float(totals.get("wall_ms_per_token") or 0),
+                         float(totals.get("node_ms_per_token") or 0),
+                         float(totals.get("sync_ms_per_token") or 0),
+                         100.0 * float(totals.get("sync_share") or 0),
+                         float(totals.get("nodes_per_token") or 0),
+                         human_bytes(1e9 * float(totals.get("weight_gb_per_token") or 0))))
+        rows = (data.get("by_op") or [])[:8]
+        if rows:
+            lines.append("")
+            lines += md_table(
+                ["op", "nodes/token", "ms/token", "sync ms", "MB read", "GB/s"],
+                [("`%s`" % r.get("op"), "%.1f" % float(r.get("nodes_per_token") or 0),
+                  "%.3f" % float(r.get("wall_ms_per_token") or 0),
+                  "%.3f" % float(r.get("sync_ms_per_token") or 0),
+                  "%.1f" % (1000.0 * float(r.get("weight_gb_per_token") or 0)),
+                  "%.1f" % float(r.get("achieved_gbps") or 0)) for r in rows])
+        lines.append("")
+    if lines:
+        lines.append("Full tables: `report/op-profile/<tag>-<numa>-<barrier>.md`; JSON schema in "
+                     "`docs/research/op-profile.md`. `sync` is the barrier/idle gap per node.")
+        lines.append("")
+    return lines
+
+
+    for line in read_text(os.path.join(out, "kit-run.txt")).splitlines():
+        if line.startswith(key + "="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
 def kit_started(out):
     value = kit_value(out, "started_epoch")
     if value.isdigit():
@@ -428,6 +497,7 @@ def build_report(args):
                  "`--model /path/to/model.gguf` to add TG/PP tables.")
         L.append("")
     L += bench_sections(out)
+    L += op_profile_section(out)
     L.append("")
 
     L += ["## 7. Server configuration (D27)", ""]
