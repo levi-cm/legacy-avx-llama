@@ -16,7 +16,9 @@
 //
 // --trace records every F32 node of the graph whose row count equals the batch size and reports the first
 // node (in evaluation order) whose rows differ from the reference: that op is the one that is not batch
-// invariant. Exit 0 = all identical, 1 = mismatch, 2 = usage/setup error.
+// invariant. It assumes the ubatch keeps the batch's token order (it named the Q8_0 MUL_MAT before the fix; beyond
+// GGML_CPU_BATCH_INVARIANT_N it can point at a row-permuted node such as the token GET_ROWS instead).
+// Exit 0 = all identical, 1 = mismatch, 2 = usage/setup error.
 
 #include "common.h"
 #include "ggml-backend.h"
@@ -36,7 +38,7 @@
 namespace {
 
 struct trace_rec {
-    std::string name;
+    std::string name; // match key: names, with graph-position names (node_N / leaf_N) replaced by '?'
     std::string desc; // op(src0 type, src1 type) for the report
     int64_t     ne0;
     std::vector<float> data; // ne0 x n_tokens
@@ -47,6 +49,15 @@ struct tracer {
     int64_t n_tokens = 0;              // tokens of the current ubatch
     std::vector<trace_rec> recs;       // nodes of the current decode call, in evaluation order
 };
+
+// unnamed tensors are called node_<graph index> / leaf_<graph index>, which differs between graphs of different n
+std::string stable_name(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return "-";
+    }
+    const std::string n = t->name;
+    return (n.rfind("node_", 0) == 0 || n.rfind("leaf_", 0) == 0) ? "?" : n;
+}
 
 bool trace_cb(struct ggml_tensor * t, bool ask, void * ud) {
     auto * tr = (tracer *) ud;
@@ -60,9 +71,9 @@ bool trace_cb(struct ggml_tensor * t, bool ask, void * ud) {
     }
     if (want) {
         trace_rec r;
-        r.name = t->name;
+        r.name = stable_name(t) + "|" + ggml_op_desc(t) + "|" + stable_name(t->src[0]) + "|" + stable_name(t->src[1]);
         r.ne0  = t->ne[0];
-        r.desc = ggml_op_desc(t);
+        r.desc = std::string(t->name) + " = " + ggml_op_desc(t);
         for (int k = 0; k < 2 && t->src[k]; ++k) {
             r.desc += std::string(k == 0 ? "(" : ", ") + t->src[k]->name + ":" + ggml_type_name(t->src[k]->type) +
                       "[" + std::to_string(t->src[k]->ne[0]) + "x" + std::to_string(t->src[k]->ne[1]) + "]";
@@ -340,8 +351,8 @@ int main(int argc, char ** argv) {
                                     d = std::max(d, (double) std::fabs(rr.data[k] - rb.data[(size_t) j * rb.ne0 + k]));
                                 }
                                 char buf[512];
-                                snprintf(buf, sizeof(buf), "%s = %s (occurrence %d, row %d of %d, max |diff| %.3g)",
-                                         rb.name.c_str(), rb.desc.c_str(), occ, j, nb, d);
+                                snprintf(buf, sizeof(buf), "%s (occurrence %d, row %d of %d, max |diff| %.3g)",
+                                         rb.desc.c_str(), occ, j, nb, d);
                                 first_node = buf;
                             }
                             break;
