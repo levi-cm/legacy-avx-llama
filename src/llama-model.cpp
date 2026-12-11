@@ -2034,8 +2034,11 @@ static void numa_load_verify(const llama_model_loader & ml, const llama_model_pa
                 uint64_t(hparams.n_embd_head_k_mla()) + hparams.n_embd_head_v_mla() : 0;
             const uint64_t layer_bytes = 4 * std::max(k + v, mla);
             if (il >= n_trunk) {
-                // Embedded GLM NextN runs dense MLA in a second context. Its weights are already in items.
+                // Embedded GLM NextN has a separate MLA cache and can also cache indexer keys.
                 mtp_per_token += layer_bytes;
+                if (static_cast<const llama_model_glm_dsa &>(model).mtp_indexer(il)) {
+                    mtp_per_token += 4ULL * hparams.indexer_head_size;
+                }
                 continue;
             }
             kv_per_token += layer_bytes;
@@ -3381,10 +3384,29 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_DEEPSEEK32:
             {
-                if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0) {
-                    // The NextN/MTP draft head runs dense MLA (no DSA indexer), so the
-                    // MTP context uses a plain attention KV cache holding only the
-                    // nextn layer(s) - same pattern as the hybrid Qwen3.5 MTP context.
+                const bool mtp = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0;
+                const bool mtp_dsa = mtp && arch == LLM_ARCH_GLM_DSA &&
+                    static_cast<const llama_model_glm_dsa &>(*this).mtp_indexer(hparams.n_layer());
+                if (mtp_dsa) {
+                    llama_kv_cache::layer_filter_cb filter =
+                        [&](uint32_t il) { return il >= hparams.n_layer(); };
+                    res = new llama_kv_cache_dsa(
+                            *this,
+                            params.no_alloc,
+                            params.type_k,
+                            params.type_v,
+                            !cparams.flash_attn,
+                            cparams.offload_kqv,
+                            cparams.kv_unified,
+                            cparams.n_ctx_seq,
+                            cparams.n_seq_max,
+                            hparams.n_swa,
+                            hparams.swa_type,
+                            filter,
+                            filter,
+                            nullptr);
+                } else if (mtp) {
+                    // Legacy MTP file with no available indexer weights.
                     llama_kv_cache::layer_filter_cb filter =
                         [&](uint32_t il) { return il >= hparams.n_layer(); };
 

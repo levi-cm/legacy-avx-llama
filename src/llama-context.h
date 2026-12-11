@@ -138,6 +138,7 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_mtp_draft_step(int32_t step);
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -341,6 +342,8 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    bool mtp_capture_top_k = false;
+    std::map<llama_seq_id, std::vector<int32_t>> mtp_top_k;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;

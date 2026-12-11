@@ -2,6 +2,8 @@
 
 #include "llama-kv-cache-dsa.h"
 
+#include <algorithm>
+
 // https://huggingface.co/zai-org/GLM-5.2/blob/main/config.json#L26
 const std::array<uint32_t, LLAMA_MAX_LAYERS> GLM_5_2_DEFAULT_INDEXER_TYPES = {
     1, 1,
@@ -77,6 +79,8 @@ void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
 
     // BC for GLM 5, 5.1 (full indexers) without indexer_types metadata
     const bool is_pre_5_2 = hparams.n_ctx_train < 1048576;
+    hparams.index_share_for_mtp_iteration = !is_pre_5_2;
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_MTP_SHARE, hparams.index_share_for_mtp_iteration, false);
     if (is_pre_5_2) {
         std::fill(hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.end(), 1);
     } else {
@@ -497,15 +501,101 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
-// LLM_GRAPH_TYPE_DECODER_MTP draft head for GLM-5.2 (GLM_DSA).
-// Semantics mirror the deepseek-family NextN/MTP layer:
-//   enorm(embed) + hnorm(prev_hidden) -> concat(e, h) -> eh_proj ->
-//   full glm_dsa decoder block (dense MLA attention + sigmoid-gated MoE FFN
-//   with shared expert, exactly as the trunk deepseek2 graph builds it) ->
-//   shared_head_norm (fallback output_norm) -> shared LM head.
-// The DSA indexer is not used here: dense attention over the MTP KV. The trunk graph does use it, and the
-// reference MTP layer (vLLM, index_share_for_mtp_iteration) has its own indexer. Drafts are verified by
-// the trunk, so this costs acceptance / long-context reads, not output (docs/research/graph-reference-review.md).
+const llama_layer * llama_model_glm_dsa::mtp_indexer(uint32_t il) const {
+    const auto has_weights = [](const llama_layer & layer) {
+        return layer.indexer_attn_q_b && layer.indexer_attn_k && layer.indexer_k_norm && layer.indexer_proj;
+    };
+    if (has_weights(layers[il])) {
+        return &layers[il];
+    }
+    // Older GGUFs can share the last full trunk indexer's weights. Build the
+    // keys and selection from MTP activations in the draft's own cache.
+    for (uint32_t j = hparams.n_layer(); j > 0; --j) {
+        if (hparams.is_indexer_full(j - 1) && has_weights(layers[j - 1])) {
+            return &layers[j - 1];
+        }
+    }
+    return nullptr;
+}
+
+class glm_mtp_top_k_input : public llm_graph_input_i {
+public:
+    glm_mtp_top_k_input(ggml_tensor * tensor, const llama_cparams & cparams)
+        : tensor(tensor), rows(*cparams.mtp_reuse_top_k) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_ASSERT(ggml_backend_buffer_is_host(tensor->buffer));
+        auto * dst = static_cast<int32_t *>(tensor->data);
+        const size_t width = tensor->ne[0];
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const auto & row = rows.at(ubatch->seq_id[i][0]);
+            GGML_ASSERT(!row.empty() && row.size() <= width);
+            std::copy(row.begin(), row.end(), dst);
+            std::fill(dst + row.size(), dst + width, -1);
+            dst += width;
+        }
+    }
+
+    bool can_reuse(const llm_graph_params &) override { return true; }
+
+private:
+    ggml_tensor * tensor;
+    const std::map<llama_seq_id, std::vector<int32_t>> & rows;
+};
+
+static ggml_tensor * glm_mtp_top_k(const llm_graph_context & g, llm_graph_input_attn_k_dsa * inp,
+        const llama_layer & indexer, ggml_tensor * x, ggml_tensor * qr, ggml_tensor * pos, int il) {
+    auto * ctx = g.ctx0;
+    const int64_t head_dim = g.hparams.indexer_head_size;
+    const int64_t n_heads = g.hparams.indexer_n_head;
+    auto * rot = inp->self_k_rot_lid[il];
+    const auto * lid = inp->mctx->get_lid();
+
+    auto * k = g.build_lora_mm(indexer.indexer_attn_k, x);
+    k = g.build_norm(k, indexer.indexer_k_norm, indexer.indexer_k_norm_b, LLM_NORM, il);
+    k = ggml_reshape_3d(ctx, k, head_dim, 1, g.n_tokens);
+    k = g.build_rope_indexer(k, pos, il);
+    k = ggml_mul_mat(ctx, rot, k);
+    // Every step writes a key. The next fresh selection can see accepted
+    // continuation tokens even when their own selections were reused.
+    ggml_build_forward_expand(g.gf, lid->cpy_k(ctx, k, inp->get_k_idxs_lid(), il));
+
+    k = lid->get_k(ctx, il);
+    const int64_t n_stream = k->ne[3];
+    const int64_t n_per_stream = g.n_tokens / n_stream;
+    const int64_t n_top = std::min<int64_t>(k->ne[2], g.hparams.indexer_top_k);
+    ggml_tensor * top_k;
+    if (g.cparams.mtp_reuse_top_k) {
+        auto * input = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, n_per_stream, 1, n_stream);
+        ggml_set_input(input);
+        g.res->add_input(std::make_unique<glm_mtp_top_k_input>(input, g.cparams));
+        top_k = input;
+    } else {
+        auto * q = g.build_lora_mm(indexer.indexer_attn_q_b, qr);
+        q = ggml_reshape_3d(ctx, q, head_dim, n_heads, g.n_tokens);
+        q = g.build_rope_indexer(q, pos, il);
+        q = ggml_mul_mat(ctx, rot, q);
+        q = ggml_reshape_4d(ctx, q, head_dim, n_heads, n_per_stream, n_stream);
+
+        auto * weights = g.build_lora_mm(indexer.indexer_proj, x);
+        weights = ggml_reshape_4d(ctx, weights, n_heads, n_per_stream, 1, n_stream);
+        weights = ggml_scale(ctx, weights, 1.0f / sqrtf(float(head_dim * n_heads)));
+
+        auto * score = ggml_lightning_indexer(ctx, q, k, weights, inp->self_attn_mask_lid.raw);
+        g.cb(score, "mtp_indexer_score", il);
+        top_k = ggml_cont(ctx, ggml_top_k(ctx, score, n_top));
+        if (g.hparams.index_share_for_mtp_iteration && g.cparams.fused_top_k_mask) {
+            // Prefill, graph reservation and capture share the same allocation plan.
+            // Keep the selection live until graph completion in every scoring graph.
+            ggml_set_output(top_k);
+            g.res->t_mtp_top_k = top_k;
+        }
+    }
+    g.cb(top_k, "mtp_top_k", il);
+    return top_k;
+}
+
+// LLM_GRAPH_TYPE_DECODER_MTP draft head for GLM-5.2 and GLM-5.3 (GLM_DSA).
 llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "GLM_DSA MTP requires n_layer_nextn > 0");
@@ -568,8 +658,9 @@ llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    // MLA with the absorption optimization uses a K-only cache (V is a view of K)
-    auto * inp_attn = build_attn_inp_k();
+    const auto * indexer = static_cast<const llama_model_glm_dsa &>(model).mtp_indexer(il);
+    auto * inp_attn_dsa = indexer ? build_attn_inp_k_dsa() : nullptr;
+    auto * inp_attn = indexer ? nullptr : build_attn_inp_k();
 
     ggml_tensor * h_norm = build_norm(h_embd, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     cb(h_norm, "mtp_hnorm", il);
@@ -588,13 +679,16 @@ llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
 
-    // self-attention: dense MLA, same construction as the deepseek2 trunk graph
+    // MLA with its own indexer cache, or dense MLA for a standalone legacy
+    // MTP GGUF with no available indexer weights.
     {
         ggml_tensor * q = build_lora_mm(layer.wq_a, cur);
         cb(q, "mtp_q", il);
 
         q = glm_dsa_latent_norm(*this, q, layer.attn_q_a_norm, il);
         cb(q, "mtp_q", il);
+
+        auto * top_k = indexer ? glm_mtp_top_k(*this, inp_attn_dsa, *indexer, cur, q, inp_pos, il) : nullptr;
 
         q = build_lora_mm(layer.wq_b, q);
         cb(q, "mtp_q", il);
@@ -665,9 +759,14 @@ llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
         cb(Vcur, "mtp_Vcur", il);
 
         // note: MLA with the absorption optimization converts into MQA (ie: GQA with 1 group)
-        cur = build_attn(inp_attn,
-                layer.wo, NULL,
-                Qcur, Kcur, Vcur, nullptr, nullptr, layer.wv_b, kq_scale, il);
+        if (top_k) {
+            cur = build_attn(inp_attn_dsa, layer.wo, nullptr,
+                    Qcur, Kcur, Vcur, nullptr, nullptr, layer.wv_b, top_k, kq_scale, il,
+                    cparams.mtp_reuse_top_k != nullptr);
+        } else {
+            cur = build_attn(inp_attn, layer.wo, nullptr,
+                    Qcur, Kcur, Vcur, nullptr, nullptr, layer.wv_b, kq_scale, il);
+        }
         cb(cur, "mtp_attn_out", il);
     }
 

@@ -4,7 +4,7 @@
 Two outputs, both derived from the task-003 tiny models (MANIFEST.json in the shared model dir):
 
   glm-mtp   tiny-glm-dsa-f32.gguf + one NextN/MTP block (blk.<n_layer>, `nextn_predict_layers = 1`),
-            i.e. the GLM-5.3 layout: a full glm_dsa decoder block (MLA + sigmoid MoE + shared expert)
+            i.e. the GLM-5.3 layout: a full glm_dsa decoder block (DSA + MLA + sigmoid MoE + shared expert)
             plus `nextn.eh_proj/enorm/hnorm/shared_head_norm`. Token embeddings and the LM head are
             the trunk's (the real checkpoint has no separate ones either).
   dspark    a `dflash`-arch DSpark drafter for tiny-deepseek41-f32.gguf in the DeepSeek-V4.1 layout of
@@ -101,7 +101,7 @@ def field(reader: gguf.GGUFReader, key: str):
 # GLM-5.3 style MTP block on top of tiny-glm-dsa
 # --------------------------------------------------------------------------------------------------
 
-def gen_glm_mtp(src: Path, out: Path, seed: int) -> None:
+def gen_glm_mtp(src: Path, out: Path, seed: int, share_trunk_indexer: bool = False) -> None:
     r = gguf.GGUFReader(str(src))
     arch = field(r, "general.architecture")
     assert arch == "glm-dsa", arch
@@ -112,17 +112,17 @@ def gen_glm_mtp(src: Path, out: Path, seed: int) -> None:
     w = gguf.GGUFWriter(str(out), arch)
     U32, BOOL, STR = GGUFValueType.UINT32, GGUFValueType.BOOL, GGUFValueType.STRING
     copy_kv(r, w, arch, arch, {
-        f"{arch}.block_count":          (n_layer + 1, U32, None),
-        f"{arch}.nextn_predict_layers": (1, U32, None),
-        "general.name":                 (f"tiny-glm-dsa-mtp-{seed}", STR, None),
+        f"{arch}.block_count":                          (n_layer + 1, U32, None),
+        f"{arch}.nextn_predict_layers":                 (1, U32, None),
+        f"{arch}.attention.indexer.share_for_mtp_iteration": (True, BOOL, None),
+        "general.name":                                 (f"tiny-glm-dsa-mtp-{seed}", STR, None),
     })
 
     tensors = {t.name: t for t in r.tensors}
     for t in r.tensors:
         w.add_tensor(t.name, np.array(t.data), raw_dtype=t.tensor_type)
 
-    # the MTP block is a full MoE decoder block: same tensors/shapes as the last trunk layer,
-    # minus the (unused at runtime) DSA indexer, plus the NextN wiring
+    # Copy the MoE block's shapes and initialize independent MTP weights.
     prefix = f"blk.{n_layer - 1}."
     for name, t in tensors.items():
         if not name.startswith(prefix) or ".indexer." in name:
@@ -130,6 +130,14 @@ def gen_glm_mtp(src: Path, out: Path, seed: int) -> None:
         new = f"blk.{il}." + name[len(prefix):]
         ne = [int(x) for x in t.shape]
         w.add_tensor(new, init_tensor(seed, new, ne, n_embd))
+    if not share_trunk_indexer:
+        # The last trunk layer can share an indexer and have no indexer tensors of its own.
+        indexer_layer = max(int(name.split(".")[1]) for name in tensors if name.endswith(".indexer.attn_k.weight"))
+        prefix = f"blk.{indexer_layer}.indexer."
+        for name, t in tensors.items():
+            if name.startswith(prefix):
+                new = f"blk.{il}.indexer." + name[len(prefix):]
+                w.add_tensor(new, init_tensor(seed, new, [int(x) for x in t.shape], n_embd))
     for name, ne in ((f"blk.{il}.nextn.eh_proj.weight", [2 * n_embd, n_embd]),
                      (f"blk.{il}.nextn.enorm.weight", [n_embd]),
                      (f"blk.{il}.nextn.hnorm.weight", [n_embd]),
@@ -276,6 +284,7 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_DIR)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--what", default="glm-mtp,dspark")
+    ap.add_argument("--glm-mtp-share-trunk-indexer", action="store_true", help="omit MTP indexer weights")
     ap.add_argument("--stages", type=int, default=3, help="DSpark stages (DSV4.1: 3)")
     ap.add_argument("--block-size", type=int, default=5, help="DSpark block size (DSV4.1 dspark_block_size: 5)")
     ap.add_argument("--target-layers", default="1,2,3")
@@ -285,7 +294,7 @@ def main() -> int:
     what = set(args.what.split(","))
     if "glm-mtp" in what:
         out = args.out_dir / "tiny-glm-dsa-mtp-f32.gguf"
-        gen_glm_mtp(args.src_dir / "tiny-glm-dsa-f32.gguf", out, args.seed)
+        gen_glm_mtp(args.src_dir / "tiny-glm-dsa-f32.gguf", out, args.seed, args.glm_mtp_share_trunk_indexer)
         print(f"wrote {out} ({out.stat().st_size / 2**20:.1f} MiB)")
     if "dspark" in what:
         out = args.out_dir / "tiny-dspark-dsv41-f32.gguf"
