@@ -86,9 +86,10 @@ Exit 0 only when build, both scan stages and every test pass. The scanner alone:
 `python docs/toolchain/snb_scan.py --objs .dev/build-snb` (project objects) and
 `python docs/toolchain/snb_scan.py bin/*.exe` (linked binaries).
 
-Runtime: ~8 min on PCAlina (build ~5 min cold; object scan ~1.5 min for ~190 objects, binary
-scan ~30 s), ~13 min on the Athlon (2 min build, the qemu run of `test-quantize-fns` is ~10 min
-there).
+Runtime: ~20 min on PCAlina with a warm build dir (object scan ~50 s for ~230 objects, binary
+scan ~15 s, SDE `test-backend-ops` subset ~5 min, `graph-ref-check` ~6 min,
+`linux-syntax-check` ~1.5 min; a cold build adds several minutes). ~13 min on the Athlon
+(2 min build, the qemu run of `test-quantize-fns` is ~10 min there).
 
 ## License
 
