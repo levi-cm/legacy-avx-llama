@@ -10,6 +10,7 @@
 //   test-spec-batch-invariance -m MODEL [-t N] [--n-max 5] [--steps 24] [--prompt 32] [--ctk q8_0] [--ctv q8_0]
 //                              [--fa auto|on|off] [--nextn] [--layer-inp L1,L2,..] [--trace]
 //                              [--numa replicate] [--one-batch]
+//   test-spec-batch-invariance --pin-expert-zero SOURCE DEST  (prepare a copy of the tiny mixed DSV4.1 fixture)
 //
 // --numa replicate reloads the model after the NUMA-off reference, then checks n=1 as well as n=2..n_max.
 // Run in separate processes for each GGML_NUMA_FAKE_NODES value: NUMA registration is process-global.
