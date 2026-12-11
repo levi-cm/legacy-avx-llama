@@ -189,7 +189,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 094 | drafter-numa | M2 | — Astra | open |
 | 095 | owner-run-guide | docs | — Astra | open |
 | 096 | mxfp4-gemv-gcc | M2 | — Sol | open |
-| 097 | margin-audit-2 | analysis | — Sol | open |
+| 097 | margin-audit-2 | analysis | — Sol | merged #74 |
 | 098 | kit-numa-maps | M2 | — Sol | open |
 | 099 | gate-coverage-map | M2 | — Sol | open |
 
