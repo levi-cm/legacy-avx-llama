@@ -6,9 +6,11 @@
 # BUILD_DIR defaults to .dev/build-snb-msvc (relative to the repo/worktree root).
 # Targets default to: test-backend-ops test-quantize-fns llama-cli llama-bench llama-server
 #
-# PCAlina rule: at most 2 concurrent compiles, -j4 each. This script takes one of two slots
-# (atomic mkdir under $SNB_SLOT_ROOT) and waits until one is free. Slots older than
-# SNB_SLOT_STALE_MIN minutes (default 60) are treated as stale and removed.
+# PCAlina rule (D35, 2026-12-11): at most ONE compile at a time, -j4. This script takes one of
+# SNB_BUILD_SLOTS (default 1) slots (atomic mkdir under $SNB_SLOT_ROOT) and waits until one is free.
+# Slots older than SNB_SLOT_STALE_MIN minutes (default 60) are treated as stale and removed.
+# Older copies of this script (lane worktrees) loop over slot1..slot2: the orchestrator keeps a plain
+# FILE named slot2 in the slot root, which they can neither take (mkdir fails) nor expire (not a dir).
 # SNB_BUILD_PROFILE=ref builds the scalar/SSE2 reference (GGML_AVX=OFF, GGML_SSE42=OFF) for KLD baselines.
 # Extra cmake args: SNB_CMAKE_ARGS="-DFOO=ON ...".
 # Exit codes: 0 ok, 2 configure failed, 3 build failed, 4 no slot within SNB_SLOT_WAIT_MIN,
@@ -32,6 +34,7 @@ shift || true
 TARGETS=${*:-test-backend-ops test-quantize-fns llama-cli llama-bench llama-server}
 JOBS=${SNB_JOBS:-4}
 SLOT_ROOT=${SNB_SLOT_ROOT:-C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/build-slots}
+NSLOTS=${SNB_BUILD_SLOTS:-1}
 STALE_MIN=${SNB_SLOT_STALE_MIN:-60}
 WAIT_MIN=${SNB_SLOT_WAIT_MIN:-90}
 PROFILE=${SNB_BUILD_PROFILE:-snb}
@@ -47,7 +50,7 @@ mkdir -p "$SLOT_ROOT" "$BUILD_DIR"
 SLOT=""
 deadline=$(( $(date +%s) + WAIT_MIN * 60 ))
 while [ -z "$SLOT" ]; do
-  for s in 1 2; do
+  for s in $(seq 1 "$NSLOTS"); do
     d="$SLOT_ROOT/slot$s"
     if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -mmin +"$STALE_MIN" 2>/dev/null)" ]; then
       echo "snb-build: removing stale slot $d ($(cat "$d/owner" 2>/dev/null))"
@@ -61,7 +64,7 @@ while [ -z "$SLOT" ]; do
   done
   if [ -z "$SLOT" ]; then
     [ "$(date +%s)" -ge "$deadline" ] && { echo "snb-build: no free build slot after ${WAIT_MIN} min"; exit 4; }
-    echo "snb-build: both build slots busy, waiting 30 s ($(cat "$SLOT_ROOT"/slot*/owner 2>/dev/null | tr '\n' ';'))"
+    echo "snb-build: all $NSLOTS build slot(s) busy, waiting 30 s ($(cat "$SLOT_ROOT"/slot*/owner 2>/dev/null | tr '\n' ';'))"
     sleep 30
   fi
 done

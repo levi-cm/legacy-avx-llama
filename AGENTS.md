@@ -37,8 +37,18 @@ owner decisions: `docs/DECISIONS.md`, upstream rules: `UPSTREAM.md`.
 - **PCAlina** (Windows, main dev): repo at `C:\Users\alina\levi-cm-projects\legacy-avx-llama`.
   Must never be restarted; nothing that needs a reboot (no WSL install). Other projects run here
   too: builds `-j4` max, `timeout` long commands, clean up processes.
-  - Builds: only via `scripts/snb-build.sh` (machine-wide lock: ≤2 concurrent compiles, `-j4` each).
-  - Test/oracle/model runs: via `scripts/oracle-run.sh [--sde] -- <prog>` (machine-wide lock: ≤4 runs at once).
+  - **Load cap (D35, 2026-12-11, until the owner raises it):** this project's total sustained load stays at
+    about 8 of the 12 cores or less, leaving at least 4 cores and 4 GB RAM free for other projects.
+    - Only one compile at a time, at `-j4`.
+    - Only one full `scripts/gate.sh` run (or stacked gate train) at a time. Lanes do not run the full gate:
+      the orchestrator does.
+    - Before starting a build or gate, check the load. If it is high (Windows: CPU busy above ~75 %, i.e.
+      load1 above 9), wait for the current job to finish; don't poll.
+  - Builds: only via `scripts/snb-build.sh` (machine-wide lock: 1 compile, `-j4`; `SNB_BUILD_SLOTS` default 1).
+  - Test/oracle/model runs: via `scripts/oracle-run.sh [--sde] -- <prog>` (machine-wide lock: 2 runs at once).
+    - Never point `SNB_RUN_SLOT_ROOT` / `SNB_SLOT_ROOT` at a private directory to get around the shared locks.
+    - The plain files `.dev/build-slots/slot2` and `.dev/run-slots/slot3`/`slot4` stop older copies of the
+      scripts from using more slots. Don't delete them.
   - Models (D29): only random-weight tiny same-arch GGUFs or real models well under 1B
     (≈100–500M preferred). Nothing heavier.
   - Threads (D29): every model run, test or benchmark uses 1–2 threads (`-t 1`/`-t 2`,
