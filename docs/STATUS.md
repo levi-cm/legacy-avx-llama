@@ -167,6 +167,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 031 spec-decoding-snb (Opus) | – | – | starting |
 | 032 expert-row-shard (Opus) | – | – | starting |
 | 033 autotune-apply | – | – | starting |
+| 034 q6_K-tg-kernel | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
