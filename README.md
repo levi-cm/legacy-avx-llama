@@ -55,30 +55,41 @@ bash scripts/gate.sh --skip-build    # reuse <build-dir>/bin
 powershell -ExecutionPolicy Bypass -File scripts/gate.ps1   # same, from PowerShell
 ```
 
-It runs three stages and prints one table (also written to `tmp/gate/<timestamp>/summary.md`,
+It runs four stages and prints one table (also written to `tmp/gate/<timestamp>/summary.md`,
 with one log per step):
 
-1. **build** — SNB flags. Windows: `scripts/snb-build.sh` (MSVC, `/arch:AVX`, build-slot lock).
+1. **build** — SNB flags. Windows: `scripts/snb-build.sh` (MSVC, build-slot lock); the top-level
+   `CMakeLists.txt` puts `/arch:AVX` on every target, so no TU is compiled for the x64 default
+   `/arch:SSE2` (which lets the compiler auto-vectorize with dispatched AVX2).
    Linux: `cmake -march=sandybridge` with `GGML_AVX2=FMA=F16C=BMI2=AVX512=OPENMP=OFF`, `-j2`, `nice`.
-2. **scan** — `docs/toolchain/snb_scan.py` over every `bin/*.exe`, `bin/*.dll` (Windows) or
-executable/`.so` (Linux): forbidden mnemonics, 256-bit integer (AVX2) forms, AVX-512 masks,
-reported per binary with the enclosing function where the disassembler provides symbols.
-3. **tests** — each test binary under the ISA oracle (Intel SDE `-snb` on Windows,
+2. **scan-objects** (Windows, `--scan-objects` to force elsewhere) — every project `.obj` under
+   the build dir (ggml, ggml-base, ggml-cpu, llama, common, tools, tests) is disassembled on its
+   own: forbidden mnemonics, 256-bit integer (AVX2) forms, AVX-512 masks, attributed to the
+   object and the function symbol. **A hit here is our own code and fails the gate.** Reviewed
+   exceptions (runtime-guarded compiler/STL/library blocks) live in
+   `docs/toolchain/scan-allow.txt` as `object:function:mnemonic # reason`; hits covered there are
+   counted and reported but do not fail. This is what makes merge-gate item 2 enforceable on
+   MSVC, where the linked DLL/EXE always carries AVX2 from the CRT/STL.
+3. **scan** — `docs/toolchain/snb_scan.py` over every `bin/*.exe`, `bin/*.dll` (Windows) or
+   executable/`.so` (Linux), same rules, reported per binary. On Linux hits fail the gate. On
+   Windows hits that only appear here (and not in any project object) come from `msvcprt.lib` /
+   the C runtime and are WARN; `--strict-scan` fails on them anyway.
+4. **tests** — each test binary under the ISA oracle (Intel SDE `-snb` on Windows,
    `qemu-x86_64 -cpu SandyBridge` on Linux), with a timeout per test; exit codes decide,
    not log text. `test-backend-ops` runs as `scripts/tbo.sh --sde-subset` on Windows (CPU vs the
    CPU `use_ref` reference path; plain `test-backend-ops` without `-b CPU` skips the CPU backend
    and would "pass" without testing anything).
    Tools get a `--version` smoke test.
 
-Exit 0 only when build, scan and every test pass. On Windows the static scan is advisory
-(WARN): MSVC emits AVX2 in runtime-dispatched code (`__isa_available` guard) and links the
-AVX2 parts of the STL from `msvcprt.lib`, so scan hits cannot be zero by construction — the
-SDE run decides. Use `--strict-scan` to fail on them anyway. On Linux hits fail the gate.
+Exit 0 only when build, both scan stages and every test pass. The scanner alone:
+`python docs/toolchain/snb_scan.py --self-test` (denylist + allow-list regression cases),
+`python docs/toolchain/snb_scan.py --objs .dev/build-snb` (project objects) and
+`python docs/toolchain/snb_scan.py bin/*.exe` (linked binaries).
 
-Runtime: ~6 min on PCAlina (most of it CMake+Ninja rebuild, the gate itself is ~1 min),
-~13 min on the Athlon (2 min build, the qemu run of `test-quantize-fns` is ~10 min there).
-The scanner alone: `python docs/toolchain/snb_scan.py --self-test` (denylist regression probes)
-and `python docs/toolchain/snb_scan.py bin/*.exe`.
+Runtime: ~20 min on PCAlina with a warm build dir (object scan ~50 s for ~230 objects, binary
+scan ~15 s, SDE `test-backend-ops` subset ~5 min, `graph-ref-check` ~6 min,
+`linux-syntax-check` ~1.5 min; a cold build adds several minutes). ~13 min on the Athlon
+(2 min build, the qemu run of `test-quantize-fns` is ~10 min there).
 
 ## License
 
