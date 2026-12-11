@@ -96,6 +96,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 033 | autotune-apply | M1 | (006, 015, 009) | open |
 | 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
 | 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | open |
+| 036 | multi-stream-serving | B | (008, 013) | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
