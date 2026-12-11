@@ -5,6 +5,17 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **046 merged (#51) — #34's SNB FA prefill path back ON by default.** Lane: per-node diff to the per-row path is fp32
+  ordering noise (max 7.7e-7 abs / 3.8e-7 rel over 131 072 elements; ≤ 1.6e-7 over all test-backend-ops FA nodes). The M1 "further
+  from f32 KV" result was a random-weight tiny-model artefact: there a ±5e-4 random perturbation of one FA node already "beats" main
+  and more noise scores better. Orchestrator same-build check on a real model vs the F32 truth (`kld-truth.sh`, SmolLM2-135M Q8_0,
+  ctx 512, 8 chunks): **ON 0.002820 vs OFF 0.002879 mean KLD (ratio 0.98), top-1 95.93 vs 95.83 %** → default ON (979813d),
+  `GGML_FA_PREFILL_SNB=0` = off. Path needs ≥ 17 query rows (> `GGML_CPU_BATCH_INVARIANT_N`), so spec decoding stays lossless
+  (`test-spec-batch-invariance` PASS). Adds env-gated debug hooks (`GGML_FA_PREFILL_SNB_CHECK=1` etc., off by default). #48's
+  largest PP lever: +31 % DSV4.1 / +87 % GLM-5.3 prefill (modelled). Gate on #51 + flip + main PASS.
+- 2026-12-11 · **069 merged (#54)**: Q6_K R4 opts in to #42's NUMA layout interface (node replicas + expert row-shards, own kernels);
+  SDE fake NUMA 2/4, logits byte-identical NUMA off vs on. Every SNB R4 format is now NUMA-aware. Lane gate PASS; file-disjoint
+  from main since its base (#50, #52), merged without a re-gate.
 - 2026-12-11 · **072 merged (#52)**: DSV4.1 Engram MXFP8 end-to-end proof on tiny `deepseek41` — typed MXFP8, Unsloth-style mislabeled
   F8_E4M3 (33-byte blocks) and an F32 table give bit-identical gathered rows + logits (384 values / 24 576 logits), NUMA off and
   `GGML_NUMA_FAKE_NODES=2 --numa replicate`; the table stays single-copy (`CPU_Mapped`, lazy + prefetch); truncated / odd-size /
@@ -351,7 +362,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
 | 045 iq4-q4_0-pp-gemm | pi | #39 | **merged** |
-| 046 fa-prefill-residual | pi | #51 | review: residual = fp32 noise; orchestrator truth check of re-enabling |
+| 046 fa-prefill-residual | pi | #51 | **merged** (path ON by default) |
 | 048 indexer-prefill-gemm | pi | #50 | **merged** |
 | 049 prefix-cache | pi | #38 | **merged** |
 | 050 dsv41-drift (Opus) | claude | #43 | **merged** (not a bug) |
@@ -367,12 +378,15 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 064 perf-budget-audit (Codex) | codex | #48 | **merged** |
 | 065 kernel-margin-audit (Codex) | codex | #45 | **merged** |
 | 066 rmsnorm-quant-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
-| 067 numa-plan-at-load (Sol) | codex | – | running |
+| 067 numa-plan-at-load (Sol) | codex | #53 | gating (orchestrator) |
 | 068 q4k-pp-gemm (Sol) | codex | – | starting |
-| 069 q6k-numa-opt-in (Sol) | codex | – | starting |
+| 069 q6k-numa-opt-in (Sol) | codex | #54 | **merged** |
 | 070 indexer-tg-tiling (Sol) | codex | – | starting |
 | 071 numa-spec-invariance (Sol) | codex | – | starting |
 | 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | #52 | **merged** |
+| 073 perf-budget-v2 (Sol) | codex | – | starting |
+| 074 fa-edge-review (Sol) | codex | – | starting |
+| 075 mmid-edge-review (Sol) | codex | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
