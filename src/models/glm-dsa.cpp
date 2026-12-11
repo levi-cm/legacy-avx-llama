@@ -29,6 +29,9 @@ const std::array<uint32_t, LLAMA_MAX_LAYERS> GLM_5_2_DEFAULT_INDEXER_TYPES = {
 void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,    hparams.f_norm_rms_eps);
+    // eps of the indexer k_norm LayerNorm (the only LLM_NORM in this graph); hparams are zero-initialized, so without
+    // this it ran with eps 0. ref: transformers GlmMoeDsaIndexer `nn.LayerNorm(index_head_dim, eps=1e-6)`, as deepseek32
+    hparams.f_norm_eps = 1e-6f;
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
 
     // MoE parameters
@@ -484,7 +487,9 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
 //   full glm_dsa decoder block (dense MLA attention + sigmoid-gated MoE FFN
 //   with shared expert, exactly as the trunk deepseek2 graph builds it) ->
 //   shared_head_norm (fallback output_norm) -> shared LM head.
-// The DSA indexer is not used at runtime (same as the trunk graph).
+// The DSA indexer is not used here: dense attention over the MTP KV. The trunk graph does use it, and the
+// reference MTP layer (vLLM, index_share_for_mtp_iteration) has its own indexer. Drafts are verified by
+// the trunk, so this costs acceptance / long-context reads, not output (docs/research/graph-reference-review.md).
 llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "GLM_DSA MTP requires n_layer_nextn > 0");
