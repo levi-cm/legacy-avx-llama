@@ -22,6 +22,10 @@ extern "C" {
 
         // use only reference implementations
         bool use_ref;
+
+        // task 018: bytes of the dedicated packed-src1 region, which sits in front of the work buffer
+        // (work_data + [0, src1_pack_size), with wdata = work_data + pad64(src1_pack_size)). 0 = reuse off.
+        size_t src1_pack_size;
     };
 
     // numa strategies
