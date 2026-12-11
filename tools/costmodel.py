@@ -1601,6 +1601,22 @@ def load_compute() -> dict:
     return json.loads(COMPUTE_JSON.read_text(encoding="utf-8"))
 
 
+def parse_streams(spec: str) -> tuple[int, ...]:
+    """`--streams`: '' -> (), 'all' -> (1, 2, 3), '1,2,3' -> (1, 2, 3). D1: 1-3 parallel streams."""
+    spec = (spec or "").strip().lower()
+    if not spec:
+        return ()
+    if spec == "all":
+        return (1, 2, 3)
+    out: list[int] = []
+    for part in spec.replace(" ", "").split(","):
+        n = int(part)
+        if n < 1:
+            raise SystemExit("--streams values must be >= 1")
+        out.append(n)
+    return tuple(sorted(set(out)))
+
+
 def load_scenarios() -> dict:
     return json.loads(SCENARIOS_JSON.read_text(encoding="utf-8"))
 
@@ -1805,10 +1821,24 @@ def compute_profile(cost: Cost, target: dict, compute: dict, scales: str = "lut"
 # v2 placement: replicate-dense + routed experts x r, policy, sync, compute (item 4)
 # --------------------------------------------------------------------------------------
 
+def expert_union(n_experts: int, topk: int, streams: int) -> float:
+    """Expected number of *distinct* routed experts one layer activates for `streams` tokens.
+
+    Every token draws `topk` distinct experts uniformly from `n_experts`. The decode step reads the
+    weights of an expert once for all of its token columns (SNB GEMV, n <= 4 columns:
+    kernel-mxfp4-tg.md §3), so this - not `streams x topk` - is the routed-expert weight traffic.
+    streams = 1 gives exactly `topk`; monotone in `streams`, saturating at `n_experts`.
+    """
+    if n_experts <= 0 or topk <= 0 or streams <= 0:
+        return float(topk)
+    p_miss = (n_experts - min(topk, n_experts)) / n_experts
+    return n_experts * (1.0 - p_miss ** streams)
+
+
 def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dict | None,
                     replicas: int = 1, policy: str = "owner", prior: str = "uniform",
                     zipf: float = 1.0, samples: int = 100_000, seed: int = 1,
-                    ram_budget_bytes: float | None = None) -> dict:
+                    ram_budget_bytes: float | None = None, streams: int = 1) -> dict:
     """TG for 'every node holds the dense weights (row-split) + each expert on `replicas`
     nodes', with the routing policy, the per-token sync budget and the per-type compute cost.
 
@@ -1816,6 +1846,13 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
     barrier is a hard serialization point (task 021 spec: 'no overlap across a barrier'), so the
     sync term is ADDED, not max()'d. Compute is compared against that total, not against memory
     alone, so a row can be sync-bound, memory-bound or compute-bound.
+
+    `streams` = tokens of different sequences decoded in ONE ubatch (task 036, D1: 1-3 parallel
+    streams). Such a step reads the dense weights once, the KV/indexer/random bytes once per
+    stream, and the routed experts once per *distinct* active expert (expert_union). FLOPs scale
+    with `streams` (every token column runs its own dot products), so the aggregate compute
+    ceiling stays put while the aggregate memory time improves. streams = 1 reproduces the
+    per-token numbers bit for bit.
     """
     nodes = int(target["machine"]["nodes"])
     bw_node = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9
@@ -1824,24 +1861,40 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
     L = cost.model.n_layers
     B = cost.totals["weight_bytes"] + cost.totals["random_bytes"]
     K = cost.totals["kv_bytes"]
+    R = cost.totals["random_bytes"]
     E = cost.totals["expert_bytes"]
     D = B - E
     topk = cost.model.topk or 1
     per_expert = E / topk
     est = max_load_per_layer(cost.model.n_experts or topk, topk, nodes, replicas, policy,
                              prior, zipf, samples, seed)
-    per_node = (D + K) / nodes + est.mean * per_expert
-    qpi_bytes = (2 * L * 2 * hidden * 4) + L * nodes * hidden * 4
+    # task 036: with `streams` tokens in one decode step only the *distinct* active experts are read.
+    # streams = 1 keeps E[max] exactly as computed; for streams > 1 the per-node count is the union
+    # spread evenly with the one-token imbalance factor held constant, i.e. it deliberately does NOT
+    # claim the better balance that more draws per step would give.
+    n_uniq = expert_union(cost.model.n_experts or topk, topk, streams) if topk else 0.0
+    if streams == 1:
+        e_load = est.mean
+    else:
+        e_load = n_uniq / nodes * (est.mean * nodes / topk)
+    per_node = (D + streams * K) / nodes + e_load * per_expert
+    qpi_bytes = streams * ((2 * L * 2 * hidden * 4) + L * nodes * hidden * 4)
     t_mem = per_node / bw_node
     t_qpi = qpi_bytes / qpi_bw
     t_sync = (sync.ms / 1e3) if (sync is not None and sync.modelled) else 0.0
     t_total = t_mem + t_qpi + t_sync
+    # FLOPs grow with the number of token columns, so the *step* compute time grows and the
+    # aggregate compute ceiling is the one-token one (a step of `streams` tokens does the work of
+    # `streams` tokens; only the bytes are amortized).
     compute_tps = comp["compute_tps"] if comp else None
-    tps = 1.0 / t_total if t_total else float("inf")
+    tps_step = 1.0 / t_total if t_total else float("inf")
+    tps_agg = streams * tps_step
     if compute_tps:
-        tps = min(tps, compute_tps)
+        tps_step = min(tps_step, compute_tps / streams)
+        tps_agg = min(tps_agg, compute_tps)
+    tps = tps_agg
     bound = "memory"
-    if compute_tps and compute_tps < 1.0 / t_total:
+    if compute_tps and compute_tps / streams < 1.0 / t_total:
         bound = "compute"
     elif t_sync > t_mem:
         bound = "sync"
@@ -1858,15 +1911,17 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
                     + kv_store / nodes)
     return {
         "placement": "repl-dense",
+        "streams": streams,
         "expert_replicas": replicas,
         "routing": policy,
         "prior": prior if prior == "uniform" else f"zipf s={zipf:g}",
         "e_max_per_layer": est.mean,
+        "experts_per_layer": n_uniq,
         "e_max_ci": est.ci95,
         "e_max_method": est.describe(),
         "bytes_per_node": per_node,
-        "bytes_dense_per_node": (D + K) / nodes,
-        "bytes_experts_per_node": est.mean * per_expert,
+        "bytes_dense_per_node": (D + streams * K) / nodes,
+        "bytes_experts_per_node": e_load * per_expert,
         "qpi_bytes_per_token": qpi_bytes,
         "sync_ms": t_sync * 1e3,
         "sync_modelled": bool(sync is not None and sync.modelled),
@@ -1875,6 +1930,8 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
         "total_ms": t_total * 1e3,
         "compute_tps": compute_tps,
         "tg_tps": tps,
+        "tps_step": tps_step,
+        "tps_per_stream": tps_agg / streams if streams else None,
         "bound": bound,
         "ram_per_node_bytes": ram_per_node,
         "ram_total_bytes": ram_per_node * nodes,
@@ -2207,7 +2264,8 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
               barrier: str = "hier", threads: int = 32, scales: str = "lut",
               zipf_values: tuple[float, ...] = (0.5, 1.0), samples: int = 100_000,
               seed: int = 1, pack_reuse: bool = False, tiny_fusion: bool = False,
-              fusion_divisor: int | None = None, counts: tuple[int, int] | None = None) -> list[str]:
+              fusion_divisor: int | None = None, counts: tuple[int, int] | None = None,
+              streams: tuple[int, ...] = (), info: dict | None = None) -> list[str]:
     """Sections 6-8: expert placement/routing, sync budget, per-type compute (task 021)."""
     m = cost.model
     nodes = int(target["machine"]["nodes"])
@@ -2222,6 +2280,8 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
     cp = compute_profile(cost, target, comp, scales)
     topk = m.topk or 1
     rows: dict[tuple, dict] = {}
+    # task 036 section 9: the streams table uses the same configuration section 6 recommends
+    rec = (replicas[-1], "least-loaded")
 
     # ---- 6. expert placement + routing ------------------------------------------
     w("### 6. Expert placement and routing (v2)")
@@ -2247,6 +2307,8 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
         best = min((rows[(r, p, barrier)] for r in replicas for p in routing
                     if rows[(r, p, barrier)]["ram_fits"]), key=lambda x: -x["tg_tps"],
                    default=None)
+        if best is not None:
+            rec = (best["expert_replicas"], best["routing"])
         for r in replicas:
             for pol in routing:
                 a = rows[(r, pol, "hier")]
@@ -2374,6 +2436,53 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
       "fp16-audit §6.3 where they exist; rows tagged (assumed) are my arithmetic, not a measurement. "
       "No dev-hardware timing is used anywhere (D30).")
     w("")
+
+    # ---- 9. 1..n parallel streams (task 036, D1) -------------------------------
+    if len(streams) > 1:
+        w("### 9. Parallel streams in one decode step (task 036, D1)")
+        w("")
+        rec_reps, rec_policy = rec
+        if info is not None:
+            info["streams_config"] = {"expert_replicas": rec_reps, "routing": rec_policy}
+        rows_s = [tg_placement_v2(cost, target, sb[barrier], cp, replicas=rec_reps,
+                                  policy=rec_policy, samples=samples, seed=seed,
+                                  streams=s) for s in streams]
+        base = rows_s[0]["tg_tps"] or float("inf")
+        w(f"`llama-server -np N` batches one token of every active slot into a single ubatch, so a"
+          f" decode step of `s` streams reads the dense weights once, the KV/indexer/Engram bytes"
+          f" `s` times and the routed experts once per *distinct* active expert")
+        w(f"(`{cost.model.n_experts or 0}` experts, top-`{topk}`: "
+          + ", ".join(f"s={s}: {expert_union(cost.model.n_experts or topk, topk, s):.2f}" for s in streams)
+          + f" of at most {topk * max(streams)}). FLOPs are per token column and do not amortize, so the"
+          f" aggregate compute ceiling is unchanged.")
+        w("")
+        w("| streams | experts/layer | bytes/node/step | mem t/s (step) | sync share | "
+          "aggregate t/s | per-stream t/s | vs 1 stream | bound |")
+        w("|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        for s, a in zip(streams, rows_s):
+            w(f"| {s} | {a['experts_per_layer']:.2f} | {a['bytes_per_node'] / GB:,.2f} GB | "
+              f"{a['memory_tps']:.2f} | {a['sync_ms'] / (a['total_ms'] or 1) * 100:.0f} % | "
+              f"**{a['tg_tps']:.2f}** | {a['tps_per_stream']:.2f} | {a['tg_tps'] / base:.2f}x | "
+              f"{a['bound']} |")
+        w("")
+        w(f"Experts x{rec_reps} + `{rec_policy}`, {barrier} barrier, {scales} scales, ctx "
+          f"{cost.ctx:,} - the configuration section 6 recommends. `bytes/node/step` is the slowest"
+          f" node's DRAM read for one step of `s` tokens, `mem t/s (step)` is `1/`memory time (i.e."
+          f" `s x` the per-stream rate), `aggregate t/s` adds the QPI and barrier time and is the"
+          f" number to compare with the sum of `s` single-stream requests.")
+        w("")
+        w(f"- The per-node expert count for `s > 1` spreads the `s`-token union evenly and holds the"
+          f" one-token imbalance factor (`{rows_s[0]['e_max_per_layer']:.2f}` of "
+          f"`{topk}/{nodes}`) constant, i.e. it does **not** claim the better balance more draws would"
+          f" bring - a conservative choice, stated rather than modelled.")
+        w("- Modelled as one ubatch: the SNB GEMV kernels read each weight once for up to 4 columns"
+          " (kernel-mxfp4-tg.md §3), which is what makes the dense part amortize; quant types without"
+          " such a kernel (Q8_0, Q4_K, ... - tasks 020/025/034/035) still re-read per column, so the"
+          " real gain for those types is smaller than this table (they are the non-expert bytes).")
+        w("- Assumes the server really batches the slots (continuous batching, `-np N`, equal decode"
+          " rate) and that attention/KV reads for `s` streams are `s x` - true per token, and the"
+          " reason the aggregate saturates below `s x`.")
+        w("")
 
     return out
 
@@ -2590,6 +2699,44 @@ def selftest_v2(target: dict, structural: list[tuple[str, bool]]) -> int:
         rows.append((f"{key}: hier + tiny-node fusion ms/token", fu.ms, want_fused, 0.02,
                      "op-inventory §7 row '(/3 nodes)'"))
     table(rows, "v2 item 2: sync budget vs docs/research/op-inventory.md §7")
+    # --- item 4 (task 036): parallel streams in one decode step ------------------
+    rows = [
+        ("dsv41: distinct experts/layer, 2 streams", expert_union(384, 6, 2), 11.90625, 1e-4,
+         "384 x (1 - (378/384)^2)"),
+        ("dsv41: distinct experts/layer, 3 streams", expert_union(384, 6, 3), 17.72065, 1e-3,
+         "384 x (1 - (378/384)^3)"),
+        ("glm53: distinct experts/layer, 3 streams", expert_union(256, 8, 3), 23.24631, 1e-3,
+         "256 x (1 - (248/256)^3)"),
+    ]
+    for key, profile in (("dsv41", "d26"), ("glm53", "q4k")):
+        cost = _case(key, profile, ctx=131072)
+        sb_none = sync_budget(sync, target, cost.model, mode="none")
+        cp_lut = compute_profile(cost, target, comp, "lut")
+        one = tg_placement_v2(cost, target, sb_none, cp_lut, replicas=2, policy="least-loaded")
+        one_s = tg_placement_v2(cost, target, sb_none, cp_lut, replicas=2, policy="least-loaded",
+                                streams=1)
+        rows.append((f"{key}: streams=1 == the per-token placement (bytes/node)",
+                     one_s["bytes_per_node"], one["bytes_per_node"], 1e-9,
+                     "tg_placement_v2 default"))
+        rows.append((f"{key}: streams=1 == the per-token placement (TG)",
+                     one_s["tg_tps"], one["tg_tps"], 1e-9, "tg_placement_v2 default"))
+        s2 = tg_placement_v2(cost, target, sb_none, cp_lut, replicas=2, policy="least-loaded",
+                             streams=2)
+        s3 = tg_placement_v2(cost, target, sb_none, cp_lut, replicas=2, policy="least-loaded",
+                             streams=3)
+        structural.append((f"{key}: aggregate TG rises with the number of streams",
+                           one["tg_tps"] < s2["tg_tps"] < s3["tg_tps"]))
+        structural.append((f"{key}: aggregate TG grows less than linearly (< 3x at 3 streams)",
+                           s3["tg_tps"] < 3.0 * one["tg_tps"]))
+        structural.append((f"{key}: per-stream TG drops with the number of streams",
+                           s3["tps_per_stream"] < s2["tps_per_stream"] < one["tg_tps"]))
+        structural.append((f"{key}: only the KV/random term scales with streams",
+                           abs((s3["bytes_dense_per_node"] - s2["bytes_dense_per_node"])
+                               - (s2["bytes_dense_per_node"] - one["bytes_dense_per_node"])) < 1e-6))
+        structural.append((f"{key}: 3-stream expert bytes < 3x one token",
+                           s3["bytes_experts_per_node"] < 3.0 * one["bytes_experts_per_node"]))
+    table(rows, "task 036: parallel decode streams (distinct experts, streams=1 identity)")
+
     pr = sync_budget(sync, target, load_model("dsv41", None, None), mode="hier", pack_reuse=True)
     structural.append(("src1 pack reuse removes exactly the pack barriers",
                        pr.total_barriers == 4004 - 588 + 200))
@@ -2927,6 +3074,9 @@ def main(argv: list[str] | None = None) -> int:
                     metavar="K", help="divide the per-token barrier count by K (default 3)")
     ap.add_argument("--sync-counts", metavar="NODE,PACK",
                     help="barrier counts for a model with no inventory in sync.json")
+    ap.add_argument("--streams", default="",
+                    help="parallel decode streams to model as ONE ubatch (task 036): "
+                         "e.g. 1,2,3 or all. Default: no streams section")
     ap.add_argument("--mc-samples", type=int, default=100_000,
                     help="Monte-Carlo samples for E[max] (default 100000)")
     ap.add_argument("--seed", type=int, default=1, help="RNG seed for Monte-Carlo (default 1)")
@@ -3012,11 +3162,14 @@ def main(argv: list[str] | None = None) -> int:
             reps = (int(reps_arg),)
         else:
             raise SystemExit("--expert-replicas takes 1, 2, 4 or all")
+        streams = parse_streams(args.streams)
+        v2_info: dict = {}
         v2_lines = render_v2(cost, target, sync, comp, replicas=reps, barrier=args.barrier,
                              threads=threads, scales=args.scales, samples=args.mc_samples,
                              seed=args.seed, pack_reuse=args.src1_pack_reuse,
                              tiny_fusion=args.tiny_node_fusion is not None,
-                             fusion_divisor=args.tiny_node_fusion, counts=counts)
+                             fusion_divisor=args.tiny_node_fusion, counts=counts,
+                             streams=streams, info=v2_info)
         sb = sync_budget(sync, target, model, mode=args.barrier, threads=threads,
                          pack_reuse=args.src1_pack_reuse,
                          tiny_fusion=args.tiny_node_fusion is not None,
@@ -3033,6 +3186,13 @@ def main(argv: list[str] | None = None) -> int:
             "compute": {k: v for k, v in cp.items() if k != "types"},
             "compute_types": cp["types"],
             "expert_replicas": list(reps),
+            "streams": ([tg_placement_v2(cost, target, sb, cp,
+                                         replicas=(v2_info["streams_config"]["expert_replicas"]),
+                                         policy=v2_info["streams_config"]["routing"],
+                                         prior=args.prior, zipf=args.zipf_s,
+                                         samples=args.mc_samples, seed=args.seed, streams=n)
+                         for n in streams] if len(streams) > 1 else []),
+            "streams_config": v2_info.get("streams_config", {}),
         }
 
     if args.json:
