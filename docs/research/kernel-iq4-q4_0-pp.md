@@ -46,7 +46,7 @@ SNB p0 (1 uop/cycle) is where `pmaddubsw`, `pmaddwd`, `psrlw`, `pmullw` and `vmu
 |---|---|---|---|---|---|---|
 | Q4_0 | 8 `pmaddubsw` chained in int16 + **1** `pmaddwd`, minus `8·Σq8` | 9 | 0.5 (`psrlw`) | 1.0 | 0.25 | **10.75** |
 | IQ4_NL | 8 × (`pmaddubsw` + `pmaddwd`), `|v|` operand + `psignb` sign trick | 16 | 0.5 | 1.0 | 0.25 | **17.75** |
-| IQ4_XS | as IQ4_NL, sub-block scale folded into the `pmaddwd` | 16 | 0.5 (`psrlw`) + 0.4 (`ls` unpack) | 0.125 (one step per super-block) | 0.06 | **17.1 measured 17.75** |
+| IQ4_XS | as IQ4_NL, sub-block scale folded into the `pmaddwd` | 16 | 0.5 (`psrlw`) + 0.6 (`ls` unpack) | 0.125 (one step per super-block) | 0.06 | **17.75** |
 
 The Q4_0 result is the interesting one: **the GEMV's int16 chain is only 4 quads long** (one `pmaddwd` per half block,
 2 per block × column), because each activation pair of the GEMV feeds at most 4 quads into one chain. A GEMM block
@@ -172,7 +172,7 @@ models quantized from the shared tiny f32 GGUFs (`llama-quantize`, 2 threads). T
 
 DSV4.1 Flash routed experts are MXFP4 (task 030); the Q4/IQ4 formats matter for GLM-5.3-class models and for
 Q4_0/Q4_K mixes (D3). Per weight × column the GEMM needs `p0/128w·c / 128` cycles at best (Q4_0 0.084,
-IQ4_NL 0.139, IQ4_XS 0.133) against the plain path's 0.241/0.254/0.275, so a PP pass over a Q4/Q6-mixed model gains
+IQ4_NL 0.139, IQ4_XS 0.139) against the plain path's 0.241/0.254/0.275, so a PP pass over a Q4/Q6-mixed model gains
 the same 1.5-2.8× on the 4-bit-matrix GEMMs; the memory bound (protocol 6a) is untouched because the layouts and
 their bytes are unchanged.
 
