@@ -163,7 +163,7 @@ static void fill_tensor(struct ggml_tensor * t, int seed) {
 }
 
 // One compute of the same graph with the given pool; returns the output bytes.
-static std::vector<uint8_t> compute_graph(struct ggml_context * ctx, struct ggml_cgraph * gf, int n_threads,
+static std::vector<uint8_t> compute_graph(struct ggml_cgraph * gf, int n_threads,
                                           struct ggml_threadpool ** out_pool) {
     struct ggml_threadpool_params tpp  = ggml_threadpool_params_default(n_threads);
     struct ggml_threadpool *     tp    = ggml_threadpool_new(&tpp);
@@ -236,7 +236,7 @@ static void test_graph_modes(int n_threads) {
         TEST_SETENV("GGML_BARRIER_FAKE_NODES", cfg.fake_nodes);
 
         struct ggml_threadpool * tp = NULL;
-        const std::vector<uint8_t> res = compute_graph(ctx, gf, n_threads, &tp);
+        const std::vector<uint8_t> res = compute_graph(gf, n_threads, &tp);
 
         const int mode   = ggml_barrier_pool_mode(tp);
         const int groups = ggml_barrier_pool_n_groups(tp);
