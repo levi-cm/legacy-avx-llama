@@ -243,3 +243,43 @@ overlap). Task 009 (hierarchical barrier) is the companion to this one.
 5. Per-node budget check before allocating replicas (fail early with a plan, not an OOM).
 6. Thread→node mapping assumes `ith % n`; threadpools with explicit CPU masks (`--cpu-mask`) bypass
    the pinning — derive the node from the actual affinity (getcpu at graph start).
+
+## 9. M2 implementation: routed experts row-sharded by node (task 032)
+
+What §5 called "node rows", as built (branch `task/032-expert-row-shard`):
+
+* **Placement.** `--numa replicate` now also registers `CPU_NUMA_SHARD` (`numa-repl.cpp`), *first* in the
+  extra buffer list, so llama's weight probe offers it before `CPU_REPACK`. It takes `MUL_MAT_ID` weights
+  (all routed `*_exps.weight`) unless `GGML_NUMA_REPL_EXPERTS=1` (replicas) or `GGML_NUMA_SHARD_EXPERTS=0`
+  (task 015 behaviour, experts x1 plain). No new CLI flag: sharding is the M2 default *inside* the opt-in
+  `replicate` mode, the env switch is the escape hatch for A/B runs. Dense weights keep the #18 replicas,
+  the Engram table stays x1 (size cap), KV/norms are untouched.
+* **Layout.** Node k holds rows `R_k = [r0_k, r1_k)` of every expert, inner boundaries multiples of 64 rows
+  (the largest kernel row unit: tiled MMID 64, MXFP4 R4 4). Inside one tensor the storage is node-major:
+  part k = `R_k` of expert 0, expert 1, … (standard row bytes), each part starts at a page offset from
+  `tensor->data` (`ggml_cpu_numa_shard_part_offset`, the padding is in `get_alloc_size`). Real Linux mode
+  `mbind`s each part to its node in `init_tensor`, before the loader's `set_tensor` touches the pages, i.e. one
+  VMA per (tensor, node): DSV4.1 ≈ 40 × 3 × 4 = 480 mappings, far below `vm.max_map_count` (a per-expert
+  row-range binding in the standard layout would need 384 × 4 per tensor ≈ 184 k). Repacked layouts are
+  kept when the traits opt in (`tensor_traits::numa_shard_ok`, today SNB MXFP4 R4): `set_tensor` repacks one
+  expert at a time and distributes its row ranges. `get_tensor` gathers back (repacked bytes for repacked).
+* **Dispatch hook** (`ggml-cpu-impl.h`, generic for every `MUL_MAT_ID` kernel that splits rows statically):
+  `ggml_cpu_mmid_work_init(params, src0, unit, &w)` gives the thread its row-unit segments and the node part
+  each one is read from; `ggml_cpu_mmid_expert_data(params, src0, node, a)` the per-node base of expert `a`
+  (row `r` at `base + r·nb01`, so kernels keep their addressing). Default: one segment `units·ith/nth`, the
+  split the R4/tiled kernels already used. Sharded, `nth ≥ n`: node `ith % n` (the REPLICATE pinning), split
+  among that node's threads. `nth < n`: thread `ith` takes whole nodes `k ≡ ith (mod nth)`. Users: ggml-cpu's
+  generic `mul_mat_id` (static node split replaces the per-expert chunk stealing when sharded, so a stolen
+  chunk can never be another node's), the tiled K-quant MMID path, the SNB MXFP4 R4 `forward_mul_mat_id` and
+  `compute_forward_mmid_glu` (#17: gate and up use the same split, so SwiGLU stays node-local). `down` is the
+  same hook on its own rows (n_embd): node k reads the whole SwiGLU vector (written by all nodes before the
+  existing barrier) and writes its output rows. No added barrier, no reduce.
+* **Bit-identity.** Every output element is one dot product over the full K computed by exactly one thread
+  with the same kernel (vec_dot per row; R4 gemv per 4-row group; tiled 64-row windows that never straddle a
+  node boundary) and the same activation packing; GLU is element-wise. Only *which thread* computes a row
+  changes, so outputs are bit-identical (verified: `test-numa-shard`, logits of tiny models, see the PR).
+* **Cost model.** `expert_rows` (v1) / `rows` (v2 grid): DSV4.1 d26 8.84 t/s (hier barrier, 133 GB/node) vs
+  7.80 t/s for x2 least-loaded (205 GB/node); GLM-5.3 q4k 4.88 vs 4.16 t/s (`tools/costmodel/README.md`).
+* **Not done here** (follow-ups in the PR): planner integration (`LLAMA_NUMA_PLACE_SHARD_ROWS` → this buffer),
+  KV-cache placement, hot-expert caching, Q8_0/Q4_K repack kernels opting in (`numa_shard_ok`, lanes 020/025),
+  chunk stealing inside a node, `--cpu-mask` threadpools (thread→node from the actual affinity).
