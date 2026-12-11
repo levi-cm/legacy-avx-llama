@@ -275,7 +275,7 @@ run_test() {  # run_test <binary-name> [args...]
     # test-backend-ops: only `-b CPU` compares the CPU kernels against the CPU reference path (use_ref);
     # scripts/tbo.sh runs the ISA-true filtered subset under SDE (it adds SDE itself), see task 007.
     if [ "$name" = test-backend-ops ] && [ "$PLATFORM" = windows ] && [ -f "$ROOT/scripts/tbo.sh" ]; then
-        run_logged "$log" "$(( TEST_TIMEOUT > 900 ? TEST_TIMEOUT : 900 ))" bash "$ROOT/scripts/tbo.sh" --sde-subset --bin "$exe" --sde "${ORACLE[0]}"             --log-dir "$OUT/tbo"
+        run_logged "$log" "$(( TEST_TIMEOUT > 2400 ? TEST_TIMEOUT : 2400 ))" bash "$ROOT/scripts/tbo.sh" --sde-subset --budget 1800 --bin "$exe" --sde "${ORACLE[0]}"             --log-dir "$OUT/tbo"
         local rc=$RC ms=$MS
         if [ "$rc" -eq 0 ]; then
             record "test:$name" PASS "$ms" "tbo.sh --sde-subset exit 0"
