@@ -152,11 +152,16 @@ has only float noise; layer 1's **nonrotary** latent is already wrong. The first
 layer consumes the dropped tokens in the original prefill, then the next layer projects
 its changed hidden input into KV (`deepseek2.cpp:511?529,567?569`). No replacement RoPE
 can recover this latent. Vanilla K/V caches also have this approximation when reusing
-non-prefix chunks; that general server behavior is outside this MLA lane.
+non-prefix chunks. The shape-matched controls refute the original attribution to q8_0 noise:
+`tiny-llama` diverges at token 4 with both f32 and q8_0 KV (first-step max full-vocabulary
+logprob delta 5.16 and 4.77 nats, respectively); `tiny-qwen3moe` diverges at token 0 (2.93
+and 3.01 nats). All four runs claimed `cache_n=288`.
 
 Task 062 therefore keeps all DSA caches disabled and refuses plain KV-cache MLA / low-rank-KV
-models as well (`llama_kv_cache::get_can_shift()`). DSV4 remains disabled because compressed rows
-mix positions and their metadata derives from blocks. For these families:
+models as well (`llama_kv_cache::get_can_shift()`). The verified Llama and Qwen3MoE controls
+are also refused under the task's fail-safe rule; other, untested generic families still need
+an audit. DSV4 remains disabled because compressed rows mix positions and their metadata derives
+from blocks. For these families:
 
 * `--cache-reuse N` logs `cache reuse is not supported - ignoring n_cache_reuse = N` and
   evaluates the changed suffix normally (only the unchanged common prefix is reused);
@@ -169,7 +174,10 @@ is necessary but not sufficient evidence for that claim. The fresh-prefill oracl
 are divisible by the ubatch size, and compares the same token IDs and log probabilities for
 all generation steps, not just the first sampled token. `--ctk/--ctv` set cache precision,
 `--expect-cache-reuse refused` requires a logged refusal and no reuse beyond the unchanged head,
-and `--shift-logprob-tol` makes the top-k logprob comparison a strict gate.
+and `--shift-logprob-tol` makes the top-k logprob comparison a strict gate. The HTTP API
+occasionally omits a probability record for a token buffered for UTF-8 (DeepSeek2 exposes
+7/8 records); the harness requires the same coverage and compares every exposed probability
+record, with all generated IDs still compared.
 
 ## 5. How to re-run
 

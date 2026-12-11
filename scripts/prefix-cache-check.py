@@ -357,7 +357,10 @@ def case_cache_reuse(r):
     # Compare logprobs by token ID, not by rank. Report all generation steps;
     # the common-ID error alone is not sufficient if the top-k sets differ.
     ref_top, got_top = ref["all_top"], res["all_top"]
-    same_top = bool(ref_top) and len(ref_top) == len(got_top) == len(ref["tokens"])
+    # The HTTP API can omit the probability record of a token whose bytes
+    # are buffered for UTF-8 (the token ID is still returned). Require equal
+    # coverage and compare every exposed probability record; report coverage.
+    same_top = bool(ref_top) and len(ref_top) == len(got_top)
     errors = []
     first_delta = float("inf")
     for step, (expected, actual) in enumerate(zip(ref_top, got_top)):
@@ -368,10 +371,11 @@ def case_cache_reuse(r):
             first_delta = max(step_errors, default=float("inf"))
         errors.extend(step_errors)
     max_delta = max(errors, default=float("inf"))
-    detail += ", top-k IDs %s, first/max common logprob delta=%.6g/%.6g" % (
+    detail += ", prob steps=%d/%d (fresh %d/%d), top-k IDs %s, first/max common logprob delta=%.6g/%.6g" % (
+        len(got_top), res["predicted_n"], len(ref_top), ref["predicted_n"],
         "match" if same_top else "differ", first_delta, max_delta)
     if a.shift_logprob_tol is not None:
-        ok &= same_top and max_delta <= a.shift_logprob_tol
+        ok &= same_top and res["predicted_n"] == ref["predicted_n"] and max_delta <= a.shift_logprob_tol
     if a.expect_cache_reuse != "auto":
         ok &= refused == (a.expect_cache_reuse == "refused")
     r.add("cache-reuse", ok, detail)
