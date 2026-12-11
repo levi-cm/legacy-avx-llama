@@ -15,7 +15,8 @@
 #   i.e. chunks*(ctx-1-ctx/2) >= 100: 4 chunks at ctx 128 is the smallest useful run.
 #
 # Thresholds (defaults, both overridable)
-#   --mode bitexact : changes that must not alter numerics at all -> mean KLD == 0, top-1 == 100 %
+#   --mode bitexact : changes that must not alter numerics at all -> identical PPL, top-1 == 100 %, KLD within
+#                     llama-perplexity's 16-bit log-prob storage floor (|mean| <= 2e-6, max <= 1e-4)
 #   --mode numerics : the default gate: same ISA/vector path, changed kernel -> mean KLD <= 1e-4,
 #                     top-1 >= 99 %. This is the budget for "PR build vs baseline SNB build".
 #   --mode cross-isa: A/B of two *different* ISA paths, e.g. SNB build vs the scalar reference
@@ -104,7 +105,7 @@ if [ "$ORACLE" = "sde" ] && [ ! -f "$SDE" ]; then
 fi
 
 case "$MODE" in
-  bitexact) : "${MAX_KLD:=0}"   ; : "${MIN_TOP1:=100}" ;;
+  bitexact) : "${MAX_KLD:=2e-6}"; : "${MIN_TOP1:=100}" ;;
   numerics) : "${MAX_KLD:=1e-4}"; : "${MIN_TOP1:=99}"  ;;
   cross-isa) : "${MAX_KLD:=1e-2}"; : "${MIN_TOP1:=90}"  ;;
   custom)   : "${MAX_KLD:=1e-4}"; : "${MIN_TOP1:=99}"  ;;
@@ -197,7 +198,14 @@ res = {
 budget = res["thresholds"]
 ok = (mean <= budget["max_mean_kld"] + 1e-12) and (top1 >= budget["min_top1_pct"] - 1e-9)
 if res["mode"] == "bitexact":
-    ok = ok and mean == 0.0 and top1 >= 100.0 - 1e-9
+    # llama-perplexity stores the reference log-probs in a compressed 16-bit form, so even identical runs
+    # report |mean KLD| ~1e-6 and max ~4e-5 (measured: ref vs ref on the same binary -> -1e-06 / 3.5e-05).
+    # Bit-exact therefore = identical PPL (the full-precision value the test run recomputes) + 100 % top-1
+    # + KLD inside that storage floor.
+    pr, pt = res["ppl"]["ref"], res["ppl"]["test"]
+    ppl_same = pr is not None and pt is not None and abs(pr - pt) <= 1e-9 * max(abs(pr), 1.0)
+    kmax = res["kld"]["max"] if res["kld"]["max"] is not None else 0.0
+    ok = ppl_same and top1 >= 100.0 - 1e-9 and abs(mean) <= 2e-6 and kmax <= 1e-4
 res["verdict"] = "pass" if ok else "fail"
 json.dump(res, open(os.environ["KLD_RAW_OUT"], "w", encoding="utf-8"), indent=2)
 PY
