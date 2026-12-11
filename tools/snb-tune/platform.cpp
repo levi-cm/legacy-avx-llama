@@ -114,10 +114,49 @@ std::string kernel_version(void) {
 #endif
 }
 
+// The affinity the process started with, captured before the first pin so unpin can restore it
+// (a taskset/numactl restriction of the caller must survive a first-touch pin).
+#if defined(_WIN32)
+static GROUP_AFFINITY g_saved_group_affinity;
+#else
+static cpu_set_t g_saved_affinity;
+#endif
+static bool g_saved_affinity_valid = false;
+
+static void save_affinity_once(void) {
+    if (g_saved_affinity_valid) {
+        return;
+    }
+#if defined(_WIN32)
+    GROUP_AFFINITY ga;
+    std::memset(&ga, 0, sizeof(ga));
+    if (GetThreadGroupAffinity(GetCurrentThread(), &ga)) {
+        g_saved_group_affinity = ga;
+        g_saved_affinity_valid  = true;
+    }
+#else
+    if (pthread_getaffinity_np(pthread_self(), sizeof(g_saved_affinity), &g_saved_affinity) == 0) {
+        g_saved_affinity_valid = true;
+    }
+#endif
+}
+
+bool unpin_current_thread(void) {
+    if (!g_saved_affinity_valid) {
+        return false;
+    }
+#if defined(_WIN32)
+    return SetThreadGroupAffinity(GetCurrentThread(), &g_saved_group_affinity, nullptr) != 0;
+#else
+    return pthread_setaffinity_np(pthread_self(), sizeof(g_saved_affinity), &g_saved_affinity) == 0;
+#endif
+}
+
 bool pin_current_thread(int cpu) {
     if (cpu < 0) {
         return false;
     }
+    save_affinity_once();
 #if defined(_WIN32)
     // One processor group = 64 logical CPUs; target has 64, dev host 12.
     GROUP_AFFINITY ga;
