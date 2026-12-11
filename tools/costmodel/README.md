@@ -18,6 +18,37 @@ python tools/costmodel.py --selftest          # asserts against docs/research + 
 python tools/costmodel.py --scenarios         # the task-021 item-4 grid + recommendation
 ```
 
+### Feeding a real measurement back in: `calibrate.py` (task 038)
+
+`docs/research/op-profile.md` describes the opt-in per-op profile the field kit captures on the
+real box. `tools/costmodel/calibrate.py` (stdlib only) is the bridge from that profile back into
+this model:
+
+```
+python tools/costmodel/calibrate.py report/op-profile/real-distribute-hier.json
+python tools/costmodel/calibrate.py report/op-profile/real-replicate-hier.json \
+    --model dsv41 --profile-key d26 --ctx 131072
+python tools/costmodel/calibrate.py --selftest      # checks its own arithmetic (12 checks)
+```
+
+It prints, per token:
+
+1. **measured vs modelled per op** — `weight GB / (nodes x bw_local_per_socket_gbps)` plus one
+   `sync.barrier_us` per node, next to the measured ms and the measured effective GB/s per node;
+2. **the effective per-node read bandwidth** the run achieved (measured GB over the memory part of
+   the token) as a percentage of the model's 30 GB/s, and the **mean barrier/idle gap per node**
+   next to `sync.barrier_us` — i.e. exactly the two constants a first real report should replace;
+3. with `--model`, **measured weight bytes per layer role** (`attn`, `experts`, `shared`, `head`,
+   `indexer`, `engram`, `mhc`, `router`, `ffn`) next to the model's components by class
+   (`attn`+`compressor`, `experts`, `shared`, `head`+`embed`, `indexer`, `engram*`, `mhc`, `gate`,
+   `misc`). The model's attention class also contains the KV/indexer *scan* reads, which are not
+   weight reads, so a difference there is expected and labelled.
+
+`--json` emits the same data for scripting; `--nodes`, `--bw-gbs` and `--barrier-us` override the
+constants (defaults come from `target.json` and from the profile's own NUMA node count). A profile
+of a tiny dev model is explicitly flagged as a format check: the byte columns are only a
+calibration when the profile came from the model the config describes.
+
 ## What it reports
 
 1. **Per-component table** per generated token: logical params, GFLOPs, bytes. Components:
@@ -591,3 +622,21 @@ Two things worth knowing when comparing:
 * New architecture family: add a `*_from_config()` that returns a `Model` (one `Comp` per cost
   component, one `KvSpec` subclass for the positional/KV scheme). `Comp.params` is the *logical*
   weight count read per token, `store_params` the count that must exist in RAM.
+
+## Prefill (task 039): `--prefill N[,N...]|all`
+
+```
+python tools/costmodel.py --model dsv41 --prefill all          # d26, 8K/32K/128K/256K
+python tools/costmodel.py --model glm53 --prefill 131072 --ubatch 2048
+python tools/costmodel.py --model glm53 --prefill all --json   # per component, both FA paths, levers
+```
+
+Time per **prompt token** of prefilling an N-token prompt from an empty cache, per component
+(weight GEMMs by type, routed experts with the per-expert column distribution of one ubatch, the
+flash-attention op over the visible keys and the mask walk, attention masks, indexer score pass and
+top-k, barriers per ubatch, QPI activation exchange), each costed as `max(compute, DRAM)` on 32 cores,
+for the FA per-row path of main (`old`) and the task-039 path (`new`), plus a lever table on top of each.
+Kernel rates (uiCA SNB where available, `"assumed": true` otherwise) and their sources live in
+`tools/costmodel/prefill.json`. DSV4.1 runs only its CED encoder layers (0..20) on every prompt token
+(`src/models/deepseek41.cpp` pruning); GLM-5.3 runs all 78. Write-up: `docs/research/prefill-snb.md`.
+`--selftest` includes 10 prefill checks.
