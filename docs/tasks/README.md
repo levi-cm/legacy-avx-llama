@@ -75,7 +75,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 012 | op-inventory | B | (002/003 optional) | merged #3 |
 | 013 | server-defaults | B | – | merged #5 |
 | 014 | bf16-snb-paths | B | – | merged #9 |
-| 015 | numa-exec | B | (010 plan) — Opus lane | open |
+| 015 | numa-exec | B | (010 plan) — Opus lane | merged #18 |
 | 016 | indexer-fused | B | (012 findings) | merged #16 |
 | 017 | avx1-tiny-ops | B | (012 findings) | merged #13 |
 | 018 | src1-pack-reuse | B | (012 findings) | open |
@@ -92,6 +92,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 029 | kit-e2e-qemu | B | (011, 001, 007) | open |
 | 030 | mxfp4-pp-gemm | M3 | (008) | open |
 | 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | open |
+| 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
