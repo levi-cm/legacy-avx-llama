@@ -466,6 +466,30 @@ if [ "$QUICK" = 0 ]; then
             grep '^FAIL' "$OUT/server-lan-check.log" | head -8 | sed 's/^/      /'
         fi
     fi
+
+    # Task 093: exercise all serving features together in three slots. On
+    # Windows the 60 s execution budget starts after the run slot is acquired.
+    if [ ! -f "$LAN_BIN" ] || [ "${#ORACLE[@]}" -eq 0 ]; then
+        record "test:serving-determinism" SKIP 0 "no server binary or ISA oracle"
+    elif [ ! -f "$SPEC_MODEL" ] || [ ! -f "$NUMA_SPEC_SOURCE" ]; then
+        record "test:serving-determinism" SKIP 0 "no tiny DSV4.1 fixtures (set LAVX_TINY_DIR)"
+    else
+        SERVING_RUN=()
+        if [ "$PLATFORM" = windows ]; then
+            SERVING_RUN=(bash scripts/oracle-run.sh --timeout 60 --)
+        fi
+        run_logged "$OUT/test-serving-determinism.log" "$STEP_TIMEOUT" "${SERVING_RUN[@]}" \
+            "$PY" -B scripts/serving-determinism.py --smoke --bin "$LAN_BIN" \
+            --tiny-dir "$TINY_DIR" --oracle "${ORACLE[*]}" --log-dir "$OUT/serving-determinism"
+        if [ "$RC" -eq 0 ]; then
+            record "test:serving-determinism" PASS "$MS" "3 slots, DSpark, checkpoint reuse, 2 fake NUMA nodes"
+            say "test:serving-determinism PASS ($(ms_human "$MS"))"
+        else
+            record "test:serving-determinism" FAIL "$MS" "exit $RC, see test-serving-determinism.log"
+            say "test:serving-determinism FAIL (exit $RC) — see $OUT/test-serving-determinism.log"
+            tail -10 "$OUT/test-serving-determinism.log"
+        fi
+    fi
 fi
 
 # Linux-only code paths (mbind / MPOL / move_pages / affinity) never compile in the MSVC build: syntax-check them for
