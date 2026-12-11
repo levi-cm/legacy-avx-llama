@@ -250,7 +250,7 @@ static void run_case(int64_t k, int64_t nrows, int ncols) {
 
     std::vector<float> dst((size_t) ncols * (size_t) nrows, -4242.0f);
     const int64_t      gend = (nrows + 3) / 4 * 4;
-    std::vector<float> sscale(snb_q8_0_gemm_scale_bytes(k) + 64, 0.0f);
+    std::vector<float> sscale(snb_q8_0_gemm_scale_bytes(k) / sizeof(float), 0.0f);
 
     if (ncols >= SNB_Q8_0_PP_GEMM_MIN_COLS) {
         // 4. PP GEMM (task 043): 4 columns per pass, the ncols % 4 tail on the per-column path
