@@ -74,6 +74,32 @@ run_variant() {
     [ $rc -eq 0 ] || { grep FAIL "$OUT/$name.check.log" | head -10; FAILS=$((FAILS+1)); }
 }
 
+# decode-sized ubatches of the same prompt vs a single-ubatch run of the same model and KV type (final hidden
+# + logits). With an F32 KV cache this ties the decode paths (DSV4.1 sparse gather path for <= 32 queries,
+# compressor state restore, Engram history from the cache, per-column / GEMV and repack kernels) to the
+# single-ubatch graph checked above. (A q8_0 KV cache is not compared here: its decode kernel also rounds Q
+# to q8_0, so decode and prefill are each ~2-3e-2 from the F32-KV result on the tiny random models.)
+# same_ub <name> <ubatch> <kv-cache args> <tol> [base]   base = reuse dump-<name> (same KV args)
+same_ub() {
+    local name=$1 ub=$2 kvargs=$3 tol=$4 reuse=${5:-}
+    local dump="$OUT/dump-$name-ub$ub" base="$OUT/dump-$name"
+    [ -f "$OUT/$name.gguf" ] || return
+    if [ -z "$reuse" ]; then
+        base="$OUT/dump-$name-ub512"
+        rm -rf "$base"; mkdir -p "$base"
+        # shellcheck disable=SC2086
+        LLAMA_DEBUG_DUMP_DIR="$base" timeout -k 15 900 $ORACLE "$EXE" -m "$OUT/$name.gguf" -p "$PROMPT" -c 256 -t 1 -tb 1             $kvargs > "$OUT/$name-ub512.run.log" 2>&1 || { echo "graph-ref-check: $name base FAIL (run)"; FAILS=$((FAILS+1)); return; }
+    fi
+    rm -rf "$dump"; mkdir -p "$dump"
+    # shellcheck disable=SC2086
+    LLAMA_DEBUG_DUMP_DIR="$dump" timeout -k 15 900 $ORACLE "$EXE" -m "$OUT/$name.gguf" -p "$PROMPT" -c 256 -t 1 -tb 1         -b 64 -ub "$ub" $kvargs > "$OUT/$name-ub$ub.run.log" 2>&1 || { echo "graph-ref-check: $name -ub $ub FAIL (run)"; FAILS=$((FAILS+1)); return; }
+    if "$PY" "$CHK" same "$base" "$dump" --tol="$tol" > "$OUT/$name-ub$ub.same.log" 2>&1; then
+        echo "graph-ref-check: $name -ub $ub PASS ($(grep -m1 result_output "$OUT/$name-ub$ub.same.log" | sed 's/  */ /g'))"
+    else
+        echo "graph-ref-check: $name -ub $ub FAIL"; grep FAIL "$OUT/$name-ub$ub.same.log"; FAILS=$((FAILS+1))
+    fi
+}
+
 # planted faults: each must make the check fail (no new model run)
 control() {
     local name=$1 tols=$2 mut=$3
@@ -94,6 +120,11 @@ run_variant ds41-d26    tiny-deepseek41-f32-mxfp4-moe.gguf ""       "$QTOL" "${D
 run_variant glm         tiny-glm-dsa-f32.gguf              "$F32KV" "" "${GLM[@]}"
 run_variant glm-lnvar   tiny-glm-dsa-f32.gguf              "$F32KV" "" "${GLM[@]}" "${LNVAR[@]}"
 run_variant glm-q8      tiny-glm-dsa-f32-q8_0.gguf         ""       "$QTOL" "${GLM[@]}"
+
+same_ub ds41-stress 8 "$F32KV" 1e-3 base   # DSV4.1 sparse gather path (<= 32 queries), state restore, Engram history
+same_ub glm         8 "$F32KV" 1e-3 base
+same_ub ds41-d26    4 "$F32KV" 1e-3        # MXFP4 / Q8_0 decode kernels (GEMV, repack) vs the prefill GEMM path
+same_ub glm-q8      4 "$F32KV" 1e-3
 
 if [ "$CONTROLS" != 0 ]; then
     # (sinkhorn_rows_first is no control: after 20 iterations row-first and column-first Sinkhorn agree closely

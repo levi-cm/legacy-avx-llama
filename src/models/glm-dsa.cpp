@@ -487,7 +487,9 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
 //   full glm_dsa decoder block (dense MLA attention + sigmoid-gated MoE FFN
 //   with shared expert, exactly as the trunk deepseek2 graph builds it) ->
 //   shared_head_norm (fallback output_norm) -> shared LM head.
-// The DSA indexer is not used at runtime (same as the trunk graph).
+// The DSA indexer is not used here: dense attention over the MTP KV. The trunk graph does use it, and the
+// reference MTP layer (vLLM, index_share_for_mtp_iteration) has its own indexer. Drafts are verified by
+// the trunk, so this costs acceptance / long-context reads, not output (docs/research/graph-reference-review.md).
 llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "GLM_DSA MTP requires n_layer_nextn > 0");
