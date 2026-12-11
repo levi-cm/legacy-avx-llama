@@ -48,7 +48,8 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
    cmake, `qemu-x86_64` (always `-cpu SandyBridge`; without it QEMU runs AVX2 fine). Its own CPU has no
    AVX, so AVX binaries run **only** under qemu there. Rules: `nice -n 19`, `-j2`, work only in
    `~/lavx-scratch/<task-id>/`, delete it when done, leave nothing running.
-9. **Git/PR.** Commit in small logical commits with clear messages. Push your branch to `origin` (credentials: the repo-local gh helper, account levi-cm) and open a PR
+9. **Git/PR.** Commit in small logical commits with clear messages. Never run interactive git (an editor blocks your lane
+   forever): always `git commit -m ...`, `git merge --no-edit`, `GIT_EDITOR=true git rebase --continue`. Push your branch to `origin` (credentials: the repo-local gh helper, account levi-cm) and open a PR
    against `main` with `gh pr create`. **Do not merge.** The orchestrator runs the gate, reviews and merges.
    Never push to any other remote, never change repo visibility.
 10. **PR body = report.** Sections: Summary · Files · Commands run (exact, with trimmed output and exit
@@ -62,10 +63,27 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 |---|---|
 | SDE | `.dev/sde-external-10.13.1-2026-07-28-win/sde.exe` (main checkout) |
 | baseline SNB build (main @ M0) | `.dev/build-snb-msvc/bin` (main checkout; read-only for lanes) |
-| shared tiny models | `.dev/models/` (main checkout; created by task 003) |
+| shared tiny models (random weights, 5 archs × f32/q8_0/q4_0/iq4_nl/q4_k/mxfp4-moe) | `C:\Users\alina\levi-cm-projects\legacy-avx-llama\.dev\models\tiny\` + `MANIFEST.json` (sha256, params, seed, generator commit). Regenerate: `scripts/tiny-models/gen_tiny.py --probe-bin .dev/build-snb/bin --quantize-bin .dev/build-snb/bin` |
+| shared real model (SmolLM2-135M-Instruct, Q8_0 + F16) | `.dev/models/real/` (URL + sha256 in `scripts/tiny-models/real-models.json`) |
+| KLD harness (ref build vs test build) | `scripts/kld.sh`; fixed corpus `scripts/tiny-models/kld-text.txt`; details + noise floor in `scripts/tiny-models/README.md` |
 | build slots | `.dev/build-slots/` (managed by `scripts/snb-build.sh`) |
 | run slots | `.dev/run-slots/` (managed by `scripts/oracle-run.sh`, 4 slots) |
 | Athlon ssh helpers | `.dev/ssh/athlon.sh`, `.dev/ssh/athlon-cp.sh` |
+
+Quick checks that need no big download (all `-t 1`, seconds each):
+
+```bash
+# bit-exactness of a build against itself (expect mean KLD 0, top-1 100 %)
+scripts/kld.sh --ref-bin .dev/build-ref/bin --test-bin .dev/build-ref/bin \
+    --model ../.dev/models/tiny/tiny-llama-f32-q8_0.gguf --mode bitexact
+# numerics of the SNB build vs the scalar reference build (float path: expect ~0)
+scripts/kld.sh --ref-bin .dev/build-ref/bin --test-bin .dev/build-snb/bin \
+    --model ../.dev/models/tiny/tiny-deepseek41-f32.gguf --mode numerics
+```
+
+The model dir is shared, so lanes must not write there except through the generator
+(`C:\Users\alina\levi-cm-projects\legacy-avx-llama\.dev\models\` is the one path outside a lane's
+worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 
 ## Task index
 
@@ -73,7 +91,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 |---|---|---|---|---|
 | 001 | gate-scripts | A | – | merged #14 |
 | 002 | costmodel | A | – | merged #2 |
-| 003 | tiny-models-kld | A | – | open (tiny models already in `.dev/models/tiny/`) |
+| 003 | tiny-models-kld | A | – | merged #37 |
 | 004 | fp16-free-audit | A | – | merged #6 |
 | 005 | engram-mxfp8 | A | – | merged #7 |
 | 006 | topology-autotune-skeleton | A | – | merged #1 |
@@ -95,7 +113,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 022 | fused-moe-gate-up | B/M2 | (008) — Opus lane | merged #17 |
 | 023 | backend-ops-repack-mode | B | (008) | merged #24 |
 | 024 | numa-planner-v2 | B | (010, 021) | merged #22 |
-| 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | open |
+| 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | merged #25 |
 | 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | merged #28 |
 | 027 | scan-object-attribution | B | (001) | open |
 | 028 | tiny-ops-round2 | B | (017) | merged #20 |
@@ -108,12 +126,16 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | merged #33 |
 | 036 | multi-stream-serving | B | (008, 013) | merged #30 |
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
-| 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | open |
+| 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | merged #36 |
 | 039 | long-prefill | M3 | — Opus lane | merged #34 |
 | 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | open |
 | 041 | fa-decode-kv-split | M3 | (026) | open |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
 | 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
+| 045 | iq4-q4_0-pp-gemm | M3 | (035) | open |
+| 046 | fa-prefill-residual | invest. | (039) | open |
+| 048 | indexer-prefill-gemm | M3 | (016, 039) | open |
+| 049 | prefix-cache | B | (039) | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.

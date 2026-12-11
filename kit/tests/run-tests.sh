@@ -87,7 +87,8 @@ if [ -e "$ROOT/build-kit/bin" ]; then
 else
     ok "dry run did not build (no build-kit/bin)"
 fi
-for needle in 'cmake -S' 'lscpu' 'snb_scan.py' 'test-quantize-fns' 'report.py' 'tar -czf'; do
+for needle in 'cmake -S' 'lscpu' 'snb_scan.py' 'test-quantize-fns' 'report.py' 'tar -czf' \
+              'GGML_CPU_PROFILE=1' '--numa replicate' 'op-profile/'; do
     if grep -qF -- "$needle" "$TMP/dryrun.log"; then ok "dry run prints '$needle'"; else
         bad "dry run does not print '$needle'"; fi
 done
