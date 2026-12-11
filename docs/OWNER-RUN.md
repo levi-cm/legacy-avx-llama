@@ -42,7 +42,7 @@ bash kit/run.sh --yes --model '/path/to/model.gguf'
 
 ## 3. Check the report before serving
 
-Open `report/REPORT.md`. Start with the stage table and **NUMA self-checks**. Each self-check cites its log. The dedicated tiny-model run is in `report/numa-check.log`. For a successful four-node run, expect lines like these (counts and barrier mode vary):
+Open `report/REPORT.md`. Start with the stage table and **NUMA self-checks**. Each self-check cites its log. The dedicated tiny-model run is in `report/numa-check.log`. A successful four-node run prints these lines with the counts and barrier mode for that run.
 
 ```text
 NUMA-CHECK OK threads: --numa replicate, 32 thread(s) on node(s) 0,1,2,3 of 4, per node 8/8/8/8; pinned ok 32, wrong node 0, pin failed 0; barrier hier (one group per node)
