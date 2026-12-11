@@ -1,0 +1,93 @@
+# Task 097. Case ID, GCC listing part or MSVC COFF section, and extraction.
+# Addresses are inclusive instruction boundaries in hex.
+# exact: one straight loop with its backedge and original bytes.
+# trace: ranges in execution order; *N repeats a range N times.
+# flow: start:end plus address=bit-pattern for branches. 1 is taken, 0 falls
+# through. Patterns repeat at their branch. Unlisted forward branches fall
+# through; unconditional jumps follow their destination.
+# calls: caller range and helper part@range, expanding verified call targets.
+gcc-mx1 gcc-repack-29 exact 1a7c0:1a9c8
+gcc-mx4 gcc-repack-25 exact 17e10:18377
+gcc-q41 gcc-repack-35 exact 1dc70:1de97
+gcc-q44 gcc-repack-22 exact 16680:16c1d
+gcc-iqnl1 gcc-repack-36 exact 1eb20:1ef0d
+gcc-iqnl4 gcc-repack-19 exact 14470:14f99
+gcc-q4k1 gcc-repack-11 exact 8be0:95dc
+gcc-q4k4 gcc-repack-13 exact ab70:cdbb
+gcc-q8n1 gcc-wrappers-1 exact 160:316
+gcc-q8n4 gcc-wrappers-2 exact 620:b99
+gcc-q4kpp gcc-repack-1 exact 2e3:2baa
+gcc-q8pp gcc-q8-1 exact 4d0:9f1
+gcc-pq8 gcc-sgemm-1 exact c20:f38
+gcc-pq4 gcc-sgemm-3 exact 3a60:3e57
+gcc-piqnl gcc-sgemm-5 exact 6dd8:71cc
+gcc-pmx gcc-quants-1 exact 14b0:15ae
+gcc-pq6 gcc-tiled-7 exact 3b0:445
+gcc-piqxs gcc-tiled-1 exact 148:24d
+gcc-index-tg gcc-ops-2 exact 9878:991f
+gcc-fa-kq4 gcc-wrappers-3 exact 1490:1715
+gcc-fa-v4 gcc-wrappers-4 exact 1c98:1d99
+ms-pmx ms-quants-s23 exact a0:1b5
+ms-pq4k ms-tiled-kernel-s20 exact 1a0:1e9
+ms-pq6 ms-tiled-kernel-s16 exact 130:1c8
+ms-piqxs ms-tiled-kernel-s22 exact 160:1db
+ms-pq8 ms-sgemm-s58 trace 190:1ea 1f0:354*2 35a:37b
+ms-q8pp ms-snb-q8_0-s25 trace 120:147 150:1c9*8 1cb:22e
+ms-index-4 ms-ops-s299 exact a0:10f
+ms-index-tg ms-ops-s297 exact a0:1fe
+ms-index-pp ms-ops-s748 exact 94:102
+ms-fa-kq4 ms-ops-s282 exact 190:2c6
+ms-fa-v4 ms-ops-s286 exact f0:1f6
+ms-fa-v8 ms-ops-s290 exact f0:2f8
+ms-fa-merge ms-ops-s736 exact 110:12b
+gcc-q61 gcc-repack-31 flow 1bf20:1c2f5 1c10a=1111111111111110
+gcc-q62 gcc-repack-10 flow 8438:89c8 86b6=1111111111111110
+gcc-q64a gcc-repack-8 flow 6d3d:71ba 6ee5=1111111111111110
+gcc-q64b gcc-repack-8 flow 7238:76aa 73f6=1111111111111110
+gcc-iqxs1 gcc-repack-37 flow 1fe08:200a3 20024=11111110
+gcc-iqxs4 gcc-repack-37 flow 20250:20a67 209aa=11111110
+gcc-iqxsp gcc-repack-7 flow 5d69:6a6a 5ff1=0 612a=0 626c=0 63a5=0 64ef=0 6628=0 6769=0 6899=0 68b7=11111110
+gcc-mxpp gcc-repack-3 flow 2f00:3a6a 3a16=11111110
+gcc-index-4 gcc-extra-1 exact 48:e2
+gcc-index-pp gcc-extra-2 exact 1d0:249
+gcc-fa-merge gcc-extra-3 exact 420:43d
+gcc-fa-v8 gcc-extra-4 exact 5c0:7e4
+ms-q61 ms-repack-s54 flow e0:3fd 25d=1111111111111110
+ms-q62 ms-repack-s56 flow 110:5d9 2ef=1111111111111110
+ms-q64a ms-repack-s58 flow 219:71f 2d4=0 425=1111111111111110
+ms-q64b ms-repack-s58 flow 219:71f 2d4=1 425=1111111111111110
+ms-q4k1 ms-repack-s41 flow 140:3b3 253=11111110 2b6=1110
+ms-q4k4 ms-repack-s44 flow 210:7cb 458=11111110 59d=1110
+ms-q4kpp ms-repack-s16 flow 140:9c3 412=11111110 5e5=11111110 68b=1110 72a=11111110
+ms-q41 ms-repack-s49 flow 120:371 1a1=01 1bf=0 24f=01 26d=0
+ms-q44 ms-repack-s52 flow 194:735 1fe=1110 29d=01 2d8=01 313=01 34e=01 36f=0 45c=01 497=01 4d2=01 50d=01 52e=0
+ms-iqnl1 ms-repack-s45 flow 120:41c 1fc=01 21d=0 2fa=01 31c=0
+ms-iqnl4 ms-repack-s48 flow 1c0:953 209=1110 322=01 39b=01 414=01 492=01 4b3=0 5d8=01 654=01 6d0=01 75c=01 77d=0
+ms-mx1 ms-repack-s33 flow 120:2db 1a5=01 1c7=0 263=01 285=0
+ms-mx4 ms-repack-s39 flow 192:6bc 201=1110 2c3=01 2fe=01 339=01 374=01 395=0 494=01 4cf=01 50a=01 545=01 566=0
+ms-mxpp ms-repack-s12 flow 183:423 371=1110 39c=10
+ms-iqxs1 ms-repack-s25 flow e0:2fc 220=01 241=0 25c=11111110
+ms-iqxsp ms-repack-s8 flow 170:595 3bc=11111110 3da=11111110
+ms-q8n1 ms-snb-q8_0-s26 flow 151:29d 27e=1110
+ms-q8n4 ms-snb-q8_0-s29 flow 1c0:33a 305=1110 324=1110
+gcc-pq4k-nk1 gcc-tiled-3 flow 458:6a0 571=11111110
+gcc-pq6-full gcc-tiled-7 flow 37b:525 445=1111111111111110
+gcc-piqxs-full gcc-tiled-2 flow 41b:63d 559=11111110
+ms-pq4k-full ms-tiled-kernel-s20 flow 100:38f 1e9=10 201=11111110
+ms-pq6-full ms-tiled-kernel-s16 flow f0:2e1 1c8=1111111111111110
+ms-piqxs-full ms-tiled-kernel-s22 flow f0:2fa 1db=10 1e4=11111110
+ms-pq4 ms-sgemm-s56 flow 190:3e2 3bb=10
+ms-piqnl ms-sgemm-s55 flow 1a0:3f7 3cb=10
+ms-iqnlpp ms-repack-s24 calls 280:863 ms-repack-s98@0:15c
+gcc-q4pp8 gcc-repack-38 exact 22780:23318
+gcc-iqnlpp8 gcc-repack-39 flow 270c0:2889a 2732f=0 27461=0 275c6=0 276f7=0 2785d=0 27986=0 27afa=0 27c26=0 27ebd=0 2800d=0 2818c=0 282db=0 28455=0 285a1=0 2870f=0 2884c=0
+ms-q4pp8 ms-repack-s20 flow 160:7b0 453=10 78f=10
+ms-iqxs4-snb ms-repack-s28 flow 1a2:70d 25a=1 2b9=1110 3cc=01 449=01 4c6=01 549=01 56a=0 5cf=11111110
+gcc-index-pp-epi gcc-extra-2 trace 24b:2a9
+ms-index-pp-epi ms-ops-s748 trace 104:177
+gcc-pq4k-inner-nk1 gcc-tiled-3 exact 490:571
+gcc-q63a gcc-repack-9 flow 79d7:7d77 7b29=1111111111111110
+gcc-q63b gcc-repack-9 flow 7dea:81a3 7f4b=1111111111111110
+ms-q63a ms-repack-s57 flow 1e0:5fc 283=0 39c=1111111111111110
+ms-q63b ms-repack-s57 flow 1e0:5fc 283=1 39c=1111111111111110
+ms-q8pp-old ms-snb-q8_0-s57 exact 190:35b
