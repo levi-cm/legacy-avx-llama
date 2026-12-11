@@ -1156,10 +1156,19 @@ class extra_buffer_type : public ggml::cpu::extra_buffer_type {
                 if (!g_numa_repack) {
                     return true; // GGML_NUMA_REPACK=0: standard layout
                 }
-                // a layout whose kernels are not node-aware (or do not run this op) keeps the weight x1 in its own
-                // buffer type; no layout -> standard-layout shards (task 032)
+                // a layout whose kernels run this op but are not node-aware keeps the weight x1 in its own buffer
+                // type; no layout -> standard-layout shards (task 032). A layout that does not run this op at all is
+                // no layout for it (its own buffer type refuses the op too): standard-layout shards, which is what
+                // init_tensor stores for a layout without numa_shard_ok (task 081: the Q8_0 R4 layout covers 3-D
+                // tensors for DSV4.1's batched wo_a, but has no MUL_MAT_ID, so Q8_0 experts stay sharded)
                 const ggml::cpu::tensor_traits * traits = ggml_cpu_layout_traits(s);
-                return traits == nullptr || (traits->numa_shard_ok() && traits->layout_supports_op(op));
+                if (traits == nullptr) {
+                    return true;
+                }
+                if (!traits->layout_supports_op(op)) {
+                    return !traits->numa_shard_ok();
+                }
+                return traits->numa_shard_ok();
             }
             if (s->extra != nullptr) {
                 // repacked: the layout's conditions (e.g. CPU_REPACK's MUL_MAT_ID: F32 host src1)
