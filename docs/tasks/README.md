@@ -98,7 +98,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 029 | kit-e2e-qemu | B | (011, 001, 007) | open |
 | 030 | mxfp4-pp-gemm | M3 | (008) | merged #21 |
 | 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | merged #27 |
-| 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | open |
+| 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | merged #29 |
 | 033 | autotune-apply | M1 | (006, 015, 009) | open |
 | 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
 | 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | open |
@@ -106,6 +106,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
 | 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | open |
 | 039 | long-prefill | M3 | — Opus lane | open |
+| 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
