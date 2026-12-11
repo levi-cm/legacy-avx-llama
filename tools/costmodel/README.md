@@ -12,6 +12,7 @@ hardware is a target number. Target constants live in `tools/costmodel/target.js
 python tools/costmodel.py --model dsv41 --profile native --ctx 131072
 python tools/costmodel.py --model glm53 --profile q4k --ctx 8192 --json
 python tools/costmodel.py --model dsv41 --types attn=q8_0,experts=mxfp4
+python tools/costmodel.py --model dsv41 --profile d26 --ctx 131072 --streams all
 python tools/costmodel.py --gguf tmp/model-header.gguf --ctx 32768
 python tools/costmodel.py --selftest          # asserts against docs/research + brute force
 python tools/costmodel.py --scenarios         # the task-021 item-4 grid + recommendation
@@ -41,7 +42,7 @@ python tools/costmodel.py --scenarios         # the task-021 item-4 grid + recom
 
 `--json` emits the same data for machine use (schema: `model`, `profile`, `ctx`, `kv_path`,
 `components[]`, `totals`, `kv`, `tg[]`, `pp`, `ram`, `target`, `notes`, and with v2 on:
-`placement`, `sync`, `compute`, `compute_types`, `expert_replicas`).
+`placement`, `sync`, `compute`, `compute_types`, `expert_replicas`, `streams`, `streams_config`).
 
 ## Model inputs
 
@@ -433,6 +434,45 @@ Main result: on these MoE models the verify batch is **not** almost free - at n 
 d = 1..3) / ~0.49-0.67 (MTP d = 1..3) with independent routing. Tables and the proposed defaults:
 `docs/research/spec-decoding-snb.md`.
 
+## v3 (task 036): parallel streams in one decode step (`--streams`)
+
+`llama-server -np N` puts one token of every active slot into **one ubatch**, so a decode step of
+`s` streams is one graph with `n = s` columns - not `s` graphs. `--streams 1,2,3` (or `all`) adds
+section 9 to the report: one row per `s` with the per-step bytes, the memory/sync/compute terms and
+the **aggregate** t/s (`s / step time`), plus the per-stream rate for latency.
+
+How the step is costed (`tg_placement_v2(..., streams=s)`):
+
+| term | per step of `s` tokens | why |
+|---|---|---|
+| dense weights | **once** | one GEMV with `s <= 4` columns reads each weight once (kernel-mxfp4-tg.md §3) - true for the repacked types only |
+| routed experts | once per **distinct** active expert, `E x (1 - (1 - topk/E)^s)` per layer | `MUL_MAT_ID` groups the `s x topk` (token, expert) pairs per expert and calls the GEMV once per active expert with `c <= s` columns |
+| KV + indexer + Engram random rows | **`s x`** | every stream reads its own prefix |
+| FLOPs | **`s x`** | every column runs its own dot products, so the aggregate compute ceiling does not move |
+| barriers, QPI | one barrier per node per *step* (QPI `x s`, the activations are `s` rows) | a barrier is one serialization point per node per step |
+| per-node expert imbalance | one-token `E[max]` factor held constant | conservative: more draws per step balance better, which the model does not claim |
+
+`streams = 1` reproduces the per-token numbers bit for bit (`--selftest` checks bytes/node and TG),
+so v1/v2 output is unchanged when the flag is absent.
+
+Results at ctx 128K with the recommended configuration (experts x2, least-loaded, hier barrier):
+
+| model/profile | 1 stream | 2 streams | 3 streams |
+|---|---:|---:|---:|
+| `dsv41` d26 | 7.80 t/s | 11.02 t/s (1.41x) | 12.83 t/s (1.65x) |
+| `glm53` q4k | 4.16 t/s | 5.21 t/s (1.25x) | 5.74 t/s (1.38x) |
+
+Aggregate, not per-stream: at 3 streams each request runs at 4.28 t/s (DSV4.1) / 1.91 t/s (GLM).
+The gain is well below `s` because the routed experts dominate these profiles and each extra stream
+activates ~6-8 *new* experts, which costs a full expert read each; only the dense part amortizes, and
+only where a multi-column kernel exists (MXFP4 today; Q8_0/Q4_K/Q6_K/IQ4 are tasks 020/025/034/035).
+Details, the traced op/n/path table and the serving recommendations:
+`docs/research/multi-stream-serving.md`.
+
+`--json` carries the same rows under `streams[]` (plus `streams_config`); the markdown section uses
+the configuration section 6 recommends, the JSON rows use `--expert-replicas`/`--routing`'s last
+value, so pass the same flags to both if you diff them.
+
 ## Assumptions (and who says so)
 
 1. **1 MAC per weight byte-group per token**, i.e. a GEMV with perfect 100 % utilisation of the
@@ -514,6 +554,10 @@ v2 additions (task 021) - each is also written down next to its value in `sync.j
 * **v2 item 2**: barrier totals against op-inventory §7, the hier/flat/tiny-fusion milliseconds
   against its published rows (2 % / 15 % / 2 %), and "pack reuse removes exactly the pack
   barriers";
+* **v3 item 4 (task 036)**: `expert_union` against hand values (`384 x (1 - (378/384)^s)` etc.),
+  `streams = 1` identity with the per-token placement (bytes/node and TG, 1e-9), and the stream
+  invariants (aggregate TG rises sub-linearly, per-stream TG falls, only the KV/random term scales
+  with `s`, 3-stream expert bytes < 3x one token);
 * **v2 item 3**: fp16-scale lookups/token against fp16-audit §4 (0.5-1.1 G for DSV4.1, ~0.3 G for
   GLM-5.3) and a synthetic all-4-cycles/32-w profile that must reproduce v1's int8 compute ceiling
   (41.7 t/s) - i.e. the two compute models agree where they overlap.
