@@ -28,6 +28,18 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-12 · **Athlon GCC gate on main 6666475 PASS** (`scripts/gate-linux-remote.sh`, first real run after #84): GCC build 33 min
+  (nice, -j2), 48 ELF binaries scan-clean, QEMU SandyBridge subset PASS (backend-ops CPU-ref MUL_MAT, fp16/bf16/mxfp8/mxfp4-glu, tiny
+  ops, numa-plan/repl, tune-profile, llama-cli/bench/server smoke); model-backed suites are PCAlina-only by design.
+- 2026-12-12 · **100 merged (#93)** (Sol), perf budget v3 (`docs/research/perf-budget-v3.md`): 128K/32T DSV4.1 7.77 t/s TG (v2 7.96: the
+  model now charges the interleaved output head over QPI, +4.69 ms) and 75.0 t/s PP (+20.8 %, #69/#73); GLM-5.3 3.78 t/s TG (+2.4 %) and
+  15.8 t/s PP at U2048 (+16.3 %). Next levers → tasks 101 (node-local output head, +3.78 % DS / +2.01 % GLM TG, running), 102 (shared
+  sparse FA decode setup, GLM ≤ +2.42 % TG) and 103 (Q8_0 R4 PP schedule, +3.45 % DS PP) queued behind D36 pacing (Codex usage ahead of
+  the line); speculative-depth selection needs field acceptance data first.
+- 2026-12-12 · **Train C gate failed on the new `serving-determinism` step (#88)**: its DSpark fixture generator needs numpy and PCAlina's
+  default python (3.15) has none (the lane had used a private `tmp/python`). Fixed on #88 (3e3d09e): the step uses `.dev/pyenv`
+  (project-local Python 3.12 + numpy, documented in AGENTS.md) and a 300 s SDE limit. Everything else in the train passed (threadpool
+  stress, spec invariance, graph-ref 12/12, numa-spec, server-lan 108). Re-gating with #79 (098) added.
 - 2026-12-11 · **Train B merged: 083 (#86), 091 (#90), 086 (#89), 099 (#87)**. All four are Sol lanes that died on the
   503; the orchestrator opened the PRs. Gate on main + all four PASS (SDE subset, graph-ref 12/12, numa-spec,
   server-lan 108, linux-syntax).
