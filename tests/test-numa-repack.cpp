@@ -223,7 +223,7 @@ struct dense_case {
 
 static bool run_dense(const env & E, const dense_case & c) {
     ggml_backend_buffer_type_t layout_buft = c.type == GGML_TYPE_Q8_0 ? E.snb_q8 : E.repack;
-    const char * layout_name = c.type == GGML_TYPE_Q8_0 ? "q8_0_r4_snb" : "mxfp4_r4_snb";
+    const std::string layout_name = std::string(c.type == GGML_TYPE_Q4_K ? "q4_K" : ggml_type_name(c.type)) + "_r4_snb";
 
     ggml_init_params ip = { 16 * ggml_tensor_overhead() + 4 * ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx_p = ggml_init(ip); // replicated, repacked
@@ -288,7 +288,7 @@ static bool run_dense(const env & E, const dense_case & c) {
         // layout + replicas == the layout buffer type's repacked bytes (and not the GGUF bytes)
         const char * lay = ggml_backend_cpu_numa_tensor_layout(wp);
         const bool expect_packed = E.numa_repack;
-        const char * want = expect_packed ? layout_name : "standard";
+        const char * want = expect_packed ? layout_name.c_str() : "standard";
         CHECK(lay && strcmp(lay, want) == 0, "%s: layout %s, expected %s", c.label, lay ? lay : "(null)", want);
         const size_t sz = ggml_backend_buft_get_alloc_size(E.packed, wp);
         for (int k = 0; k < E.n; ++k) {
@@ -562,10 +562,17 @@ int main(int argc, char ** argv) {
                 R ? "CPU_NUMA_REPL" : "CPU_NUMA_REPL_PACKED");
     check_probe(E, "MXFP4 experts MUL_MAT_ID 256x512x8", GGML_TYPE_MXFP4, 256, 512, 8, P_MUL_MAT_ID, "CPU_NUMA_SHARD");
     check_probe(E, "Q8_0 experts MUL_MAT_ID 256x512x8", GGML_TYPE_Q8_0, 256, 512, 8, P_MUL_MAT_ID, "CPU_NUMA_SHARD");
-    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_Q6_K }) {
-        const std::string what = std::string(ggml_type_name(t)) + " dense MUL_MAT 1024x512";
-        check_probe(E, what.c_str(), t, 1024, 512, 1, P_MUL_MAT, expect_dense(E, t, 1024, 512).c_str());
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
+        const std::string name = ggml_type_name(t);
+        check_probe(E, (name + " dense MUL_MAT").c_str(), t, 1024, 512, 1, P_MUL_MAT, "CPU_NUMA_REPL_PACKED");
+        check_probe(E, (name + " experts MUL_MAT_ID").c_str(), t, 256, 512, 8, P_MUL_MAT_ID, "CPU_NUMA_SHARD");
+        check_probe(E, (name + " GET_ROWS").c_str(), t, 256, 512, 1, P_GET_ROWS,
+                    R ? "CPU_NUMA_REPL" : "CPU_NUMA_REPL_PACKED");
+        check_probe(E, (name + " MUL_MAT (rows % 4 != 0)").c_str(), t, 256, 510, 1, P_MUL_MAT,
+                    R ? "CPU_NUMA_REPL" : "CPU_NUMA_REPL_PACKED");
     }
+    check_probe(E, "Q6_K dense MUL_MAT 1024x512", GGML_TYPE_Q6_K, 1024, 512, 1, P_MUL_MAT,
+                expect_dense(E, GGML_TYPE_Q6_K, 1024, 512).c_str());
 
     // 3. + 4.
     const dense_case cases[] = {
@@ -578,6 +585,26 @@ int main(int argc, char ** argv) {
         { "MXFP4 MUL_MAT 256x256 n=1 (GEMV)",        GGML_TYPE_MXFP4, 256, 256, 1, 1,    P_MUL_MAT,    false },
         { "MXFP4 MUL_MAT 512x320 n=13 (GEMM)",       GGML_TYPE_MXFP4, 512, 320, 1, 13,   P_MUL_MAT,    false },
         { "MXFP4 MUL_MAT_ID 256x256x8 replicated",   GGML_TYPE_MXFP4, 256, 256, 8, 4,    P_MUL_MAT_ID, false },
+        { "Q4_K MUL_MAT 256x256 n=1", GGML_TYPE_Q4_K, 256, 256, 1, 1, P_MUL_MAT, false },
+        { "Q4_K MUL_MAT 512x320 n=16", GGML_TYPE_Q4_K, 512, 320, 1, 16, P_MUL_MAT, false },
+        { "Q4_K MUL_MAT 512x320 n=19 (PP)", GGML_TYPE_Q4_K, 512, 320, 1, 19, P_MUL_MAT, false },
+        { "Q4_K MUL_MAT view offset 0", GGML_TYPE_Q4_K, 256, 256, 1, 1, P_MUL_MAT, true },
+        { "Q4_K MUL_MAT_ID replicated", GGML_TYPE_Q4_K, 256, 256, 8, 4, P_MUL_MAT_ID, false },
+        { "Q4_0 MUL_MAT 256x256 n=1", GGML_TYPE_Q4_0, 256, 256, 1, 1, P_MUL_MAT, false },
+        { "Q4_0 MUL_MAT 512x320 n=16", GGML_TYPE_Q4_0, 512, 320, 1, 16, P_MUL_MAT, false },
+        { "Q4_0 MUL_MAT 512x320 n=19 (PP)", GGML_TYPE_Q4_0, 512, 320, 1, 19, P_MUL_MAT, false },
+        { "Q4_0 MUL_MAT view offset 0", GGML_TYPE_Q4_0, 256, 256, 1, 1, P_MUL_MAT, true },
+        { "Q4_0 MUL_MAT_ID replicated", GGML_TYPE_Q4_0, 256, 256, 8, 4, P_MUL_MAT_ID, false },
+        { "IQ4_NL MUL_MAT 256x256 n=1", GGML_TYPE_IQ4_NL, 256, 256, 1, 1, P_MUL_MAT, false },
+        { "IQ4_NL MUL_MAT 512x320 n=16", GGML_TYPE_IQ4_NL, 512, 320, 1, 16, P_MUL_MAT, false },
+        { "IQ4_NL MUL_MAT 512x320 n=19 (PP)", GGML_TYPE_IQ4_NL, 512, 320, 1, 19, P_MUL_MAT, false },
+        { "IQ4_NL MUL_MAT view offset 0", GGML_TYPE_IQ4_NL, 256, 256, 1, 1, P_MUL_MAT, true },
+        { "IQ4_NL MUL_MAT_ID replicated", GGML_TYPE_IQ4_NL, 256, 256, 8, 4, P_MUL_MAT_ID, false },
+        { "IQ4_XS MUL_MAT 256x256 n=1", GGML_TYPE_IQ4_XS, 256, 256, 1, 1, P_MUL_MAT, false },
+        { "IQ4_XS MUL_MAT 512x320 n=16", GGML_TYPE_IQ4_XS, 512, 320, 1, 16, P_MUL_MAT, false },
+        { "IQ4_XS MUL_MAT 512x320 n=19 (PP)", GGML_TYPE_IQ4_XS, 512, 320, 1, 19, P_MUL_MAT, false },
+        { "IQ4_XS MUL_MAT view offset 0", GGML_TYPE_IQ4_XS, 256, 256, 1, 1, P_MUL_MAT, true },
+        { "IQ4_XS MUL_MAT_ID replicated", GGML_TYPE_IQ4_XS, 256, 256, 8, 4, P_MUL_MAT_ID, false },
     };
     int n_bad = 0, n_run = 0;
     for (const auto & c : cases) {
