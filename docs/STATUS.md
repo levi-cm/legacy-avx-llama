@@ -13,6 +13,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **033 merged (#26)**: **autotune v1 applied** — `llama-snb-tune --quick` adds a TG micro-benchmark on synthetic weights in
+  the MXFP4 R4 layout (threads/node × HT), barrier flat vs hier at the chosen count, prefetch sweep → profile schema v2 (`tuning`
+  section; v1 still accepted). `src/llama-tune-profile.{h,cpp}` + `--tune-profile`/`LLAMA_TUNE_PROFILE` (llama-cli/-server/-bench):
+  sets threads (TG/PP), NUMA mode, barrier, pinning, `GGML_MXFP4_SNB_PREFETCH`; explicit flags win. Kit: tune stage writes
+  `kit/profile.json`, `serve.sh` passes it. `--quick` ≈ 2 min on the target (arithmetic). Full gate + kit tests on #26 + main PASS.
 - 2026-12-11 · **025 merged (#25)** (after 025b rework): Q4_K R4 repack **byte-neutral** (576 B per 4-row × 256 = 4 × block_q4_K;
   fp16 d/dmin and packed 6-bit scales kept, unpacked in registers), uiCA 7.88 weights/cycle (3.4× margin); **PP at n = 512 10.65
   MAC/cycle vs 6.42 for the plain tiled Q4_K GEMM** (protocol 6b met — task 044 not needed); batch invariance proven; duplicate-id row
@@ -248,7 +253,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 030 mxfp4-pp-gemm | pi | #21 | **merged** |
 | 031 spec-decoding-snb (Opus) | claude | #27 | **merged** |
 | 032 expert-row-shard (Opus) | claude | #29 | **merged** |
-| 033 autotune-apply | – | – | starting |
+| 033 autotune-apply | pi | #26 | **merged** |
 | 034 q6_K-tg-kernel | – | – | starting |
 | 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
 | 036 multi-stream-serving | pi | #30 | **merged** |
