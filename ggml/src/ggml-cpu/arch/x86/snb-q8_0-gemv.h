@@ -370,15 +370,17 @@ static inline void snb_q8_0_gemm_q8(int64_t k, int64_t nrows, int64_t ncols,
 // once per row tile into a per-thread scratch instead of once per (block, column chunk).
 // ---------------------------------------------------------------------------------------------
 
-// columns per GEMM pass (two 256-bit fp32 accumulators; 8 weight + 4 int32 live registers)
+// Columns per GEMM pass (two 256-bit FP32 accumulators).
 #define SNB_Q8_0_GEMM_COLS       4
 // weight bytes of one row tile that should stay in L2 while the column chunks pass over it
 #define SNB_Q8_0_GEMM_TILE_BYTES (128 * 1024)
 // cap of the per-thread row-tile scale scratch
 #define SNB_Q8_0_GEMM_SCALE_CAP  (32 * 1024)
 
-#if defined(__GNUC__) || defined(__clang__)
-#define SNB_Q8_0_GEMM_UNROLL _Pragma("GCC unroll 8")   // gcc -O2 does not unroll the 8 chunks by itself
+#if defined(__GNUC__) && !defined(__clang__)
+#define SNB_Q8_0_GEMM_UNROLL _Pragma("GCC unroll 4")   // GCC -O2 does not unroll the four chunk pairs by itself
+#elif defined(__clang__)
+#define SNB_Q8_0_GEMM_UNROLL _Pragma("GCC unroll 8")
 #else
 #define SNB_Q8_0_GEMM_UNROLL
 #endif
@@ -439,7 +441,7 @@ static inline size_t snb_q8_0_thread_scratch_bytes(int64_t k, int64_t ncols) {
 
 // One row tile of per-row block deltas: fp16 -> fp32 with the same converter the GEMV and the plain
 // vec_dot use (exact, byte-neutral - the weight layout does not change, no fp16 in the inner loop),
-// stored as [dx0..dx3 | dx0..dx3] so the inner loop loads one 32-byte scale vector per block.
+// stored with a 32-byte stride. The inner loop loads the first four scales and duplicates them.
 static inline void snb_q8_0_gemm_scale_tile(int64_t k, const uint8_t * w, int64_t g0, int64_t g1,
                                             size_t gstride, float * dst) {
     const int64_t nb = snb_q8_0_nblocks(k);
@@ -481,33 +483,77 @@ static SNB_Q8_0_GEMM_NOINLINE void snb_q8_0_gemm_r4_group(int64_t k, int64_t nro
 
     for (int64_t b = 0; b < nb; ++b) {
         const uint8_t * xb = gq + (size_t) b * SNB_Q8_0_QRUN;
-        const __m256    dx = _mm256_loadu_ps(dsx + (size_t) b * 8);   // [dx4 | dx4]
 
-        __m128i isum[2 * NCP];
+#if defined(__GNUC__) && !defined(__clang__)
+        // Alternate chunks between two exact integer sums per column. Keep the two chains
+        // short without holding all eight partial dots live at once.
+        __m128i isum[2][2 * NCP];
         for (size_t c = 0; c < nc; ++c) {
-            isum[c] = _mm_setzero_si128();
+            isum[0][c] = isum[1][c] = _mm_setzero_si128();
         }
+#else
+        // MSVC keeps the chunk loop rolled and scalarizes one sum per column into registers.
+        const __m256 dx = _mm256_loadu_ps(dsx + (size_t) b * 8);
+        __m128i sums[2 * NCP];
+        for (size_t c = 0; c < nc; ++c) {
+            sums[c] = _mm_setzero_si128();
+        }
+#endif
 
         _mm_prefetch((const char *) (xb + 2048), _MM_HINT_T0);
 
+#if defined(__GNUC__) && !defined(__clang__)
+        const auto add_chunk = [&](int j, __m128i (&sums)[2 * NCP]) {
+#else
         SNB_Q8_0_GEMM_UNROLL
         for (int j = 0; j < 8; ++j) {
+#endif
             const __m128i wj = _mm_loadu_si128((const __m128i *) (xb + 16 * j));
             const __m128i aw = _mm_abs_epi8(wj);   // unsigned operand, reused by all columns
             for (size_t c = 0; c < nc; ++c) {
                 const __m128i y = _mm_loadu_si128((const __m128i *) (yp[c] + (size_t) b * SNB_Q8_0_QRUN + 16 * j));
                 // |w| * (sign(w) * y): int8 x int8 -> 8 int16 pair sums -> 4 int32, one per row
-                isum[c] = _mm_add_epi32(isum[c], _mm_madd_epi16(
+                __m128i & sum = sums[c];
+                sum = _mm_add_epi32(sum, _mm_madd_epi16(
                             _mm_maddubs_epi16(aw, _mm_sign_epi8(y, wj)), ones));
+#if defined(__GNUC__) && !defined(__clang__)
+                // Keep GCC from reassociating the unrolled sums into a tree that spills.
+                __asm__ ("" : "+x" (sum));
+#endif
             }
+#if defined(__GNUC__) && !defined(__clang__)
+        };
+
+        SNB_Q8_0_GEMM_UNROLL
+        for (int j = 0; j < 8; j += 2) {
+            add_chunk(j, isum[0]);
+            add_chunk(j + 1, isum[1]);
         }
+
+        // Read one copy of the four row scales and duplicate it across the two column lanes.
+        const __m128 dx4 = _mm_loadu_ps(dsx + (size_t) b * 8);
+        const __m256 dx = _mm256_insertf128_ps(_mm256_castps128_ps256(dx4), dx4, 1);
+#else
+        }
+#endif
 
         // lanes 0-3 = column 2cp, lanes 4-7 = column 2cp+1: one vmulps pair for two columns
         for (int cp = 0; cp < NCP; ++cp) {
+#if defined(__GNUC__) && !defined(__clang__)
+            const __m128i sum_lo = _mm_add_epi32(isum[0][2 * cp], isum[1][2 * cp]);
+            const __m128i sum_hi = _mm_add_epi32(isum[0][2 * cp + 1], isum[1][2 * cp + 1]);
+#else
+            const __m128i sum_lo = sums[2 * cp];
+            const __m128i sum_hi = sums[2 * cp + 1];
+#endif
             const __m256 fi = _mm256_cvtepi32_ps(_mm256_insertf128_si256(
-                                _mm256_castsi128_si256(isum[2 * cp + 0]), isum[2 * cp + 1], 1));
-            const __m256 dy = _mm256_insertf128_ps(_mm256_broadcast_ss(ydp[2 * cp + 0] + b),
-                                                   _mm_broadcast_ss(ydp[2 * cp + 1] + b), 1);
+                                _mm256_castsi128_si256(sum_lo), sum_hi, 1));
+#if defined(__GNUC__) && !defined(__clang__)
+            const __m256 dy_lo = _mm256_castps128_ps256(_mm_broadcast_ss(ydp[2 * cp] + b));
+#else
+            const __m256 dy_lo = _mm256_broadcast_ss(ydp[2 * cp] + b);
+#endif
+            const __m256 dy = _mm256_insertf128_ps(dy_lo, _mm_broadcast_ss(ydp[2 * cp + 1] + b), 1);
             acc[cp] = _mm256_add_ps(acc[cp], _mm256_mul_ps(fi, _mm256_mul_ps(dx, dy)));
         }
     }
