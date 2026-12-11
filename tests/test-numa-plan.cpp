@@ -1,14 +1,18 @@
-// Unit test for the NUMA placement planner (task 010).
+// Unit test for the NUMA placement planner (task 010, expert replication in task 024).
 //
 // Builds synthetic DSV4.1-shaped and GLM-5.3-shaped tensor lists from docs/research/models.md
 // (no model files, no tensor data) and checks the plan on a fake 4 x 256 GB target profile, a
 // 4 x 64 GB profile that forces the fallbacks, and a 1-node profile.
 //
 // Invariants checked for every plan:
-//   - every tensor is placed exactly once (sharded / interleaved) or once per node (replicated)
+//   - every tensor is placed exactly once (sharded / interleaved), once per node (replicated) or
+//     `copies` times (replicated routed experts: one holder entry per node of the holder set)
 //   - no node is over its budget when the plan is feasible
 //   - the expected expert bytes per token are balanced within 2 % when experts are sharded
+//   - every expert of a sharded group sits on exactly `copies` distinct nodes, the primary first
 //   - repeated runs produce byte-identical JSON (determinism)
+//   - task 024: --expert-replicas 1 reproduces the task-010 numbers, r = 2 keeps every node's
+//     expert bytes balanced and E[max] equal to tools/costmodel.py v2
 
 #include "llama-numa-plan.h"
 
@@ -16,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -68,6 +73,20 @@ static void add_experts(std::vector<llama_numa_tensor> & v, const std::string & 
     v.push_back(t);
 }
 
+// expert tensor with an exact byte size per expert (for budget/degrade fixtures)
+static void add_experts_sized(std::vector<llama_numa_tensor> & v, const std::string & name,
+        int64_t n_embd, uint32_t n_expert, uint32_t top_k, uint64_t per_expert_bytes) {
+    llama_numa_tensor t;
+    t.name      = name;
+    t.ne[0]     = n_embd;
+    t.ne[1]     = 1;
+    t.ne[2]     = n_expert;
+    t.n_experts = n_expert;
+    t.top_k     = top_k;
+    t.bytes     = per_expert_bytes * (uint64_t) n_expert;
+    v.push_back(t);
+}
+
 static void add_engram_table(std::vector<llama_numa_tensor> & v, uint64_t rows, uint64_t row_bytes, double bpw) {
     llama_numa_tensor t;
     t.name      = "per_layer_token_embd.weight";
@@ -82,11 +101,12 @@ static void add_engram_table(std::vector<llama_numa_tensor> & v, uint64_t rows, 
 // DeepSeek-V4.1-Flash-1017 at its native dtypes (docs/research/models.md 1.3): 40 layers, all MoE,
 // 384 routed experts top-6, FP8 attention + shared expert, MXFP4 routed experts, BF16 embd/head,
 // FP8 Engram n-gram table with 256 B rows.
-static std::vector<llama_numa_tensor> make_dsv41(bool with_engram, double bpw_experts = 4.25) {
+static std::vector<llama_numa_tensor> make_dsv41(bool with_engram, double bpw_experts = 4.25,
+        double bpw_dense = 8.0, uint64_t engram_row_bytes = 256) {
     std::vector<llama_numa_tensor> v;
     const uint32_t n_expert = 384;
     const uint32_t top_k    = 6;
-    const double bpw_fp8  = 8.0;
+    const double bpw_fp8  = bpw_dense;   // 8.0 = native FP8 blocks, 8.5 = the D26 q8_0 profile
     const double bpw_f32  = 32.0;
     const double bpw_bf16 = 16.0;
     const double bpw_mxfp4 = bpw_experts;
@@ -138,7 +158,8 @@ static std::vector<llama_numa_tensor> make_dsv41(bool with_engram, double bpw_ex
     }
     if (with_engram) {
         // 2 tables of 384.0M rows x 256 B FP8 = 196.6 GB, plus scales -> ~201 GB in one GGUF tensor
-        add_engram_table(v, 786432000ULL, 256, bpw_fp8);
+        // (D26 stores the table at mxfp8, i.e. 258 B per row including the block scale)
+        add_engram_table(v, 786432000ULL, engram_row_bytes, bpw_fp8);
     }
     return v;
 }
@@ -267,16 +288,35 @@ static void check_invariants(const llama_numa_plan & plan, const char * what, in
             for (int i = 0; i < n_nodes; ++i) {
                 CHECKF(it.node_bytes[i] == it.bytes, "%s: %s node %d", what, it.name.c_str(), i);
             }
+        } else if (it.placement == LLAMA_NUMA_PLACE_SHARD_EXPERTS) {
+            // task 024: each expert lives on exactly `copies` nodes, the primary holder first
+            CHECKF(it.copies >= 1, "%s: %s copies %u", what, it.name.c_str(), it.copies);
+            CHECKF(it.expert_copies == it.copies, "%s: %s expert_copies %u", what, it.name.c_str(),
+                    it.expert_copies);
+            CHECKF(sum == it.bytes * (uint64_t) it.copies, "%s: %s placed %u times: %llu of %llu bytes",
+                    what, it.name.c_str(), it.copies, (unsigned long long) sum,
+                    (unsigned long long) (it.bytes * (uint64_t) it.copies));
+            CHECK(it.expert_owner.size() == (size_t) it.n_experts);
+            CHECK(it.expert_holders.size() == (size_t) it.n_experts * (size_t) it.expert_copies);
+            for (size_t e = 0; e < (size_t) it.n_experts && it.expert_copies > 0; ++e) {
+                for (uint32_t j = 0; j < it.expert_copies; ++j) {
+                    const int32_t node = it.expert_holders[e * (size_t) it.expert_copies + (size_t) j];
+                    CHECKF(node >= 0 && node < n_nodes, "%s: %s expert %zu holder %d", what,
+                            it.name.c_str(), e, node);
+                    for (uint32_t k = 0; k < j; ++k) {
+                        CHECKF(it.expert_holders[e * (size_t) it.expert_copies + (size_t) k] != node,
+                                "%s: %s expert %zu has node %d twice", what, it.name.c_str(), e, node);
+                    }
+                    if (j == 0) {
+                        CHECKF(it.expert_owner[e] == node, "%s: %s expert %zu owner", what,
+                                it.name.c_str(), e);
+                    }
+                }
+            }
         } else {
             CHECKF(it.copies == 1, "%s: %s copies %u", what, it.name.c_str(), it.copies);
             CHECKF(sum == it.bytes, "%s: %s placed once: %llu of %llu bytes", what, it.name.c_str(),
                     (unsigned long long) sum, (unsigned long long) it.bytes);
-        }
-        if (it.placement == LLAMA_NUMA_PLACE_SHARD_EXPERTS) {
-            CHECK(it.expert_owner.size() == (size_t) it.n_experts);
-            for (size_t e = 0; e < it.expert_owner.size(); ++e) {
-                CHECK(it.expert_owner[e] >= 0 && it.expert_owner[e] < n_nodes);
-            }
         }
         if (it.placement == LLAMA_NUMA_PLACE_SHARD_ROWS) {
             uint64_t rows = 0;
@@ -302,8 +342,18 @@ static void check_invariants(const llama_numa_plan & plan, const char * what, in
     }
     CHECKF(used == capacity, "%s: used %llu != capacity %llu", what, (unsigned long long) used,
             (unsigned long long) capacity);
-    CHECK(capacity == model_bytes + (uint64_t) (n_nodes - 1) * plan.replicated_bytes);
-
+    // replicated experts add (copies - 1) extra copies on top of one of every tensor
+    uint64_t extra_copies = 0;
+    for (size_t t = 0; t < plan.items.size(); ++t) {
+        const llama_numa_plan_item & it = plan.items[t];
+        if (it.placement == LLAMA_NUMA_PLACE_SHARD_EXPERTS && it.copies > 1) {
+            extra_copies += (uint64_t) (it.copies - 1) * it.bytes;
+        }
+    }
+    CHECKF(capacity == model_bytes + (uint64_t) (n_nodes - 1) * plan.replicated_bytes + extra_copies,
+            "%s: capacity %llu != model %llu + %d x replicated %llu + %llu", what,
+            (unsigned long long) capacity, (unsigned long long) model_bytes, n_nodes - 1,
+            (unsigned long long) plan.replicated_bytes, (unsigned long long) extra_copies);
     CHECK(plan.replicated_bytes + plan.sharded_bytes + plan.interleaved_bytes == plan.model_bytes);
     CHECK(plan.feasible == (plan.over_budget_bytes == 0));
 
@@ -324,6 +374,22 @@ static const llama_numa_plan_item * find_item(const llama_numa_plan & plan, cons
         }
     }
     return nullptr;
+}
+
+static double gb(uint64_t v) {
+    return (double) v / 1e9;
+}
+
+static bool near_rel(double a, double b, double rel) {
+    return std::fabs(a - b) <= rel * std::fabs(b);
+}
+
+static uint64_t max_of(const std::vector<uint64_t> & v) {
+    uint64_t m = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        m = std::max(m, v[i]);
+    }
+    return m;
 }
 
 static bool has_note(const llama_numa_plan & plan, const char * needle) {
@@ -388,6 +454,7 @@ static void test_dsv41_replication_limit() {
     llama_numa_plan_params params;
     params.kv_bytes_per_token = 3200;
     params.n_ctx = 131072;
+    params.expert_replicas = 1;   // the v1 plan of task 010
 
     std::printf("\nDSV4.1 replication limit, target profile (4 x 256 GB), ctx 131072:\n");
 
@@ -450,6 +517,7 @@ static void test_dsv41_target(const std::vector<llama_numa_tensor> & tensors) {
     params.n_ctx   = 131072;
     params.model_arch  = "deepseek41";
     params.model_label = "DSV4.1-shaped (native dtypes)";
+    params.expert_replicas = 1;   // v1 plan; the x2 plan is test_expert_replication()
 
     llama_numa_plan plan;
     plan_or_die(nodes, dist, tensors, params, plan);
@@ -503,6 +571,7 @@ static void test_dsv41_small_profile(const std::vector<llama_numa_tensor> & tens
     params.kv_bytes_per_token = 3200;
     params.n_ctx = 131072;
     params.model_label = "DSV4.1-shaped on 4 x 64 GB";
+    params.expert_replicas = 1;
 
     llama_numa_plan plan;
     plan_or_die(nodes, dist, tensors, params, plan);
@@ -528,6 +597,7 @@ static void test_glm_target(const std::vector<llama_numa_tensor> & tensors) {
     params.n_ctx = 131072;
     params.model_arch  = "glm-dsa";
     params.model_label = "GLM-5.3-shaped (Q8 dense, Q4_K experts)";
+    params.expert_replicas = 1;   // v1 plan; the x2 plan is test_expert_replication();
 
     llama_numa_plan plan;
     plan_or_die(nodes, dist, tensors, params, plan);
@@ -583,6 +653,7 @@ static void test_glm_small_profile(const std::vector<llama_numa_tensor> & tensor
     params.kv_bytes_per_token = 97587;
     params.n_ctx = 131072;
     params.model_label = "GLM-5.3-shaped on 4 x 64 GB";
+    params.expert_replicas = 1;
 
     llama_numa_plan plan;
     plan_or_die(nodes, dist, tensors, params, plan);
@@ -705,6 +776,7 @@ static void test_expert_prior() {
     const std::vector<llama_numa_profile_node> nodes = make_nodes(4, 2000000000ULL);
     llama_numa_plan_params params;
     params.model_label = "expert prior hook";
+    params.expert_replicas = 1;   // one holder per expert: the prior decides the node
     llama_numa_plan plan;
     plan_or_die(nodes, make_distance(4), tensors, params, plan);
     check_invariants(plan, "prior/4x256", 4, bytes);
@@ -739,6 +811,7 @@ static void test_context_sensitivity(const std::vector<llama_numa_tensor> & dsv4
         params.n_ctx = ctxs[c];
         params.model_label = "DSV4.1-shaped";
         params.kv_bytes_per_token = 3200;
+        params.expert_replicas = 1;
         llama_numa_plan plan;
         plan_or_die(nodes, dist, dsv41, params, plan);
         check_invariants(plan, "dsv41/ctx", 4, total_bytes(dsv41));
@@ -755,6 +828,506 @@ static void test_context_sensitivity(const std::vector<llama_numa_tensor> & dsv4
         tag = "GLM-5.3-shaped,   ctx " + std::to_string(ctxs[c]);
         print_compact(tag.c_str(), plan_glm);
     }
+
+    // task 024: what does expert replication x2 cost at a longer context? The KV reservation is per
+    // node, so it competes with the second expert copy.
+    std::printf("\nKV sensitivity of the x2 expert plan (4 x 256 GB, least-loaded):\n");
+    for (int c = 0; c < 4; ++c) {
+        for (int m = 0; m < 2; ++m) {
+            llama_numa_plan_params params;
+            params.n_ctx = ctxs[c];
+            params.model_label = m == 0 ? "DSV4.1-shaped" : "GLM-5.3-shaped";
+            params.kv_bytes_per_token = m == 0 ? 3200 : 97587;
+            llama_numa_plan plan;
+            plan_or_die(nodes, dist, m == 0 ? dsv41 : glm53, params, plan);
+            check_invariants(plan, "x2/ctx", 4, total_bytes(m == 0 ? dsv41 : glm53));
+            CHECK(plan.feasible);
+            uint32_t at_hi = 0;
+            uint32_t at_lo = 0;
+            for (size_t li = 0; li < plan.expert_layers.size(); ++li) {
+                if (plan.expert_layers[li].copies == plan.expert_replicas) {
+                    ++at_hi;
+                } else {
+                    ++at_lo;
+                }
+            }
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                    "  %-16s ctx %7lld  x%u (%u layers at x%u, %u lower)  %.1f GiB/node  %.1f%% fill",
+                    m == 0 ? "DSV4.1-shaped" : "GLM-5.3-shaped", (long long) ctxs[c],
+                    plan.expert_replicas, at_hi, plan.expert_replicas, at_lo,
+                    (double) max_of(plan.node_used_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    100.0 * (double) max_of(plan.node_used_bytes) / (double) plan.node_budget_bytes[0]);
+            std::printf("%s\n", line);
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// task 024: expert replication x r, routing policies, E[max] cross-check against costmodel v2
+// -------------------------------------------------------------------------------------------------
+
+// Reference values from tools/costmodel.py v2 (merged #10), i.e. the model that recommended the
+// x2 + least-loaded target configuration. Exact E[max] enumeration:
+//   python tools/costmodel.py --model dsv41 --profile d26  --ctx 131072 --expert-replicas R --routing P
+//   python tools/costmodel.py --model glm53 --profile q4k  --ctx 131072 --expert-replicas R --routing P
+// `bytes_experts_per_node` is the busiest node's expected expert read per token (E[max] x per-expert
+// bytes); the r=2 local-first values are the README's E[max] table.
+static const double CM_DSV41_EMAX_R1         = 2.806624;
+static const double CM_DSV41_EMAX_R2         = 2.086218;
+static const double CM_DSV41_EMAX_R2_LOCAL   = 3.4579;
+static const double CM_DSV41_EXPERT_GB_R1    = 2.1107;
+static const double CM_DSV41_EXPERT_GB_R2    = 1.5689;
+static const double CM_DSV41_SIZE_GB_R1      = 132.74;   // profile `native` ram/node (KV/N)
+static const double CM_DSV41_SIZE_GB_R2      = 204.94;
+
+static const double CM_GLM_EMAX_R1           = 3.512226;
+static const double CM_GLM_EMAX_R2           = 2.646171;
+static const double CM_GLM_EMAX_R2_LOCAL     = 4.4223;
+static const double CM_GLM_EXPERT_GB_R1      = 5.5933;
+static const double CM_GLM_EXPERT_GB_R2      = 4.2141;
+
+// one expert group of a layer (the three projections share one holder design)
+static const llama_numa_plan_item * find_expert_item(const llama_numa_plan & plan, const std::string & prefix) {
+    for (size_t t = 0; t < plan.items.size(); ++t) {
+        const llama_numa_plan_item & it = plan.items[t];
+        if (it.role == LLAMA_NUMA_ROLE_EXPERT && it.name.compare(0, prefix.size(), prefix) == 0) {
+            return &it;
+        }
+    }
+    return nullptr;
+}
+
+// task 024: every expert on exactly `copies` distinct nodes, holders balanced over the nodes, and
+// each of the two copies of an expert pair lives one QPI hop from the other where the profile knows
+// the distance (the cyclic holder design of src/llama-numa-plan.cpp and tools/costmodel.py)
+static void check_expert_layout(const llama_numa_plan & plan, const char * what, int n_nodes,
+        uint32_t copies) {
+    CHECKF(plan.expert_replicas == copies, "%s: plan replicas %u, expected %u", what,
+            plan.expert_replicas, copies);
+    CHECK(plan.expert_layers.size() > 0);
+
+    for (size_t li = 0; li < plan.expert_layers.size(); ++li) {
+        const llama_numa_expert_layer & l = plan.expert_layers[li];
+        CHECKF(l.copies == copies, "%s: layer %s has x%u", what, l.key.c_str(), l.copies);
+        CHECK(l.emax_experts > 0.0);
+        CHECKF(l.emax_bytes > 0, "%s: layer %s emax_bytes 0", what, l.key.c_str());
+    }
+
+    // holder counts per node and pair sharing, from the first expert tensor of each layer
+    std::map<std::string, std::vector<int32_t> > seen;
+    for (size_t t = 0; t < plan.items.size(); ++t) {
+        const llama_numa_plan_item & it = plan.items[t];
+        if (it.role != LLAMA_NUMA_ROLE_EXPERT || it.copies < 2 || it.expert_holders.empty()) {
+            continue;
+        }
+        const std::string key = it.name.substr(0, it.name.find('.', 4));
+        if (seen.count(key) > 0) {
+            continue;
+        }
+        seen[key] = it.expert_holders;
+
+        const uint32_t r = it.expert_copies;
+        CHECKF(it.expert_holders.size() == (size_t) it.n_experts * r, "%s: %s holders size", what,
+                it.name.c_str());
+        std::vector<uint64_t> per_node((size_t) n_nodes, 0);
+        std::vector<std::vector<uint64_t> > shared((size_t) n_nodes,
+                std::vector<uint64_t>((size_t) n_nodes, 0));
+        for (size_t e = 0; e < (size_t) it.n_experts; ++e) {
+            for (uint32_t j = 0; j < r; ++j) {
+                const int32_t node = it.expert_holders[e * (size_t) r + (size_t) j];
+                CHECK(node >= 0 && node < n_nodes);
+                per_node[(size_t) node] += 1;
+                for (uint32_t k = 0; k < j; ++k) {
+                    const int32_t other = it.expert_holders[e * (size_t) r + (size_t) k];
+                    shared[(size_t) node][(size_t) other] += 1;
+                    shared[(size_t) other][(size_t) node] += 1;
+                }
+            }
+        }
+        // byte balance: every node holds r * E / N experts of the layer
+        for (int i = 0; i < n_nodes; ++i) {
+            const uint64_t expect = (uint64_t) r * (uint64_t) it.n_experts / (uint64_t) n_nodes;
+            CHECKF(per_node[(size_t) i] >= expect && per_node[(size_t) i] <= expect + 1,
+                    "%s: %s node %d holds %llu experts, expected %llu", what, it.name.c_str(), i,
+                    (unsigned long long) per_node[(size_t) i], (unsigned long long) expect);
+        }
+        // pair balance: the sharing graph is the N-cycle, every edge carries E / N experts and only
+        // adjacent nodes share (so every replica pair is one QPI hop apart on the target)
+        if (r == 2) {
+            const uint64_t expect = (uint64_t) it.n_experts / (uint64_t) n_nodes;
+            for (int i = 0; i < n_nodes; ++i) {
+                for (int k = 0; k < n_nodes; ++k) {
+                    if (i == k) {
+                        continue;
+                    }
+                    const bool adjacent = (i + 1) % n_nodes == k || (k + 1) % n_nodes == i;
+                    CHECKF(shared[(size_t) i][(size_t) k] == (adjacent ? expect : 0),
+                            "%s: %s nodes %d,%d share %llu experts (expected %llu)", what,
+                            it.name.c_str(), i, k, (unsigned long long) shared[(size_t) i][(size_t) k],
+                            (unsigned long long) (adjacent ? expect : 0));
+                }
+            }
+        }
+    }
+    CHECK(seen.size() >= (size_t) plan.expert_layers.size());
+}
+
+// one synthetic model per call, so the printout below can be read as the section 7 table of
+// docs/research/numa-plan.md
+struct repl_case {
+    const char *                     what;
+    const std::vector<llama_numa_tensor> * tensors;
+    uint64_t                         kv_per_token;
+    const char *                     arch;
+    double                           cm_emax_r1;
+    double                           cm_emax_r2;
+    double                           cm_expert_gb_r1;
+    double                           cm_expert_gb_r2;
+    double                           cm_size_gb_r1;
+    double                           cm_size_gb_r2;
+};
+
+static void run_repl_case(const repl_case & c,
+        const std::vector<llama_numa_profile_node> & nodes,
+        const std::vector<std::vector<int32_t> > &   dist) {
+    const uint64_t model_bytes = total_bytes(*c.tensors);
+
+    llama_numa_plan_params params;
+    params.kv_bytes_per_token = c.kv_per_token;
+    params.n_ctx        = 131072;
+    params.model_arch   = c.arch;
+    params.model_label  = c.what;
+
+    // ---- r = 1: exactly the task-010 plan, E[max] and per-expert bytes of costmodel v2 ----
+    llama_numa_plan_params p1 = params;
+    p1.expert_replicas = 1;
+    llama_numa_plan plan1;
+    plan_or_die(nodes, dist, *c.tensors, p1, plan1);
+    check_invariants(plan1, "repl/r1", 4, model_bytes);
+    CHECK(plan1.feasible);
+    CHECK(plan1.expert_replicas == 1);
+    CHECKF(near_rel(plan1.tg_expert_emax_bytes / 1e9, c.cm_expert_gb_r1, 0.01),
+            "%s r1: E[max] expert bytes/token %.4f GB, costmodel %.4f", c.what,
+            plan1.tg_expert_emax_bytes / 1e9, c.cm_expert_gb_r1);
+    for (size_t li = 0; li < plan1.expert_layers.size(); ++li) {
+        CHECKF(near_rel(plan1.expert_layers[li].emax_experts, c.cm_emax_r1, 1e-6),
+                "%s r1 layer %s: E[max] %.6f, costmodel %.6f", c.what,
+                plan1.expert_layers[li].key.c_str(), plan1.expert_layers[li].emax_experts,
+                c.cm_emax_r1);
+        CHECK(plan1.expert_layers[li].copies == 1);
+    }
+    for (size_t t = 0; t < plan1.items.size(); ++t) {
+        const llama_numa_plan_item & it = plan1.items[t];
+        if (it.role == LLAMA_NUMA_ROLE_EXPERT && it.placement != LLAMA_NUMA_PLACE_INTERLEAVE) {
+            CHECKF(it.expert_copies == 1, "%s r1: %s x%u", c.what, it.name.c_str(), it.expert_copies);
+            CHECK(it.expert_holders.size() == (size_t) it.n_experts);
+            for (size_t e = 0; e < it.expert_holders.size(); ++e) {
+                CHECK(it.expert_holders[e] == it.expert_owner[e]);
+            }
+        }
+    }
+    // with one holder per expert every routing policy is the same plan
+    llama_numa_plan_params p1o = p1;
+    p1o.routing = LLAMA_NUMA_ROUTE_OWNER;
+    llama_numa_plan_params p1l = p1;
+    p1l.routing = LLAMA_NUMA_ROUTE_LOCAL_FIRST;
+    llama_numa_plan plan1o;
+    llama_numa_plan plan1l;
+    plan_or_die(nodes, dist, *c.tensors, p1o, plan1o);
+    plan_or_die(nodes, dist, *c.tensors, p1l, plan1l);
+    CHECK(plan1o.node_used_bytes == plan1.node_used_bytes);
+    CHECK(plan1l.node_used_bytes == plan1.node_used_bytes);
+    CHECK(plan1o.tg_expert_emax_bytes == plan1.tg_expert_emax_bytes);
+    CHECK(plan1l.tg_expert_emax_bytes == plan1.tg_expert_emax_bytes);
+    CHECK(plan1l.node_expert_bytes == plan1.node_expert_bytes);
+
+    // ---- r = 2 least-loaded: the recommended configuration of costmodel v2 ----
+    llama_numa_plan plan2;
+    plan_or_die(nodes, dist, *c.tensors, params, plan2);
+    check_invariants(plan2, "repl/r2", 4, model_bytes);
+    CHECK(plan2.feasible);
+    CHECK(plan2.routing == LLAMA_NUMA_ROUTE_LEAST_LOADED);
+    check_expert_layout(plan2, "repl/r2", 4, 2);
+    CHECKF(near_rel(plan2.tg_expert_emax_bytes / 1e9, c.cm_expert_gb_r2, 0.01),
+            "%s r2: E[max] expert bytes/token %.4f GB, costmodel %.4f", c.what,
+            plan2.tg_expert_emax_bytes / 1e9, c.cm_expert_gb_r2);
+    for (size_t li = 0; li < plan2.expert_layers.size(); ++li) {
+        CHECKF(near_rel(plan2.expert_layers[li].emax_experts, c.cm_emax_r2, 1e-6),
+                "%s r2 layer %s: E[max] %.6f, costmodel %.6f", c.what,
+                plan2.expert_layers[li].key.c_str(), plan2.expert_layers[li].emax_experts,
+                c.cm_emax_r2);
+        CHECKF(std::string(plan2.expert_layers[li].emax_method) == "exact-sequence",
+                "%s r2 layer %s: E[max] method %s", c.what, plan2.expert_layers[li].key.c_str(),
+                plan2.expert_layers[li].emax_method.c_str());
+    }
+    // every node holds r * E / N experts -> identical expert bytes on all nodes, and the per-node
+    // expert bytes are r/N of the one-copy total
+    CHECKF(plan2.expert_balance_bp == 0, "%s r2: expert balance %u bp", c.what, plan2.expert_balance_bp);
+    const uint64_t expect_expert_bytes = 2 * plan2.expert_bytes / 4;
+    for (int i = 0; i < plan2.n_nodes; ++i) {
+        CHECKF(near_rel(gb(plan2.node_expert_bytes[(size_t) i]), gb(expect_expert_bytes), 0.001),
+                "%s r2: node %d expert bytes %.3f GB, expected %.3f", c.what, i,
+                gb(plan2.node_expert_bytes[(size_t) i]), gb(expect_expert_bytes));
+    }
+    // the cost model charges KV/N, the planner a full KV copy per node (attention is replicated)
+    const double expect_r2 = c.cm_size_gb_r2 + 0.75 * (double) plan2.kv_bytes_per_node / 1e9;
+    CHECKF(near_rel(gb(max_of(plan2.node_used_bytes)), expect_r2, 0.03),
+            "%s r2: per node %.2f GB, costmodel %.2f GB", c.what,
+            gb(max_of(plan2.node_used_bytes)), expect_r2);
+    const double expect_r1 = c.cm_size_gb_r1 + 0.75 * (double) plan1.kv_bytes_per_node / 1e9;
+    CHECKF(near_rel(gb(max_of(plan1.node_used_bytes)), expect_r1, 0.03),
+            "%s r1: per node %.2f GB, costmodel %.2f GB", c.what,
+            gb(max_of(plan1.node_used_bytes)), expect_r1);
+
+    // determinism, and both routing and replica count are visible in the JSON
+    llama_numa_plan plan2b;
+    plan_or_die(nodes, dist, *c.tensors, params, plan2b);
+    const std::string json = llama_numa_plan_to_json(plan2);
+    CHECK(json == llama_numa_plan_to_json(plan2b));
+    CHECK(json.find("\"routing\": \"least-loaded\"") != std::string::npos);
+    CHECK(json.find("\"holders\"") != std::string::npos);
+    CHECK(json.find("\"emax\"") != std::string::npos);
+
+    std::printf("  %-46s r1: %6.2f GB/node, %6.2f%% fill, E[max] %.3f, %5.3f GB/token experts\n",
+            c.what, gb(max_of(plan1.node_used_bytes)),
+            100.0 * (double) max_of(plan1.node_used_bytes) / (double) plan1.node_budget_bytes[0],
+            plan1.expert_layers.empty() ? 0.0 : plan1.expert_layers[0].emax_experts,
+            plan1.tg_expert_emax_bytes / 1e9);
+    std::printf("  %-46s r2: %6.2f GB/node, %6.2f%% fill, E[max] %.3f, %5.3f GB/token experts\n",
+            "", gb(max_of(plan2.node_used_bytes)),
+            100.0 * (double) max_of(plan2.node_used_bytes) / (double) plan2.node_budget_bytes[0],
+            plan2.expert_layers.empty() ? 0.0 : plan2.expert_layers[0].emax_experts,
+            plan2.tg_expert_emax_bytes / 1e9);
+}
+
+static void test_expert_replication(const std::vector<llama_numa_tensor> & dsv41_native,
+                                    const std::vector<llama_numa_tensor> & dsv41_d26,
+                                    const std::vector<llama_numa_tensor> & glm53) {
+    const std::vector<llama_numa_profile_node> nodes = make_nodes(4, 256000000000ULL);
+    const std::vector<std::vector<int32_t> >   dist  = make_distance(4);
+
+    std::printf("\nexpert replication, target profile (4 x 256 GB), ctx 131072:\n");
+    const repl_case cases[3] = {
+        { "DSV4.1 native (MXFP4 experts, FP8 dense)", &dsv41_native, 3200, "deepseek41",
+          CM_DSV41_EMAX_R1, CM_DSV41_EMAX_R2, CM_DSV41_EXPERT_GB_R1, CM_DSV41_EXPERT_GB_R2,
+          CM_DSV41_SIZE_GB_R1, CM_DSV41_SIZE_GB_R2 },
+        { "DSV4.1 D26 (q8 dense, MXFP4 experts)", &dsv41_d26, 3200, "deepseek41",
+          CM_DSV41_EMAX_R1, CM_DSV41_EMAX_R2, CM_DSV41_EXPERT_GB_R1, CM_DSV41_EXPERT_GB_R2,
+          CM_DSV41_SIZE_GB_R1, CM_DSV41_SIZE_GB_R2 },
+        { "GLM-5.3 (Q8 dense, Q4_K experts)", &glm53, 97587, "glm-dsa",
+          CM_GLM_EMAX_R1, CM_GLM_EMAX_R2, CM_GLM_EXPERT_GB_R1, CM_GLM_EXPERT_GB_R2,
+          115.73, 217.65 },
+    };
+    for (int i = 0; i < 3; ++i) {
+        run_repl_case(cases[i], nodes, dist);
+    }
+}
+
+// routing policies and a replica count that the budget does not allow (target profile)
+static void test_expert_policies(const std::vector<llama_numa_tensor> & dsv41) {
+    const std::vector<llama_numa_profile_node> nodes = make_nodes(4, 256000000000ULL);
+    const std::vector<std::vector<int32_t> >   dist  = make_distance(4);
+    const uint64_t model_bytes = total_bytes(dsv41);
+
+    llama_numa_plan_params params;
+    params.kv_bytes_per_token = 3200;
+    params.n_ctx = 131072;
+    params.model_label = "DSV4.1-shaped, policies";
+
+    // owner: replication is not used, so E[max] stays at the r = 1 value and the bytes are the same
+    llama_numa_plan p_owner;
+    params.routing = LLAMA_NUMA_ROUTE_OWNER;
+    plan_or_die(nodes, dist, dsv41, params, p_owner);
+    check_invariants(p_owner, "policy/owner", 4, model_bytes);
+    CHECK(p_owner.expert_replicas == 2);
+    for (size_t li = 0; li < p_owner.expert_layers.size(); ++li) {
+        CHECKF(near_rel(p_owner.expert_layers[li].emax_experts, CM_DSV41_EMAX_R1, 1e-6),
+                "owner layer %s: E[max] %.6f", p_owner.expert_layers[li].key.c_str(),
+                p_owner.expert_layers[li].emax_experts);
+        CHECK(std::string(p_owner.expert_layers[li].emax_method) == "exact-owner");
+    }
+
+    // local-first: the token's home node takes what it holds, which overloads the primaries -
+    // worse than owner at x2 (costmodel README E[max] table), so the plan warns about it
+    llama_numa_plan p_local;
+    params.routing = LLAMA_NUMA_ROUTE_LOCAL_FIRST;
+    plan_or_die(nodes, dist, dsv41, params, p_local);
+    check_invariants(p_local, "policy/local", 4, model_bytes);
+    CHECKF(near_rel(p_local.expert_layers[0].emax_experts, CM_DSV41_EMAX_R2_LOCAL, 0.01),
+            "local-first r2: E[max] %.4f, costmodel %.4f", p_local.expert_layers[0].emax_experts,
+            CM_DSV41_EMAX_R2_LOCAL);
+    bool warned = false;
+    for (size_t i = 0; i < p_local.warnings.size(); ++i) {
+        if (p_local.warnings[i].find("local-first") != std::string::npos) {
+            warned = true;
+        }
+    }
+    CHECK(warned);
+
+    // x4 requested on the target: the budget only allows x2, and the plan says so (no x3/x2 mix)
+    llama_numa_plan p_four;
+    params.routing = LLAMA_NUMA_ROUTE_LEAST_LOADED;
+    params.expert_replicas = 4;
+    plan_or_die(nodes, dist, dsv41, params, p_four);
+    check_invariants(p_four, "policy/x4", 4, model_bytes);
+    CHECK(p_four.feasible);
+    CHECK(p_four.expert_replicas_requested == 4);
+    CHECKF(p_four.expert_replicas == 2, "x4 requested: plan replicas %u", p_four.expert_replicas);
+    CHECK(p_four.routing == LLAMA_NUMA_ROUTE_LEAST_LOADED);
+    check_expert_layout(p_four, "policy/x4", 4, 2);
+    CHECK(p_four.node_used_bytes == p_owner.node_used_bytes);   // same placement bytes
+}
+
+// few experts and a huge Engram table: r = N fits, so every node holds every expert and the
+// natural implementation row-splits an active expert (E[max] = top_k / N, costmodel `row-split`)
+static std::vector<llama_numa_tensor> make_wide_engram() {
+    std::vector<llama_numa_tensor> v;
+    add_hot(v, "token_embd.weight",  4096, 32000, 16.0);
+    add_hot(v, "output.weight",      4096, 32000, 16.0);
+    add_hot(v, "blk.0.attn_output.weight", 100000, 75000, 32.0);  // 30 GB replicated
+    add_engram_table(v, 1562500000ULL, 256, 8.0);                 // 400 GB, row-sharded
+    for (int l = 0; l < 2; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_hot(v, p + "ffn_gate_inp.weight", 4096, 64, 16.0);
+        add_experts_sized(v, p + "ffn_gate_exps.weight", 4096, 64, 4, 320000000ULL);  // 20.5 GB
+        add_experts_sized(v, p + "ffn_up_exps.weight",   4096, 64, 4, 320000000ULL);  // 20.5 GB
+    }
+    return v;
+}
+
+static void test_expert_replicas_all_nodes() {
+    const std::vector<llama_numa_tensor> tensors = make_wide_engram();
+    const uint64_t model_bytes = total_bytes(tensors);
+    const std::vector<llama_numa_profile_node> nodes = make_nodes(4, 256000000000ULL);
+    const std::vector<std::vector<int32_t> >   dist  = make_distance(4);
+
+    llama_numa_plan_params params;
+    params.model_label      = "every node holds every expert";
+    params.expert_replicas  = 4;   // the budget allows r = N here -> experts replicated
+
+    llama_numa_plan plan;
+    plan_or_die(nodes, dist, tensors, params, plan);
+    check_invariants(plan, "wide/r4", 4, model_bytes);
+    CHECK(plan.feasible);
+    CHECKF(plan.expert_replicas == 4, "r = nodes plan: replicas %u", plan.expert_replicas);
+
+    const llama_numa_plan_item * exps = find_item(plan, "blk.0.ffn_gate_exps.weight");
+    CHECK(exps != nullptr);
+    if (exps != nullptr) {
+        CHECK(exps->placement == LLAMA_NUMA_PLACE_REPLICATE);
+        CHECK(exps->copies == 4);
+        CHECK(exps->expert_copies == 4);
+        CHECK(exps->expert_holders.size() == (size_t) exps->n_experts * 4);
+        for (size_t e = 0; e < (size_t) exps->n_experts; ++e) {
+            int holders = 0;
+            for (int j = 0; j < 4; ++j) {
+                holders |= 1 << exps->expert_holders[e * 4 + (size_t) j];
+            }
+            CHECKF(holders == 0xF, "expert %zu holders %d", e, holders);
+        }
+    }
+    CHECK(plan.expert_layers.size() == 2);
+    for (size_t li = 0; li < plan.expert_layers.size(); ++li) {
+        CHECK(plan.expert_layers[li].copies == 4);
+        CHECKF(near_rel(plan.expert_layers[li].emax_experts, 1.0, 1e-6),
+                "row-split E[max] %.4f, expected top_k / nodes = 4 / 4 = 1",
+                plan.expert_layers[li].emax_experts);
+        CHECK(std::string(plan.expert_layers[li].emax_method) == "row-split");
+    }
+    for (int i = 0; i < plan.n_nodes; ++i) {
+        CHECK(plan.node_expert_bytes[(size_t) i] == plan.expert_bytes);
+    }
+
+    // local-first with every node holding every expert puts the whole top-k on the token's home
+    // node: E[max] = top_k (costmodel v2 r=4 local-first = 6.0 for DSV4.1)
+    llama_numa_plan_params p_local = params;
+    p_local.routing = LLAMA_NUMA_ROUTE_LOCAL_FIRST;
+    llama_numa_plan plan_local;
+    plan_or_die(nodes, dist, tensors, p_local, plan_local);
+    CHECKF(near_rel(plan_local.expert_layers[0].emax_experts, 4.0, 1e-6),
+            "local-first row-split E[max] %.4f", plan_local.expert_layers[0].emax_experts);
+    CHECK(plan_local.node_used_bytes == plan.node_used_bytes);
+}
+
+// 4 x 64 GB: one expert copy fits, two do not fit everywhere -> per-layer degrade (largest first)
+static std::vector<llama_numa_tensor> make_moe_ladder() {
+    std::vector<llama_numa_tensor> v;
+    add_hot(v, "token_embd.weight", 4096, 16000, 16.0);
+    add_hot(v, "output.weight",     4096, 16000, 16.0);
+    for (int l = 0; l < 6; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_hot(v, p + "attn_norm.weight", 4096, 1, 32.0);
+        // blk.0/blk.1 are 50 GB per layer (one copy), blk.2..blk.5 10 GB
+        const uint64_t per_expert = l < 2 ? 260000000ULL : 52000000ULL;
+        add_experts_sized(v, p + "ffn_gate_exps.weight", 4096, 64, 4, per_expert);
+        add_experts_sized(v, p + "ffn_up_exps.weight",   4096, 64, 4, per_expert);
+        add_experts_sized(v, p + "ffn_down_exps.weight", 4096, 64, 4, per_expert);
+    }
+    return v;
+}
+
+static void test_expert_degrade() {
+    const std::vector<llama_numa_tensor> tensors = make_moe_ladder();
+    const uint64_t model_bytes = total_bytes(tensors);
+    const std::vector<llama_numa_profile_node> nodes = make_nodes(4, 64000000000ULL);
+    const std::vector<std::vector<int32_t> >   dist  = make_distance(4);
+
+    llama_numa_plan_params params;
+    params.model_label = "expert replication on 4 x 64 GB";
+
+    // r = 1 fits everywhere (the baseline of task 010)
+    llama_numa_plan_params p1 = params;
+    p1.expert_replicas = 1;
+    llama_numa_plan plan1;
+    plan_or_die(nodes, dist, tensors, p1, plan1);
+    check_invariants(plan1, "ladder/r1", 4, model_bytes);
+    CHECK(plan1.feasible);
+    CHECK(plan1.interleaved_bytes == 0);
+
+    // r = 2 does not fit every layer: the largest layers are upgraded first, the rest degrades to x1
+    llama_numa_plan plan;
+    plan_or_die(nodes, dist, tensors, params, plan);
+    check_invariants(plan, "ladder/r2", 4, model_bytes);
+    CHECK(plan.feasible);
+    CHECK(plan.expert_replicas == 2);
+    CHECK(!plan.expert_layers.empty());
+
+    uint32_t at_two = 0;
+    uint32_t at_one = 0;
+    for (size_t li = 0; li < plan.expert_layers.size(); ++li) {
+        if (plan.expert_layers[li].copies == 2) {
+            ++at_two;
+        } else if (plan.expert_layers[li].copies == 1) {
+            ++at_one;
+        }
+    }
+    CHECKF(at_two > 0 && at_one > 0, "ladder: %u layers at x2, %u at x1 (expected a mix)",
+            at_two, at_one);
+    // the first (largest) layer wins the upgrade; the second large layer cannot fit a copy
+    CHECK(plan.expert_layers[0].copies == 2);
+    CHECK(plan.expert_layers[1].copies == 1);
+    bool warned = false;
+    for (size_t i = 0; i < plan.warnings.size(); ++i) {
+        if (plan.warnings[i].find("does not fit every layer") != std::string::npos) {
+            warned = true;
+        }
+    }
+    CHECK(warned);
+    // every node still fits and the expert bytes stay balanced
+    for (int i = 0; i < plan.n_nodes; ++i) {
+        CHECK(plan.node_used_bytes[(size_t) i] <= plan.node_budget_bytes[(size_t) i]);
+    }
+    CHECK(plan.expert_balance_bp <= 200);
+    CHECK(plan.expert_imbalance_bp <= 200);
+
+    // deterministic
+    llama_numa_plan plan2;
+    plan_or_die(nodes, dist, tensors, params, plan2);
+    CHECK(llama_numa_plan_to_json(plan) == llama_numa_plan_to_json(plan2));
+
+    std::printf("\nexpert replication degrade, 4 x 64 GB: %u layers at x2, %u at x1, %6.2f GiB/node\n",
+            at_two, at_one, (double) max_of(plan.node_used_bytes) / (1024.0 * 1024.0 * 1024.0));
 }
 
 static void test_bad_input() {
@@ -780,13 +1353,15 @@ static void test_bad_input() {
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("test-numa-plan: NUMA placement planner\n");
 
     test_classify();
     test_bad_input();
 
-    const std::vector<llama_numa_tensor> dsv41 = make_dsv41(true);
-    const std::vector<llama_numa_tensor> glm53 = make_glm53();
+    const std::vector<llama_numa_tensor> dsv41      = make_dsv41(true);          // native dtypes
+    const std::vector<llama_numa_tensor> dsv41_d26  = make_dsv41(true, 4.25, 8.5, 258);  // D26 profile
+    const std::vector<llama_numa_tensor> glm53      = make_glm53();
 
     test_dsv41_target(dsv41);
     test_dsv41_small_profile(dsv41);
@@ -796,6 +1371,12 @@ int main() {
     test_small_models();
     test_expert_prior();
     test_context_sensitivity(dsv41, glm53);
+
+    // task 024: expert replication x r and routing
+    test_expert_replication(dsv41, dsv41_d26, glm53);
+    test_expert_policies(dsv41);
+    test_expert_replicas_all_nodes();
+    test_expert_degrade();
 
     if (g_fail != 0) {
         std::printf("\nFAILED: %d check(s)\n", g_fail);
