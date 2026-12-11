@@ -1,5 +1,6 @@
-// test-q8-0-tg-snb.cpp: Q8_0_R4 repack + batch-1..4 GEMV + PP fallback of the SNB Q8_0 TG path
-// (ggml/src/ggml-cpu/arch/x86/snb-q8_0-gemv.h, task docs/tasks/020-q8_0-tg-kernel.md).
+// test-q8-0-tg-snb.cpp: Q8_0_R4 repack + batch-1..4 GEMV + PP paths of the SNB Q8_0 TG path
+// (ggml/src/ggml-cpu/arch/x86/snb-q8_0-gemv.h, tasks docs/tasks/020-q8_0-tg-kernel.md and
+// docs/tasks/043-q8_0-pp-gemm.md).
 //
 // The header is compiled straight into this test, so it checks exactly the kernels the backend
 // runs -- with the SNB build shape (AVX1 float, 128-bit integer SIMD, no AVX2/FMA/F16C) and
@@ -12,8 +13,11 @@
 //      partial last group), k = 32..512, and a 3-thread row split that must be bit-identical
 //   3. the same result under the *old* path's rounding (fp16-block-wise fp32 accumulation, as in
 //      ggml_vec_dot_q8_0_q8_0): reports the relative deviation caused by the new summation order
-//   4. PP fallback (ncols = 5, 7, 16) vs the same double reference, on the exact F32 activations
+//   4. 5 <= ncols <= 16 (speculative verification batches) stays on the per-column path: vs the same
+//      double reference and bit-identical to a 4-column GEMV run
 //   5. column independence (identical columns -> identical rows)
+//   6. PP GEMM (ncols >= 17, task 043): vs the same double reference, bit-identical to the
+//      per-column path and to the GEMV for every (row, column), and bit-identical under a row split
 //
 // Exit code 0 = all checks pass, 1 = mismatch (first mismatches are printed).
 //
@@ -135,6 +139,7 @@ static double g_rel_sum   = 0.0;
 static double g_old_max   = 0.0;
 static double g_old_sum   = 0.0;
 static long   g_old_n     = 0;
+static long   g_gemm_exact_n = 0;   // GEMM elements found bit-identical to the per-column path
 
 // `scale` is sum_i |a_i * b_i|; an fp32 dot product of n terms may deviate from the exact
 // double value by a few eps * scale (n * 2^-24 at worst), so the tolerance is on that scale.
@@ -244,10 +249,78 @@ static void run_case(int64_t k, int64_t nrows, int ncols) {
     }
 
     std::vector<float> dst((size_t) ncols * (size_t) nrows, -4242.0f);
+    const int64_t      gend = (nrows + 3) / 4 * 4;
+    std::vector<float> sscale(snb_q8_0_gemm_scale_bytes(k) + 64, 0.0f);
 
-    if (ncols <= 4) {
+    if (ncols >= SNB_Q8_0_PP_GEMM_MIN_COLS) {
+        // 4. PP GEMM (task 043): 4 columns per pass, the ncols % 4 tail on the per-column path
+        snb_q8_0_gemm_r4(k, nrows, ncols, wpack.data(), apack.data(), act_stride, dst.data(),
+                         (size_t) nrows, 0, gend, sscale.data());
+
+        // the same weights and activations through the per-column path: every output element must
+        // be equal bit for bit (same int32 block sums, same one fp32 multiply per block, same
+        // summation order) - that is the property the n > 16 dispatch is allowed to rely on
+        std::vector<float> dstc((size_t) ncols * (size_t) nrows, -999.0f);
+        snb_q8_0_gemm_q8(k, nrows, ncols, wpack.data(), apack.data(), act_stride, dstc.data(),
+                         (size_t) nrows, 0, gend);
+        long ncmp = 0;
+        long nbad = 0;
+        for (int c = 0; c < ncols; ++c) {
+            for (int64_t r = 0; r < nrows; ++r) {
+                if (dstc[(size_t) c * (size_t) nrows + r] != dst[(size_t) c * (size_t) nrows + r]) {
+                    ++nbad;
+                    fail("gemm vs per-column", dst[(size_t) c * (size_t) nrows + r],
+                         dstc[(size_t) c * (size_t) nrows + r]);
+                }
+                ++ncmp;
+            }
+        }
+        if (nbad == 0) {
+            g_gemm_exact_n += ncmp;
+        }
+
+        // and the first four columns against a 4-column GEMV run (bit for bit as well)
+        {
+            const int          c4 = ncols < 4 ? ncols : 4;
+            std::vector<float> dst4((size_t) c4 * (size_t) nrows, -777.0f);
+            snb_q8_0_gemv(k, nrows, c4, wpack.data(), apack.data(), act_stride, dst4.data(),
+                          (size_t) nrows, 0, gend);
+            for (int c = 0; c < c4; ++c) {
+                for (int64_t r = 0; r < nrows; ++r) {
+                    if (dst4[(size_t) c * (size_t) nrows + r] != dst[(size_t) c * (size_t) nrows + r]) {
+                        fail("gemm vs gemv", dst[(size_t) c * (size_t) nrows + r],
+                             dst4[(size_t) c * (size_t) nrows + r]);
+                    }
+                }
+            }
+        }
+
+        // 5. vs the exact double reference over the same int8 data and block scales
+        for (int c = 0; c < ncols; ++c) {
+            for (int64_t r = 0; r < nrows; ++r) {
+                double       mag  = 0.0;
+                const double want = dot_f64(&wdeq[(size_t) r * (size_t) k], &adeq[(size_t) c * (size_t) k], k, &mag);
+                check_close("gemm vs exact", dst[(size_t) c * (size_t) nrows + r], want, mag, 2e-6);
+            }
+        }
+
+        // 6. threading: the same rows from 3 different row ranges must be bit-identical
+        {
+            std::vector<float> dst2((size_t) ncols * (size_t) nrows, -12345.0f);
+            const int64_t      ng = (nrows + 3) / 4;
+            for (int t = 0; t < 3; ++t) {
+                snb_q8_0_gemm_r4(k, nrows, ncols, wpack.data(), apack.data(), act_stride, dst2.data(),
+                                 (size_t) nrows, 4 * (ng * t / 3), 4 * (ng * (t + 1) / 3), sscale.data());
+            }
+            for (size_t i = 0; i < dst.size(); ++i) {
+                if (dst2[i] != dst[i]) {
+                    fail("gemm row split", dst2[i], dst[i]);
+                }
+            }
+        }
+    } else if (ncols <= 4) {
         snb_q8_0_gemv(k, nrows, ncols, wpack.data(), apack.data(), act_stride, dst.data(), (size_t) nrows,
-                      0, (nrows + 3) / 4 * 4);
+                      0, gend);
 
         // 2. vs exact double reference
         for (int c = 0; c < ncols; ++c) {
@@ -293,9 +366,9 @@ static void run_case(int64_t k, int64_t nrows, int ncols) {
             }
         }
     } else {
-        // 4. n > 4 (PP) column path: same int8 data and scales as the baseline
+        // 4. 5 <= n <= 16 (speculative verification batches): the per-column path, unchanged
         snb_q8_0_gemm_q8(k, nrows, ncols, wpack.data(), apack.data(), act_stride, dst.data(),
-                         (size_t) nrows, 0, (nrows + 3) / 4 * 4);
+                         (size_t) nrows, 0, gend);
         for (int c = 0; c < ncols; ++c) {
             for (int64_t r = 0; r < nrows; ++r) {
                 double       mag  = 0.0;
@@ -307,7 +380,7 @@ static void run_case(int64_t k, int64_t nrows, int ncols) {
         // and the first four columns must equal a 4-column GEMV run (bit for bit)
         std::vector<float> dst4((size_t) 4 * (size_t) nrows, -777.0f);
         snb_q8_0_gemv(k, nrows, 4, wpack.data(), apack.data(), act_stride, dst4.data(), (size_t) nrows,
-                      0, (nrows + 3) / 4 * 4);
+                      0, gend);
         for (int c = 0; c < 4; ++c) {
             for (int64_t r = 0; r < nrows; ++r) {
                 if (dst4[(size_t) c * (size_t) nrows + r] != dst[(size_t) c * (size_t) nrows + r]) {
@@ -489,9 +562,12 @@ static ab_result op_level_ab(int64_t k, int64_t nrows, int ncols) {
 }
 
 int main() {
-    printf("test-q8-0-tg-snb: Q8_0_R4 repack + GEMV + PP fallback (SNB: AVX1 float, 128-bit int)\n");
+    printf("test-q8-0-tg-snb: Q8_0_R4 repack + GEMV + PP paths (SNB: AVX1 float, 128-bit int)\n");
     printf("  group_bytes(5120) = %zu  tensor_bytes(5120, 5120) = %zu  act_col_stride(5120) = %zu\n",
            snb_q8_0_group_bytes(5120), snb_q8_0_tensor_bytes(5120, 5120), snb_q8_0_act_col_stride(5120));
+    printf("  PP GEMM from ncols = %d: %d columns per pass, %zu B scale scratch, %lld groups per row tile\n",
+           SNB_Q8_0_PP_GEMM_MIN_COLS, SNB_Q8_0_GEMM_COLS, snb_q8_0_gemm_scale_bytes(5120),
+           (long long) snb_q8_0_gemm_tile_groups(5120));
 
     const int64_t ks[]   = { 32, 64, 96, 320, 512 };
     const int64_t rows[] = { 1, 2, 3, 4, 5, 7, 8, 12 };
@@ -510,15 +586,32 @@ int main() {
             }
         }
     }
+    // PP GEMM: odd tails (17/18/19 = 1..3 columns on the per-column tail path), wider batches, and
+    // one ubatch-512-shaped case (k = 512, 512 columns) like the op-level A/B below
+    for (int64_t k : { 32, 96, 512 }) {
+        for (int64_t r : { 1, 4, 5, 12 }) {
+            for (int c : { 17, 18, 19, 32, 64 }) {
+                run_case(k, r, c);
+            }
+        }
+    }
+    run_case(512, 12, 512);
+    // row tiles: > 1 tile per thread row range (the scale scratch is reused per tile)
+    for (int64_t r : { 40, 212, 576 }) {
+        run_case(576, r, 17);
+    }
 
     printf("  %ld value checks vs exact double reference: max rel %.3g, mean rel %.3g\n",
            g_rel_n, g_rel_max, g_rel_n ? g_rel_sum / (double) g_rel_n : 0.0);
+    printf("  PP GEMM: %ld output elements compared to the per-column path, all bit-identical\n",
+           g_gemm_exact_n);
 
     // op level: the shipped path (ggml-cpu.dll + CPU_SNB_Q8_0 buffer) vs the plain CPU path
     // SmolLM2-135M shapes + a few extremes
     const struct { int64_t k, nrows; int ncols; } ab_cases[] = {
         {  576,   576, 1 }, {  576,   192, 1 }, {  192,   576, 1 }, { 1536,   576, 1 },
         {  576,  1536, 1 }, {  576,  1536, 2 }, {  576,  1536, 8 }, {  576, 49152, 1 },
+        {  576,   576, 17 }, {  576,   576, 33 }, {   96,    12, 19 },   // PP GEMM (ncols > 16)
         { 1024,   256, 1 }, {   32,     8, 1 }, {   96,    12, 4 },
     };
     bool ab_seen = false;
