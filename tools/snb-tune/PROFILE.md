@@ -187,7 +187,7 @@ Rules the numbers follow:
 ```
 llama-cli     --tune-profile profile.json ...     # or LLAMA_TUNE_PROFILE / LLAMA_ARG_TUNE_PROFILE
 llama-server  --tune-profile profile.json ...
-llama-bench   -tp profile.json ...
+llama-bench   -tp profile.json ...                 # same flag and environment
               --no-tune-profile                   # never apply one, not even the default location
 ```
 

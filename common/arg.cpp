@@ -2755,8 +2755,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-tp", "--tune-profile"}, "FILE",
         "machine profile written by llama-snb-tune (tools/snb-tune/PROFILE.md). Fills -t/-tb, the\n"
         "NUMA strategy, the threadpool barrier and the MXFP4 GEMV prefetch distance for the settings\n"
-        "you did not pass explicitly, and logs what it applied. Also looked up at kit/profile.json\n"
-        "(next to the binary or in the working directory) when this flag is absent",
+        "you did not pass explicitly, and logs what it applied. Environment: LLAMA_TUNE_PROFILE.\n"
+        "When neither is set, kit/profile.json (next to the binary or in the working directory) is\n"
+        "used if it exists",
         [](common_params & params, const std::string & value) {
             params.tune_profile = value;
         }

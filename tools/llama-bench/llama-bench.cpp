@@ -1179,8 +1179,14 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     // user passed those explicitly (llama-bench uses one thread count for TG and PP)
     if (!params.no_tune_profile) {
         std::string tune_path = params.tune_profile;
+        std::string tune_src;
+        if (tune_path.empty()) {
+            tune_path = common_tune_env_profile_path();
+            tune_src  = tune_path.empty() ? std::string() : " (from the environment)";
+        }
         if (tune_path.empty()) {
             tune_path = common_tune_default_profile_path();
+            tune_src  = tune_path.empty() ? std::string() : " (found at the kit's default location)";
         }
         llama_tune_profile profile;
         if (!tune_path.empty() && llama_tune_profile_load(tune_path, profile)) {
@@ -1193,8 +1199,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
             user.logical_cpus = (int32_t) std::thread::hardware_concurrency();
             const llama_tune_plan plan = llama_tune_plan_compute(profile, user);
 
-            fprintf(stderr, "%s: machine profile %s%s\n", __func__, tune_path.c_str(),
-                    params.tune_profile.empty() ? " (found at the kit's default location)" : "");
+            fprintf(stderr, "%s: machine profile %s%s\n", __func__, tune_path.c_str(), tune_src.c_str());
             for (const std::string & line : plan.notes) {
                 fprintf(stderr, "tune-profile: %s\n", line.c_str());
             }

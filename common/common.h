@@ -835,9 +835,13 @@ std::string common_params_get_system_info(const common_params & params);
 #define COMMON_TUNE_FLAG_CPUMASK        (1u << 3)
 #define COMMON_TUNE_FLAG_CPU_STRICT     (1u << 4)
 
-// The kit's default profile location (<repo>/kit/profile.json, looked up next to the binary and in
-// the working directory). Empty when there is no profile there.
+// The kit's default profile location (<repo>/kit/profile.json, found by walking up from the binary
+// and in the working directory). Empty when there is no profile there.
 std::string common_tune_default_profile_path();
+
+// `LLAMA_TUNE_PROFILE` (the name the docs use) or `LLAMA_ARG_TUNE_PROFILE` (the per-option name).
+// Empty when neither is set. A value on the command line always wins over both.
+std::string common_tune_env_profile_path();
 
 // Portable setenv (the profile's env settings: GGML_BARRIER, GGML_MXFP4_SNB_PREFETCH).
 bool common_setenv(const char * name, const char * value);
