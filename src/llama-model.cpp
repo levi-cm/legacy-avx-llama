@@ -2021,9 +2021,13 @@ static void numa_load_verify(const llama_model_loader & ml, const llama_model_pa
         }
     }
     if (!budget.feasible) {
-        throw std::runtime_error("NUMA plan exceeds per-node free RAM budget; try a smaller context "
-                                 "or GGML_NUMA_REPL_MAX_MIB=0 (single-copy dense weights); "
-                                 "dense row sharding is not implemented");
+        const char * error = "NUMA plan exceeds per-node free RAM budget; try a smaller context "
+                             "or GGML_NUMA_REPL_MAX_MIB=0 (single-copy dense weights); "
+                             "dense row sharding is not implemented";
+        // The common CLI logger is asynchronous and can lose its last message on early exit.
+        // Always show the actionable refusal alongside the synchronous plan summary.
+        std::fprintf(stderr, "%s\n", error);
+        throw std::runtime_error(error);
     }
 }
 
