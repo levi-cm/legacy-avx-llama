@@ -152,7 +152,7 @@ TESTS=(test-quantize-fns test-tiled-mulmat test-backend-ops test-moe-cache-ops
        test-backend-tensor test-sleep test-gguf
        test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-q4k-repack test-iq4-q4_0-repack
        test-snb-tiny-ops test-numa-plan test-numa-repl test-barrier-hier test-src1-pack-reuse test-numa-shard test-numa-repack test-numa-kv test-q8-0-tg-snb
-       test-fa-q8_0-hc test-fa-prefill-snb test-tune-profile test-mla-kshift test-q6_K-repack)
+       test-fa-q8_0-hc test-fa-prefill-snb test-tune-profile test-mla-kshift test-q6_K-repack test-threadpool-stress)
 SMOKE=(llama-cli llama-bench llama-server)   # tools that accept --version
 
 # model-backed tests (need a tiny same-arch GGUF, D29): speculative verification batch == n = 1 decode (task 031)
@@ -377,6 +377,7 @@ run_test() {  # run_test <binary-name> [args...]
                     test_args+=(-o MUL_MAT -p '^type_a=q4_K,type_b=f32,m=16,n=(1|4),k=256,bs=\[1,1\],nr=\[1,1\],per=\[0,1,2,3\],')
                 fi
             fi ;;
+        test-threadpool-stress) test_args=(--short) ;;
     esac
     # test-backend-ops: only `-b CPU` compares the CPU kernels against the CPU reference path (use_ref);
     # scripts/tbo.sh runs the ISA-true filtered subset under SDE (it adds SDE itself), see task 007.
