@@ -6423,6 +6423,25 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #define GGML_MXFP4_R4_SNB_PREFETCH 1024  // bytes ahead in the weight stream (0 = off); to be tuned on the target
 #endif
 
+// Runtime override for the prefetch distance (task 033): `llama-snb-tune` measures the sweep and the
+// engine applies the winner from the machine profile (`--tune-profile`, profile field
+// `tuning.prefetch_bytes`). Read once; the compile-time macro stays the default, 0 = off.
+static int mxfp4_r4_snb_prefetch_bytes(void) {
+    static const int value = []() {
+        const char * e = getenv("GGML_MXFP4_SNB_PREFETCH");
+        if (e != nullptr && *e != '\0') {
+            char * end = nullptr;
+            const long n = strtol(e, &end, 10);
+            if (end != e && *end == '\0' && n >= 0 && n <= 8192) {
+                return (int) n;
+            }
+            GGML_LOG_WARN("ggml: ignoring GGML_MXFP4_SNB_PREFETCH=%s (want 0..8192)\n", e);
+        }
+        return (int) GGML_MXFP4_R4_SNB_PREFETCH;
+    }();
+    return value;
+}
+
 // Keep a pointer opaque to the optimizer so that each stream keeps its own base register. Otherwise clang/gcc merge the
 // streams into one scaled index register, and SNB un-laminates micro-fused loads with indexed addressing
 // (each pmaddubsw xmm, m128 then costs 2 issue slots instead of 1).
@@ -6464,9 +6483,9 @@ static inline void mxfp4_r4_snb_block(const uint8_t * GGML_RESTRICT q, const uin
     }
 }
 
-template <int NC>
-static void gemv_mxfp4_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x, size_t gstride,
-                              const void * const * vy, float * const * s) {
+template <int NC, bool PF>
+static void gemv_mxfp4_r4_snb_impl(int n, int ngroups, const uint8_t * GGML_RESTRICT x, size_t gstride,
+                                   const void * const * vy, float * const * s, ptrdiff_t pf) {
     const int nb = n / QK_MXFP4;
 
     const __m128i lut  = _mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);  // kvalues_mxfp4 + 12
@@ -6490,10 +6509,10 @@ static void gemv_mxfp4_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT 
         }
 
         while (qs < qs_end) {
-#if GGML_MXFP4_R4_SNB_PREFETCH > 0
-            _mm_prefetch((const char *) qs + GGML_MXFP4_R4_SNB_PREFETCH, _MM_HINT_T0);
-            _mm_prefetch((const char *) qs + GGML_MXFP4_R4_SNB_PREFETCH + 64, _MM_HINT_T0);
-#endif
+            if (PF) {
+                _mm_prefetch((const char *) qs + pf, _MM_HINT_T0);
+                _mm_prefetch((const char *) qs + pf + 64, _MM_HINT_T0);
+            }
             const uint8_t * y0[NC];
             const uint8_t * y1[NC];
             const uint8_t * s0[NC];
@@ -6557,6 +6576,18 @@ static void gemv_mxfp4_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT 
             const __m128 r = _mm_add_ps(_mm_add_ps(_mm256_castps256_ps128(acc[c]), _mm256_extractf128_ps(acc[c], 1)), acc1[c]);
             _mm_storeu_ps(s[c] + 4 * g, r);
         }
+    }
+}
+
+template <int NC>
+static void gemv_mxfp4_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x, size_t gstride,
+                              const void * const * vy, float * const * s) {
+    // Two instantiations so the "no prefetch" loop stays free of the check (task 033).
+    const int pf = mxfp4_r4_snb_prefetch_bytes();
+    if (pf > 0) {
+        gemv_mxfp4_r4_snb_impl<NC, true>(n, ngroups, x, gstride, vy, s, (ptrdiff_t) pf);
+    } else {
+        gemv_mxfp4_r4_snb_impl<NC, false>(n, ngroups, x, gstride, vy, s, 0);
     }
 }
 
