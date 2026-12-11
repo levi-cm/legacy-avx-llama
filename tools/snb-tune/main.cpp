@@ -700,14 +700,22 @@ int main(int argc, char ** argv) {
     // --- TG kernel / thread sweep and the tuning decision ---------------------------------
     TuningInput tuning;
     tuning.tg_ok = true;
+    bool tg_budget_ok = true;
     if (!opt.no_bench && !opt.no_tg) {
-        const double elapsed = snbtune::platform::now_seconds() - t_start;
-        if (!opt.dev && params.max_seconds > elapsed) {
-            // leave room for the barrier/latency phases that already ran and for writing the file
-            tg_params.budget_seconds = std::max(30.0, params.max_seconds - elapsed - 10.0);
-        } else if (opt.dev) {
-            tg_params.budget_seconds = std::max(5.0, params.max_seconds - elapsed);
+        // --max-seconds is a whole-run budget: the bandwidth / latency / barrier phases ran first and
+        // may have used all of it, in which case the TG sweep must not start at all
+        const double elapsed   = snbtune::platform::now_seconds() - t_start;
+        const double remaining = params.max_seconds - elapsed;
+        if (remaining < 3.0) {
+            tg_budget_ok = false;
+            warnings.push_back("TG sweep skipped: the --max-seconds budget is used up; the profile has "
+                               "no tuning section (re-run with a larger --max-seconds)");
+        } else {
+            // keep a few seconds for writing the profile
+            tg_params.budget_seconds = std::max(1.0, remaining - 5.0);
         }
+    }
+    if (!opt.no_bench && !opt.no_tg && tg_budget_ok) {
         tuning.tg = snbtune::run_tg_benchmarks(topo, tg_params, warnings);
         tuning.present   = tuning.tg.done;
         tuning.tg_ok     = tuning.tg.kernel_ok;
