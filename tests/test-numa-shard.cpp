@@ -143,6 +143,7 @@ struct env {
     ggml_backend_dev_t         dev;
     ggml_backend_buffer_type_t shard;
     ggml_backend_buffer_type_t repack; // CPU_REPACK (nullptr if this build has none)
+    bool                       r4;     // MXFP4 experts get a sharding-aware repacked layout (SNB R4; needs AVX)
     int                        n;      // nodes
     int                        nth;
 };
@@ -207,7 +208,7 @@ static void check_layout(const env & E, ggml_tensor * w, const std::vector<uint8
 
 // 3. + 4. MUL_MAT_ID: sharded vs unsharded, poison node 1
 static bool run_mmid(const env & E, ggml_type type, int64_t K, int64_t M, int64_t n_exp, int n_used, int64_t n_tok) {
-    const bool repacked_type = type == GGML_TYPE_MXFP4 && E.repack != nullptr;
+    const bool repacked_type = type == GGML_TYPE_MXFP4 && E.r4;
     ggml_backend_buffer_type_t ref_buft = repacked_type ? E.repack : ggml_backend_cpu_buffer_type();
 
     ggml_init_params ip = { 32 * ggml_tensor_overhead() + 8 * ggml_graph_overhead(), nullptr, true };
@@ -435,8 +436,18 @@ int main(int argc, char ** argv) {
     E.dev = ggml_backend_get_device(E.be);
     E.repack = find_extra_buft(E.dev, "CPU_REPACK");
     ggml_backend_cpu_set_n_threads(E.be, E.nth);
-    printf("test-numa-shard: %d node(s), %d thread(s), %s, mode %s, CPU_REPACK %s\n", E.n, E.nth,
-           ggml_backend_buft_name(E.shard), real ? "real" : "fake", E.repack ? "yes" : "no");
+    {
+        // does this build repack MXFP4 experts in a sharding-aware layout? (no-AVX builds: plain layout)
+        ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+        ggml_context * c = ggml_init(ip);
+        ggml_tensor * w = ggml_new_tensor_3d(c, GGML_TYPE_MXFP4, 256, 256, 2);
+        ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors_from_buft(c, E.shard);
+        E.r4 = E.repack != nullptr && b != nullptr && w->extra != nullptr;
+        ggml_backend_buffer_free(b);
+        ggml_free(c);
+    }
+    printf("test-numa-shard: %d node(s), %d thread(s), %s, mode %s, CPU_REPACK %s, MXFP4 R4 sharded %s\n", E.n, E.nth,
+           ggml_backend_buft_name(E.shard), real ? "real" : "fake", E.repack ? "yes" : "no", E.r4 ? "yes" : "no");
 
     // the extra buffer list must offer CPU_NUMA_SHARD before CPU_REPACK (else repack would take MXFP4 experts)
     {
@@ -462,14 +473,14 @@ int main(int argc, char ** argv) {
     }
     tally(run_mmid(E, GGML_TYPE_MXFP4, 512, 1024, 16, 1, 3));
 
-    if (E.repack) {
+    if (E.r4) {
         for (bool clamp : { true, false }) {
             tally(run_moe_ffn(E, clamp, 256, 256, 8, 6, 1));
             tally(run_moe_ffn(E, clamp, 256, 320, 8, 6, 4));
             tally(run_moe_ffn(E, clamp, 512, 256, 16, 8, 33));
         }
     } else {
-        printf("  MoE FFN cases skipped: no CPU_REPACK in this build\n");
+        printf("  MoE FFN cases skipped: no sharding-aware MXFP4 repack in this build (needs AVX)\n");
     }
 
     if (real) {
