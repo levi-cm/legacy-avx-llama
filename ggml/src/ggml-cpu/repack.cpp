@@ -5315,13 +5315,14 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         const int64_t g0      = ngroups * params->ith / params->nth;
         const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
         const gemv_fn gemv    = select_gemv(params);
+        const gemm_fn gemm    = select_gemm(params);
 
         const bool  clamp = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP;
         const float limit = clamp ? ggml_get_op_params_f32(glu, 3) : 0.0f;
 
-        // scratch tile: up to MMID_GLU_TILE groups x 4 columns of gate and up outputs (2 x 4 KiB, stays in L1)
-        alignas(64) float tg[4][4 * MMID_GLU_TILE];
-        alignas(64) float tu[4][4 * MMID_GLU_TILE];
+        // scratch tile: up to MMID_GLU_TILE groups x GEMM_NCOLS columns of gate and up outputs (2 x 8 KiB)
+        alignas(64) float tg[GEMM_NCOLS][4 * MMID_GLU_TILE];
+        alignas(64) float tu[GEMM_NCOLS][4 * MMID_GLU_TILE];
 
         // TG (<= 4 columns per expert): the whole range in MMID_GLU_TILE steps, gate and up tiles alternate.
         // more columns: as in run(), row tiles that keep ~32 KiB of gate + ~32 KiB of up weights in L2 while the
@@ -5335,22 +5336,38 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
             const char *             pg = (const char *) wg->data + a * wg->nb[2];
             const char *             pu = (const char *) wu->data + a * wu->nb[2];
             const int64_t gt = cne1 <= 4 ? MMID_GLU_TILE : MAX(1, MIN((int64_t) MMID_GLU_TILE, 32768 / (int64_t) gstride));
+            // same column chunking as run() (unfused MUL_MAT_ID): > 4 columns -> GEMM on column pairs of 8-column chunks
+            // plus the GEMV for an odd trailing column, so fused and unfused stay bit-identical (task 030 / #21)
+            const bool    use_gemm = gemm != nullptr && cne1 > 4;
+            const int64_t cstep    = use_gemm ? GEMM_NCOLS : 4;
 
             for (int64_t gb = g0; gb < g1; gb += gt) {
                 const int ng = (int) MIN(gt, g1 - gb);
-                for (int64_t c0 = 0; c0 < cne1; c0 += 4) {
-                    const int    nc = (int) MIN(4, cne1 - c0);
-                    const void * y[4];
-                    float *      sg[4];
-                    float *      su[4];
+                for (int64_t c0 = 0; c0 < cne1; c0 += cstep) {
+                    const int    nc = (int) MIN(cstep, cne1 - c0);
+                    const void * y[GEMM_NCOLS];
+                    float *      sg[GEMM_NCOLS];
+                    float *      su[GEMM_NCOLS];
                     for (int j = 0; j < nc; ++j) {
                         const mmid_row_mapping & r = rm[c0 + j];
                         y[j]  = ybuf + ((r.i1 % ne11) + r.i2 * ne11) * ystride;
                         sg[j] = tg[j];
                         su[j] = tu[j];
                     }
-                    gemv((int) ne00, ng, pg + gb * gstride, gstride, nc, y, sg);
-                    gemv((int) ne00, ng, pu + gb * gstride, gstride, nc, y, su);
+                    if (use_gemm) {
+                        const int npair = nc & ~1;
+                        if (npair > 0) {
+                            gemm((int) ne00, ng, pg + gb * gstride, gstride, npair, y, sg);
+                            gemm((int) ne00, ng, pu + gb * gstride, gstride, npair, y, su);
+                        }
+                        if (nc & 1) {
+                            gemv((int) ne00, ng, pg + gb * gstride, gstride, 1, y + npair, sg + npair);
+                            gemv((int) ne00, ng, pu + gb * gstride, gstride, 1, y + npair, su + npair);
+                        }
+                    } else {
+                        gemv((int) ne00, ng, pg + gb * gstride, gstride, nc, y, sg);
+                        gemv((int) ne00, ng, pu + gb * gstride, gstride, nc, y, su);
+                    }
                     for (int j = 0; j < nc; ++j) {
                         const mmid_row_mapping & r = rm[c0 + j];
                         float * d = (float *) ((char *) glu->data + r.i1 * glu->nb[1] + r.i2 * glu->nb[2]) + 4 * gb;
