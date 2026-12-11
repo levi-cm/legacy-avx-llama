@@ -207,8 +207,10 @@ static void check_layout(const env & E, ggml_tensor * w, const std::vector<uint8
 }
 
 // 3. + 4. MUL_MAT_ID: sharded vs unsharded, poison node 1
-static bool run_mmid(const env & E, ggml_type type, int64_t K, int64_t M, int64_t n_exp, int n_used, int64_t n_tok) {
-    const bool repacked_type = type == GGML_TYPE_MXFP4 && E.r4;
+static bool run_mmid(const env & E, ggml_type type, int64_t K, int64_t M, int64_t n_exp, int n_used, int64_t n_tok,
+                     bool duplicate_ids = false) {
+    const bool repacked_type = E.r4 && (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q4_K ||
+        type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS);
     ggml_backend_buffer_type_t ref_buft = repacked_type ? E.repack : ggml_backend_cpu_buffer_type();
 
     ggml_init_params ip = { 32 * ggml_tensor_overhead() + 8 * ggml_graph_overhead(), nullptr, true };
@@ -239,10 +241,25 @@ static bool run_mmid(const env & E, ggml_type type, int64_t K, int64_t M, int64_
         ggml_backend_tensor_set(wr, wq.data(), 0, wq.size());
         const std::vector<float> xv = random_f32(ggml_nelements(x));
         ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
-        const std::vector<int32_t> iv = random_ids(n_exp, n_used, n_tok);
+        // Exercise the duplicate-id row map's worst case (all pairs owned by one expert), and PP > 16.
+        const std::vector<int32_t> iv = duplicate_ids ? std::vector<int32_t>(n_used * n_tok, 1) :
+            random_ids(n_exp, n_used, n_tok);
         ggml_backend_tensor_set(ids, iv.data(), 0, iv.size() * sizeof(int32_t));
 
+        CHECK((ws->extra != nullptr) == repacked_type, "%s: unexpected shard layout", label);
         check_layout(E, ws, wq, repacked_type);
+        if (repacked_type) {
+            for (int k = 0; k < E.n; ++k) {
+                size_t sz;
+                int64_t r0, r1;
+                const uint8_t * part = (const uint8_t *) ggml_backend_cpu_numa_shard_part(ws, k, &sz, &r0, &r1);
+                const size_t len = (size_t) (r1 - r0) * ws->nb[1];
+                for (int64_t a = 0; part && a < n_exp; ++a) {
+                    CHECK(memcmp(part + a * len, (const char *) wr->data + a * wr->nb[2] + r0 * wr->nb[1], len) == 0,
+                          "%s: node %d expert %lld differs from x1 repacked bytes", label, k, (long long) a);
+                }
+            }
+        }
         check_work_split(E, ws, repacked_type ? 4 : 16);
 
         compute(E.be, ctx, yr);
@@ -465,13 +482,18 @@ int main(int argc, char ** argv) {
     auto tally = [&](bool ok) { n_run++; n_bad += ok ? 0 : 1; };
 
     // plain types (vec_dot path; Q4_K with >= 8 tokens per expert takes the tiled path) and MXFP4 (SNB R4 repack)
-    const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4 };
+    const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4 };
     for (ggml_type t : types) {
         tally(run_mmid(E, t, 256, 256, 8, 2, 1));    // TG
         tally(run_mmid(E, t, 256, 320, 8, 6, 4));    // uneven split (320 rows), DSV4.1 n_used
         tally(run_mmid(E, t, 256, 256, 4, 2, 32));   // PP-ish: ~16 tokens per expert (tiled for K-quants)
     }
     tally(run_mmid(E, GGML_TYPE_MXFP4, 512, 1024, 16, 1, 3));
+    if (E.r4) {
+        for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
+            tally(run_mmid(E, t, 512, 320, 4, 2, 19, true));  // 38 pairs in one expert, PP GEMM + duplicate ids
+        }
+    }
 
     if (E.r4) {
         for (bool clamp : { true, false }) {
