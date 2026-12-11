@@ -6595,7 +6595,31 @@ class tensor_traits_q6_K_r4_snb : public tensor_traits_base {
         return (size_t) (ne00 / QK_K) * sizeof(block_q6_Kx4_snb);
     }
 
+    // R4 groups are byte-neutral and aligned to every NUMA shard boundary.
+    bool numa_repl_ok() const override { return true; }
+    bool numa_shard_ok() const override { return true; }
+
+    const char * layout_name() const override { return "q6_K_r4_snb"; }
+
+    bool layout_supports_op(const ggml_tensor * op) const override {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        if (!src0 || !src1 || src0->type != GGML_TYPE_Q6_K || (src0->ne[1] % 4 != 0 || src0->ne[0] % QK_K != 0) ||
+            (src0->view_src && src0->view_offs != 0) ||
+            (src1->buffer && !ggml_backend_buft_is_host(src1->buffer->buft)) ||
+            src1->type != GGML_TYPE_F32) {
+            return false;
+        }
+        return (op->op == GGML_OP_MUL_MAT && ggml_n_dims(src0) == 2) ||
+               (op->op == GGML_OP_MUL_MAT_ID && ggml_n_dims(src0) == 3);
+    }
+
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+        // A NUMA buffer can expose layout traits for a VIEW node as well as its consumer.
+        // Only the two matmul ops have an activation at src[1].
+        if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
+            return false;
+        }
         const ggml_tensor * src1    = op->src[1];
         const size_t        ystride = ggml_q6_K_r4_snb_act_stride(src1->ne[0]);
         switch (op->op) {
@@ -6722,7 +6746,7 @@ class tensor_traits_q6_K_r4_snb : public tensor_traits_base {
         const int64_t g0      = ngroups * params->ith / params->nth;
         const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
 
-        run(select_gemv(params), select_gemm(params), (int) ne00, (const char *) src0->data, group_bytes(ne00), g0, g1, ncols,
+        run(select_gemv(params), select_gemm(params), (int) ne00, (const char *) ggml_cpu_src_data(params, src0), group_bytes(ne00), g0, g1, ncols,
             [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
             [&](int64_t c) {
                 const int64_t i11 = c % ne11;
@@ -6750,8 +6774,6 @@ class tensor_traits_q6_K_r4_snb : public tensor_traits_base {
         const size_t  ystride = ggml_q6_K_r4_snb_act_stride(ne00);
         const int64_t ncols   = ne11 * ne12;
         const size_t  gstride = group_bytes(ne00);
-        // the repacked per-expert block is larger than the plain nb[2]
-        const size_t  xstride = (size_t) (ne01 / 4) * gstride;
         // one expert can hold up to n_ids * n_tokens rows: duplicate ids within a token's row are allowed
         const int64_t cap     = (int64_t) n_ids * ids->ne[1];
 
@@ -6784,9 +6806,8 @@ class tensor_traits_q6_K_r4_snb : public tensor_traits_base {
 
         ggml_barrier(params->threadpool);
 
-        const int64_t ngroups = ne01 / 4;
-        const int64_t g0      = ngroups * params->ith / params->nth;
-        const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
+        ggml_cpu_mmid_work w;
+        ggml_cpu_mmid_work_init(params, src0, 4, &w);
         const gemv_fn gemv    = select_gemv(params);
         const gemv_fn gemm    = select_gemm(params);
 
@@ -6796,9 +6817,12 @@ class tensor_traits_q6_K_r4_snb : public tensor_traits_base {
                 continue;
             }
             const mmid_row_mapping * rm = rows + a * cap;
-            run(gemv, gemm, (int) ne00, (const char *) src0->data + a * xstride, gstride, g0, g1, cne1,
-                [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
-                [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
+            for (int seg = 0; seg < w.n_seg; ++seg) {
+                run(gemv, gemm, (int) ne00, ggml_cpu_mmid_expert_data(params, src0, w.node[seg], a), gstride,
+                    w.u0[seg], w.u1[seg], cne1,
+                    [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
+                    [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
+            }
         }
     }
 
