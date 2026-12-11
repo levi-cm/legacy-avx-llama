@@ -29,6 +29,9 @@ const std::array<uint32_t, LLAMA_MAX_LAYERS> GLM_5_2_DEFAULT_INDEXER_TYPES = {
 void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,    hparams.f_norm_rms_eps);
+    // eps of the indexer k_norm LayerNorm (the only LLM_NORM in this graph); hparams are zero-initialized, so without
+    // this it ran with eps 0. ref: transformers GlmMoeDsaIndexer `nn.LayerNorm(index_head_dim, eps=1e-6)`, as deepseek32
+    hparams.f_norm_eps = 1e-6f;
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
 
     // MoE parameters
