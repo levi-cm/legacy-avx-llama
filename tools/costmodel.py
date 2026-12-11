@@ -1909,10 +1909,12 @@ def expert_union(n_experts: int, topk: int, streams: int) -> float:
     return n_experts * (1.0 - p_miss ** streams)
 
 
-# Task 065 (#45): unique-weight throughput relative to the 30 GB/s/socket ridge
-# at four invariant columns. These are static SNB uiCA margins, not timings.
-BATCH4_MARGIN = {"mxfp4": .95, "q8_0": 1.21, "q4_k": .90,
-                 "q4_0": .92, "iq4_nl": .64, "iq4_xs": .55}
+# #45 exact SNB loop cycles per distinct weight, independent of clock.
+# #31 Q6_K uses a two-row PP kernel with 6.3 MAC/c at n=3..4.
+BATCH4_CYCLES = {"mxfp4": 102.75/256, "q8_0": 81.25/128,
+                 "q4_k": 459.25/1024, "q4_0": 112.50/256,
+                 "iq4_nl": 162.75/256, "iq4_xs": 89.25/128,
+                 "q6_k": 4/6.3}
 
 
 def invariant_weight_cycles(typ: str, cols: float, target: dict, compute: dict) -> float:
@@ -1922,13 +1924,11 @@ def invariant_weight_cycles(typ: str, cols: float, target: dict, compute: dict) 
     for n>4 (no PP GEMM on verify batches). Fractional columns estimate a
     mean expert occupancy; actual distribution/retile costs are field inputs.
     """
-    if typ not in BATCH4_MARGIN:
+    if typ not in BATCH4_CYCLES:
         tc = type_cycles(compute, typ, "lut")
         return cols*(tc["cycles_per_32w"]+tc["lut_cycles_per_32w"])/32
-    mach = target["machine"]
-    needed = target["memory"]["bw_local_per_socket_gbps"] / mach["cores_per_socket"] / mach["clock_ghz_all_core"] / (type_bits(typ)/8)
     c1 = 1/M1_R4_TG[typ]
-    c4 = 1/(needed*BATCH4_MARGIN[typ])
+    c4 = BATCH4_CYCLES[typ]
     def integral(n):
         q,r=divmod(n,4)
         return q*c4 + (c1 + (r-1)*(c4-c1)/3 if r else 0)
@@ -1970,7 +1970,7 @@ def invariant_batch_roofline(cost: Cost, target: dict, n: int, union: float,
             rate=8.0
             if key=="indexer_scan" and cost.model.extra.get("cfg"):
                 macs*=cost.model.extra["cfg"].get("index_n_heads",32)
-                rate=load_prefill()["indexer"]["mac_per_cycle"]
+                rate=INDEXER_TG_RATE
             elif key=="attn_core":
                 rate=5.0
             cyc=n*macs/rate
@@ -2568,7 +2568,7 @@ def spec_op_ratios(compute: dict, target: dict, scales: str = "lut", n_max: int 
         tc = type_cycles(compute, typ, scales)
         c1 = tc["cycles_per_32w"] + tc["lut_cycles_per_32w"]
         r = {"op": op, "type": typ, "mem_cyc_32w": mem, "note": note, "ratios": []}
-        if typ in BATCH4_MARGIN:
+        if typ in BATCH4_CYCLES:
             cyc_fn = lambda cols: 32*invariant_weight_cycles(typ,cols,target,compute)
         base = max(mem, cyc_fn(1) if cyc_fn else c1)
         for n in range(1, n_max + 1):
@@ -2587,7 +2587,7 @@ def spec_op_ratios(compute: dict, target: dict, scales: str = "lut", n_max: int 
         "mxfp4", ident, "n <= 4: one call; n = 5: 4 + 1 columns, 2nd pass from L2",
         cyc_fn=lambda c: mx_cycles(c))
     add("dense GEMV - R4", "q4_k", ident, "GLM q4k; task 065 invariant R4 cycles")
-    add("LM head GEMV - vec_dot", "q6_k", ident, "GLM q4k head")
+    add("LM head GEMV - R4", "q6_k", ident, "GLM q4k head")
     add("router / gate GEMV - vec_dot", "bf16", ident, "")
     add("mHC hc_*_fn GEMV - vec_dot", "f32", ident, "DSV4.1")
     return rows
@@ -3532,10 +3532,10 @@ def selftest(args) -> int:
 
     structural.extend(prefill_selftest(target))
     structural.extend(m1_selftest(target))
-    for typ, margin in BATCH4_MARGIN.items():
+    for typ, expected in BATCH4_CYCLES.items():
         cycles=invariant_weight_cycles(typ,4,target,load_compute())
-        ridge=30/8/2.9/(type_bits(typ)/8)
-        structural.append((f"batch4 {typ}: rate matches task 065 margin", math.isclose(1/cycles/ridge,margin)))
+        structural.append((f"batch4 {typ}: static loop cycles", math.isclose(cycles,expected)))
+        structural.append((f"batch4 {typ}: independent of target clock", math.isclose(cycles,invariant_weight_cycles(typ,4,{"machine":{"clock_ghz_all_core":2.7}},load_compute()))))
         structural.append((f"batch8 {typ}: two invariant 4-column tiles", math.isclose(invariant_weight_cycles(typ,8,target,load_compute()),2*cycles)))
     cc,ss,cp=_recommended_setup("dsv41","d26",131072,target)
     batch=spec_verify_step(cc,target,ss,cp,4,1,"rows",2000,1)
@@ -3688,7 +3688,7 @@ def _avg(f, n_tokens: int, samples: int = 2048) -> float:
 
 
 def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: dict, pf: dict,
-                  ubatch: int | None = None, fa: str = "old", overrides: dict | None = None) -> dict:
+                  ubatch: int | None = None, fa: str = "new", overrides: dict | None = None) -> dict:
     """Per-prompt-token time of prefilling an n_prompt-token prompt from an empty cache.
 
     Every component is costed as max(compute, DRAM) on the whole box (compute-bound GEMMs, all
@@ -3780,6 +3780,8 @@ def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: 
     for t, (macs, nbytes) in sorted(by_type.items(), key=lambda kv: -kv[1][0]):
         key = t if t in W else ("f32" if t in ("bf16", "f32", "f16", "fp8_blk32", "fp8_blk128") else "q8_0")
         r = rate(key)
+        if t == "q6_k" and all(c.key == "head" for c in model.comps if profile.get(c.cls) == t and c.params > 0):
+            r = M1_R4_TG["q6_k"]
         extra = ""
         if key in ("q4_k", "q6_k"):
             # unpack per call, amortized over the ubatch columns of a dense matmul
@@ -3891,6 +3893,8 @@ def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: 
         # per graph evaluation (one ubatch in PP): mainline node + pack barriers, op-inventory sec. 7
         m = sync["counts"][key]
         barriers = float(m.get("node_barriers", 0)) + float(m.get("pack_barriers", 0))
+        if key == "dsv41":
+            barriers -= MHC_SAVED_BARRIERS  # #47, scale by run_frac below
     if barriers is None:
         barriers = 85.0 * nl
     bar_us = float(target["sync"]["barrier_us"])
@@ -3910,9 +3914,9 @@ def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: 
 
 
 def prefill_levers(model: Model, profile: dict[str, str], target: dict, pf: dict,
-                   lengths=PREFILL_LENGTHS, base_fa: str = "old") -> list[dict]:
+                   lengths=PREFILL_LENGTHS, base_fa: str = "new") -> list[dict]:
     """What-if table: each lever = an override of a kernel rate or of ubatch, on top of the base
-    (base_fa 'old' = main today, 'new' = after task 039)."""
+    (base_fa 'new' = after #51, 'old' = opt-out comparison)."""
     W = pf["weights"]
     levers = [
         ("fa", "FA prefill on shared q8_0 K/V rows (task 039, this PR)", dict(fa="new"), {}),
@@ -3947,7 +3951,7 @@ def render_prefill(model: Model, profile_name: str, profile: dict[str, str], tar
     for fa in ("old", "new"):
         res = [prefill_model(model, profile, N, target, pf, ubatch=ubatch, fa=fa) for N in lengths]
         hdr = "| component | " + " | ".join(f"{N // 1024}K" for N in lengths) + " | bound @128K | note |"
-        out.append(f"### FA = {'per-row path (main)' if fa == 'old' else 'task-039 path'}: ms per prompt token")
+        out.append(f"### FA = {'per-row path (opt-out)' if fa == 'old' else 'task-039 path (default after #51)'}: ms per prompt token")
         out.append("")
         out.append(hdr)
         out.append("|---|" + "---:|" * len(lengths) + "---|---|")
@@ -3965,8 +3969,8 @@ def render_prefill(model: Model, profile_name: str, profile: dict[str, str], tar
             + " | | |")
         out.append("| critical component | " + " | ".join(r["critical"] for r in res) + " | | |")
         out.append("")
-    for base_fa, title in (("old", "levers on top of main (FA per-row path)"),
-                           ("new", "remaining levers on top of this PR (task-039 FA path)")):
+    for base_fa, title in (("old", "levers on top of opt-out (FA per-row path)"),
+                           ("new", "remaining levers on top of default (task-039 FA path)")):
         rows = prefill_levers(model, profile, target, pf, lengths, base_fa)
         out.append(f"### {title}: modelled gain of the whole prefill")
         out.append("")
@@ -4016,15 +4020,21 @@ def prefill_selftest(target: dict) -> list[tuple[str, bool]]:
 # The older profiles/placement scenarios remain checkpoint-shape comparisons.
 # --------------------------------------------------------------------------------------
 
-M1_R4_TG = {"mxfp4": 7.7, "q8_0": 5.1, "q4_k": 7.88,
-             "q4_0": 6.67, "iq4_nl": 4.57, "iq4_xs": 4.15}
+# #45 exact n=1 loop rates; IQ4_XS excludes super-block epilogue.
+M1_R4_TG = {"mxfp4": 256/33.33, "q8_0": 128/25, "q4_k": 1024/131,
+             "q4_0": 256/38.4, "iq4_nl": 256/57.25, "iq4_xs": 128/30.83,
+             "q6_k": 4.27}
+INDEXER_TG_RATE = 5.48  # #16 row scan, unchanged by #50; PP is 7.0
+R4_NUMA_TYPES = ("q4_k", "q4_0", "iq4_nl", "iq4_xs")  # #49; Q6_K pending 069
+MHC_SAVED_BARRIERS = 640  # #47, DSV4.1
 
 
 def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 32,
-          packed_numa: bool = True, r4_numa: bool = False, kv_local: bool = False,
+          packed_numa: bool = True, r4_numa: bool = True, q6_numa: bool = False, kv_local: bool = False,
           kv_split: bool = False, imbalance_us: float = 0.0,
-          barrier_savings: int = 0, index_rate: float | None = None) -> dict:
-    """M1 target projection under --numa replicate; #42 composition is conditional.
+          barrier_savings: int = 0, index_rate: float | None = None,
+          sparse_fa: bool = True, mhc_fused: bool = True) -> dict:
+    """M1 target projection under --numa replicate; #42/#49 composition is merged; Q6_K remains unplaced.
 
     DRAM cache reuse of repeated FA loads is unknown: charge between one physical
     read and all head-block reads. Source-node QPI is an interleaved estimate;
@@ -4085,12 +4095,14 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
                 cycles = macs / (dk + dv) * (dk / 64 * o["kq_cycles_per_64_mac"] +
                     dv / 32 * (o["v_dequant_cycles_per_32"] + o["v_mad_cycles_per_32"]) +
                     o["exp_cycles_per_key"] + o["loop_cycles_per_key"])
-            # GLM builds the full top-k mask, and each head scans it.
-            # The DSV4.1 gathered path uses compact selected rows.
+            # #35 collects visible columns once per worker, not once per head.
+            # Full mask collection remains; 3 cycles/cell is an assumed rate.
             if model.kv.kind == "mla_dsa":
                 visible = min(ctx, model.kv.index_topk)
-                mask_heads = 1 if kv_split else heads
-                cycles += (ctx-visible)*model.n_layers*mask_heads*pf["attention"]["old"]["mask_cycles_per_key"]
+                mask_heads = 1 if kv_split else min(threads, heads) if sparse_fa else heads
+                mask_cells = ctx if sparse_fa or kv_split else ctx-visible
+                if ctx > visible:
+                    cycles += mask_cells*model.n_layers*mask_heads*pf["attention"]["old"]["mask_cycles_per_key"]
             # Physical DRAM lower bound, plus separate no-cache upper bound below.
             add(key, b, cycles, 0 if kv_local else .75)
             components[-1]["head_block_reads_bytes"] = b * repeats
@@ -4105,15 +4117,15 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
                 cap = cfg["candidate_topk_blocks"] * cfg["candidate_block_size"]
                 elems += max(0, full-cap)*model.kv.index_head_dim
             macs = elems * idx_heads
-            add(key, elems*type_bits("q8_0")/8, macs / (index_rate or pf["indexer"]["mac_per_cycle"]),
+            add(key, elems*type_bits("q8_0")/8, macs / (index_rate or INDEXER_TG_RATE),
                 0 if kv_local else .75)
         elif row["params"]:
-            # Pre-#42 Q8_0 dense uses plain replicas. Q4_K dense R4 is x1,
-            # experts R4 x1 in CPU_REPACK until task 060 (no node-aware split).
+            # Pre-#42 Q8_0 dense uses plain replicas. #49 places Q4/IQ4 R4;
+            # Q6_K remains in its ordinary x1 repack buffer until task 069.
             r4 = typ in M1_R4_TG
             if typ == "q8_0" and not packed_numa:
                 r4 = False
-            remote = .75 if typ in ("q4_k", "iq4_nl", "iq4_xs", "q4_0") and not r4_numa else 0.0
+            remote = .75 if (typ in R4_NUMA_TYPES and not r4_numa) or (typ == "q6_k" and not q6_numa) else 0.0
             if r4:
                 cycles = row["params"] / M1_R4_TG[typ]
                 if key == "attn" and model.kv.kind == "csa2" and typ == "q8_0":
@@ -4144,7 +4156,8 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
     # Before #42 dense Q8_0 is generic; after #42 mostly R4. GLM Q4_K is R4.
     generic_frac = (.15 if packed_numa else .65) if model.key == "dsv41" else .15
     pack = round(pack * (1 - .345*generic_frac))
-    count = max(0, node + pack + entry["split_end_barriers"] - barrier_savings)
+    count = max(0, node + pack + entry["split_end_barriers"] - barrier_savings
+                - (MHC_SAVED_BARRIERS if model.key == "dsv41" and mhc_fused else 0))
     sync_ms = count * target["sync"]["barrier_us"] / 1000
     imbalance_ms = count * imbalance_us / 1000
     # Same activation exchange approximation as v2 rows, independent of weight traffic.
@@ -4160,7 +4173,7 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
     ram = c.ram["engram_table_bytes"]/n+c.ram["kv_bytes_at_ctx"]/n
     for cls, params in c.ram["store_params_by_class"].items():
         typ = p.get(cls,"bf16")
-        one_copy = cls == "experts" or (typ in ("q4_k","q4_0","iq4_nl","iq4_xs") and not r4_numa)
+        one_copy = cls == "experts" or (typ in R4_NUMA_TYPES and not r4_numa) or (typ == "q6_k" and not q6_numa)
         ram += params * type_bits(typ)/8 / (n if one_copy else 1)
     return dict(model=model.key, ctx=ctx, threads=threads, components=components, ram_bytes_node=ram,
                 barriers=count, sync_ms=sync_ms, imbalance_ms=imbalance_ms,
@@ -4172,18 +4185,23 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
 
 
 def m1_pp(model: Model, preset: str, target: dict, ubatch: int, *, packed_numa=True,
-          r4_numa=False, fa="old", overrides=None) -> dict:
+          r4_numa=True, q6_numa=False, fa="new", overrides=None,
+          ctx=131072, threads=32) -> dict:
     """Use #39's component model, with actual M1 kernel rates and Q8 KV."""
     p = build_profile(model, preset, {}, "q8_0", None)
-    ov = {"q8_0": 4.44 if packed_numa else 4.83,
-          "q4_k": 10.65, "q4_k_unpack": 0.0,
-          "expert_q4_k": 10.65, "expert_q4_k_unpack": 0.0}
+    ov = {"q8_0": 4.62 if packed_numa else 4.83,
+          "q4_k": 8.92, "q4_k_unpack": 0.0,
+          "expert_q4_k": 8.92, "expert_q4_k_unpack": 0.0,
+          "q6_k": 4.27, "q6_k_unpack": 0.0}  # one output row per prompt
     ov.update(overrides or {})
-    result = prefill_model(model, p, 131072, target, load_prefill(), ubatch, fa, ov)
+    result = prefill_model(model, p, ctx, target, load_prefill(), ubatch, fa, ov)
+    result["threads"] = threads  # same 32 physical cores; no calibrated HT PP speedup
     n = target["machine"]["nodes"]
     link = target["remote"]["bw_all_cores_serving_one_node_gbps"] * 1e9
     for c in result["components"]:
         remote = 0.75 if model.key == "glm53" and not r4_numa and c["key"] in ("w_q4_k", "experts") else 0
+        if c["key"] == "w_q6_k" and not q6_numa:
+            remote = .75
         if c["key"] in ("fa", "indexer"):
             remote = .75  # one logical K row/query; cache residency is unmeasured
         if c["key"] == "qpi":
@@ -4205,17 +4223,78 @@ def m1_selftest(target: dict) -> list[tuple[str, bool]]:
     a = m1_tg(ds, "d26", 131072, target)
     b = m1_tg(gl, "q4k", 131072, target)
     k = next(r for r in b["components"] if r["key"] == "indexer_scan")
-    expected = gl.kv.index_read_elems(131072)*gl.extra["cfg"]["index_n_heads"] / load_prefill()["indexer"]["mac_per_cycle"] / (32*2.9e9)*1000
+    expected = gl.kv.index_read_elems(131072)*gl.extra["cfg"]["index_n_heads"] / INDEXER_TG_RATE / (32*2.9e9)*1000
     return [("M1: indexer scores all 32 heads", math.isclose(k["compute_ms"], expected)),
             ("M1: HT does not double physical cores; h=1 fallback", m1_tg(ds,"d26",131072,target,threads=64)["head_block"] == 1),
-            ("M1: all-local opt-in removes Q4_K remote reads", all(r["remote_bytes_node"] == 0 for r in m1_tg(gl,"q4k",131072,target,r4_numa=True,kv_local=True)["components"])),
+            ("M1: all-local opt-in removes Q4_K remote reads", all(r["remote_bytes_node"] == 0 for r in m1_tg(gl,"q4k",131072,target,r4_numa=True,q6_numa=True,kv_local=True)["components"])),
             ("M1: fused MoE reduces barriers", a["barriers"] < 4004-3*40),
             ("M1: Q8 KV bytes per row", math.isclose(k["logical_bytes"], gl.kv.index_read_elems(131072)*34/32)),
             ("M1: FA cold repetition >= best", a["uncached_fa_ms"] >= a["ms"]),
-            ("M1: prefill default is old", prefill_model(ds, build_profile(ds,"d26",{},"q8_0",None),8192,target,load_prefill())["fa"] == "old"),
+            ("M1: prefill default is new", prefill_model(ds, build_profile(ds,"d26",{},"q8_0",None),8192,target,load_prefill())["fa"] == "new"),
             ("M1: R4 Q4_K opt-in removes PP remote weight bytes", next(c for c in m1_pp(gl,"q4k",target,512,r4_numa=True)["components"] if c["key"]=="experts")["remote_bytes_node"] == 0),
-            ("M1: R4 Q4_K opt-in cannot worsen PP model", m1_pp(gl,"q4k",target,512,r4_numa=True)["prompt_s"] <= m1_pp(gl,"q4k",target,512)["prompt_s"])]
+            ("M1: R4 Q4_K opt-in cannot worsen PP model", m1_pp(gl,"q4k",target,512,r4_numa=True)["prompt_s"] <= m1_pp(gl,"q4k",target,512,r4_numa=False)["prompt_s"]),
+            ("M1: #47 saves precisely 640 barriers", m1_tg(ds,"d26",131072,target,mhc_fused=False)["barriers"]-a["barriers"] == 640),
+            ("M1: sparse decode saves head scans at 32T", b["ms"] < m1_tg(gl,"q4k",131072,target,sparse_fa=False)["ms"]),
+            ("M1: head locality reduces QPI without changing logical bytes",
+             m1_tg(gl,"q4k",131072,target,q6_numa=True)["ideal_ms"] == b["ideal_ms"] and
+             m1_tg(gl,"q4k",131072,target,q6_numa=True)["ms"] < b["ms"]),
+            ("M1: Q6 head remains remote until 069", next(c for c in b["components"] if c["key"]=="head")["remote_bytes_node"] > 0),
+            ("M1: PP and TG indexer use different rates", load_prefill()["indexer"]["mac_per_cycle"] == 7 and INDEXER_TG_RATE == 5.48),
+            ("M1: #45 Q8 and Q4 PP rates", all(rate in next(c for c in m1_pp(m,p,target,512)["components"] if c["key"]==k)["note"] for m,p,k,rate in ((ds,"d26","w_q8_0","4.62"),(gl,"q4k","w_q4_k","8.92")))),
+            ("M1: PP context and HT explicit", m1_pp(ds,"d26",target,512,ctx=4096,threads=64)["threads"] == 64 and m1_pp(ds,"d26",target,512,ctx=4096)["n_prompt"] == 4096)]
 
+
+
+def m1_levers(model: Model, preset: str, target: dict) -> dict:
+    """Independent, non-additive sensitivities at 128K / 32T / U512."""
+    def tg(**kw):
+        return m1_tg(model, preset, 131072, target, **kw)
+
+    def pp(**kw):
+        return m1_pp(model, preset, target, 512, **kw)
+
+    base, prompt = tg(), pp()
+    def gain(new, old):
+        return 100 * (old / new - 1)
+
+    tg_alts = {
+        "041_kv_split": tg(kv_split=True),
+        "055_kv_local": tg(kv_local=True),
+        "069_q6_numa": tg(q6_numa=True),
+        "070_indexer_2x": tg(index_rate=2*INDEXER_TG_RATE),
+        "063_router": tg(barrier_savings=8*model.n_layers),
+        "066_rmsnorm_pack": tg(barrier_savings=model.n_layers),
+        "all_barriers_removed": tg(barrier_savings=base["barriers"]),
+    }
+    pp_alts = {
+        "043_q8_8mac": pp(overrides={"q8_0": 8.0}),
+        "068_q4k_11mac": pp(overrides={"q4_k": 11.0, "expert_q4_k": 11.0}),
+        "indexer_2x": pp(overrides={"indexer": 14.0}),
+        "fa_2x_dot": pp(overrides={"fa_kq": 14.72, "fa_pv": 16.0}),
+    }
+    return {
+        "tg_gain_pct": {k: gain(v["ms"], base["ms"]) for k,v in tg_alts.items()},
+        "pp_gain_pct": {k: gain(v["ms_per_token"], prompt["ms_per_token"]) for k,v in pp_alts.items()},
+        "cold_fa_split_gain_pct": gain(tg_alts["041_kv_split"]["ms"], base["uncached_fa_ms"]),
+        "straggler_gain_pct": gain(tg(imbalance_us=.5)["ms"], base["ms"]),
+        "q6_numa_ram_bytes_node": tg_alts["069_q6_numa"]["ram_bytes_node"],
+    }
+
+
+def m1_workloads(model_key: str, preset: str, target: dict) -> dict:
+    # All-local workload roofline, distinct from M1 TG (head placement, FA
+    # mask scans, sync counts, candidate prefix, and cache overlap uncertain).
+    cost, sync, comp = _recommended_setup(model_key, preset, 131072, target)
+    method = "dspark" if model_key == "dsv41" else "mtp"
+    streams = [tg_placement_v2(cost, target, sync, comp, 1, "rows", streams=n,
+                               use_batch_roofline=True) for n in (1,2,3,4)]
+    spec = [spec_tg(cost, target, sync, comp, method, d, .7, 1, "rows", reuse=.5)
+            for d in (1,2,3)]
+    return {"streams": [{"n": n, "aggregate_tps": r["tg_tps"], "each_tps": r["tg_tps"]/n}
+                        for n,r in enumerate(streams,1)],
+            "spec": [{"d": r["n_draft"], "verify_ms": r["verify"]["t"]*1000,
+                      "draft_ms": r["draft"]["t"]*1000, "tps": r["tps"],
+                      "speedup": r["speedup"]} for r in spec]}
 
 def load_target() -> dict:
     return json.loads(TARGET_JSON.read_text(encoding="utf-8"))
@@ -4267,7 +4346,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kv-path", default="sparse", choices=["sparse", "dense"],
                     help="KV read path for the component table (default sparse)")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
-    ap.add_argument("--m1-budget", action="store_true", help="task 064 current TG/PP budget, post-#42 conditional")
+    ap.add_argument("--m1-budget", action="store_true", help="task 073 current TG/PP budget, conditional on #51")
     ap.add_argument("--selftest", action="store_true", help="assert against docs/research/models.md")
     ap.add_argument("--list-models", action="store_true")
     ap.add_argument("--no-v2", action="store_true",
@@ -4335,9 +4414,12 @@ def main(argv: list[str] | None = None) -> int:
             model = load_model(key, None)
             out[key] = {"tg": [m1_tg(model, preset, ctx, target, threads=t)
                                 for ctx in (4096,32768,131072) for t in (32,64)],
-                        "pp": [m1_pp(model,preset,target,u) for u in (512,2048)],
-                        "pre42_tg": m1_tg(model,preset,131072,target,packed_numa=False),
-                        "pre42_pp": m1_pp(model,preset,target,512,packed_numa=False)}
+                        "pp": [m1_pp(model,preset,target,u,ctx=ctx,threads=t)
+                               for ctx in (4096,32768,131072) for t in (32,64) for u in (512,2048)],
+                        "placement_and_fa_optout_tg": m1_tg(model,preset,131072,target,packed_numa=False,r4_numa=False,mhc_fused=False,sparse_fa=False),
+                        "placement_and_fa_optout_pp": m1_pp(model,preset,target,512,packed_numa=False,r4_numa=False,fa="old"),
+                        "levers": m1_levers(model,preset,target),
+                        "workloads_all_local": m1_workloads(key,preset,target)}
         print(json.dumps(out, indent=2))
         return 0
     if args.scenarios:
