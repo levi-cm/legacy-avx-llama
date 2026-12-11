@@ -7802,6 +7802,41 @@ struct test_mul_mat_hadamard : public test_mul_mat {
     }
 };
 
+// Batched weight x permuted activation, the shape of DSV4.1's grouped attention output A projection (task 081):
+// a = [k, m, groups] (a contiguous weight, so --repack can place it), b = ggml_permute([k, groups*r2, n], 0, 2, 1, 3)
+// = [k, n, groups*r2] with non-contiguous columns; r2 > 1 broadcasts every weight slice over r2 dst slices.
+// test_mul_mat's `per` permutes a and b together, which makes a a view (never repacked).
+struct test_mul_mat_permuted_b : public test_case {
+    const ggml_type type_a;
+    const int64_t   m, n, k, groups, r2;
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, m, n, k, groups, r2);
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_mul_mat_permuted_b(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t groups, int64_t r2)
+        : type_a(type_a), m(m), n(n), k(k), groups(groups), r2(r2) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, k, m, groups);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, groups * r2, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * bp = ggml_permute(ctx, b, 0, 2, 1, 3);
+        ggml_set_name(bp, "b_permuted");
+        ggml_tensor * out = ggml_mul_mat(ctx, a, bp);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
 // FP4 W4A8 path (GGML_PREC_Q8 on src1 disallows 4-bit activations), or with prec = GGML_PREC_Q4 the W4A4 path requested by the graph
 struct test_mul_mat_w4a8 : public test_mul_mat {
     const ggml_prec prec;
@@ -13540,6 +13575,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 21, 17, k, {1, 1}, {1, 1}));
 
         if (type == GGML_TYPE_Q8_0) {
+            // Task 081: batched Q8_0 R4 weights (DSV4.1's grouped wo_a). Permuted src1 across the GEMV,
+            // per-column and PP GEMM dispatch, broadcast (r2 = 2), contiguous 3-D/4-D broadcast through
+            // test_mul_mat, and ne01 % 4 != 0 (stays on the plain path: no per-slice padding).
+            for (int64_t n : {1, 3, 9, 17, 23}) {
+                test_cases.emplace_back(new test_snb_gate<test_mul_mat_permuted_b>(type, 32, n, k, 2, 1));
+            }
+            test_cases.emplace_back(new test_snb_gate<test_mul_mat_permuted_b>(type, 8, 1, k, 2, 2));
+            test_cases.emplace_back(new test_snb_gate<test_mul_mat_permuted_b>(type, 8, 19, k, 2, 2));
+            test_cases.emplace_back(new test_snb_gate<test_mul_mat_permuted_b>(type, 20, 2, k, 4, 1));
+            test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 12, 2, k, {2, 1}, {2, 1}));
+            test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 12, 17, k, {2, 2}, {1, 2}));
+            test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 6, 3, k, {2, 1}, {1, 1}));
             // CPU_SNB_Q8_0 is dense only; Q8_0 experts are covered by the plain MoE groups.
             continue;
         }

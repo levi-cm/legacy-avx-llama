@@ -14,6 +14,12 @@
 //
 // Scope: MUL_MAT only (attention / shared expert / head / dense FFN). MUL_MAT_ID is refused on
 // purpose (Q8_0 routed experts are not a D26 requirement; they keep the plain vec_dot path).
+// Batched weights (task 081, docs/tasks/081-q8_0-r4-3d-wo-a.md): a 3-D/4-D src0 whose row count is a
+// multiple of 4 -- DSV4.1's grouped attention output A projection `wo_a`, [k, o_lora_rank, o_groups] --
+// is repacked slice by slice (each slice starts on a group boundary, so slice s sits at s * ne01 * nb01
+// exactly as in the GGUF layout: byte-neutral, nb02/nb03 still address it) and broadcast against src1's
+// dims 2/3 like ggml_compute_forward_mul_mat (i02 = i12 / (ne12/ne02)). src1 may be permuted (wo_a's is):
+// the activation pack reads every column through nb11/nb12/nb13 and writes it contiguous.
 // Column dispatch: n <= 4 -> GEMV, 5..16 -> the per-column loop (bit-identical to the GEMV, which
 // is what keeps a speculative-decoding verification batch equal to n = 1 decode, #27/task 031),
 // n >= 17 -> the 4-column PP GEMM (also bit-identical to the GEMV; see the header).
@@ -58,6 +64,34 @@ static bool snb_q8_0_in_our_buffer(const ggml_tensor * t) {
 
 static bool snb_q8_0_tensor_enabled(const ggml_tensor * tensor);
 
+// Shapes the Q8_0_R4 layout covers: a 2-D weight (any row count; the last group is zero-padded), or a batched
+// 3-D/4-D weight whose 2-D slices each hold a multiple of 4 rows (task 081). The latter is what keeps a batched
+// weight byte-neutral and its slices at the GGUF byte offsets: repacking all ne01*ne02*ne03 rows in one go then
+// equals repacking every slice on its own. A batched weight with ne01 % 4 != 0 would need per-slice padding
+// (extra bytes, protocol 6a) and stays on the plain path.
+static bool snb_q8_0_shape_ok(const ggml_tensor * t) {
+    if (ggml_n_dims(t) < 2) {
+        return false;
+    }
+    return (t->ne[2] == 1 && t->ne[3] == 1) || t->ne[1] % SNB_Q8_0_ROWS == 0;
+}
+
+// The MUL_MAT activation pack holds `chunk` dst slices x ncols columns at once. Up to
+// GGML_CPU_BATCH_INVARIANT_N columns (decode, speculative verification) all slices of a batched weight are
+// packed together and the threads split (slice, row group) pairs: two barriers per op instead of two per slice.
+// PP packs one slice at a time (its row work dwarfs a barrier, and the pack would otherwise grow with
+// ncols x slices). The cap only matters for many-slice shapes; the chunk size never changes a result.
+#define SNB_Q8_0_SLICE_PACK_CAP (4u * 1024u * 1024u)
+
+static int64_t snb_q8_0_slice_chunk(int64_t k, int64_t ncols, int64_t nslices) {
+    if (ncols >= SNB_Q8_0_PP_GEMM_MIN_COLS || ncols <= 0 || nslices <= 1) {
+        return 1;
+    }
+    const size_t  per_slice = (size_t) ncols * snb_q8_0_act_col_stride(k);
+    const int64_t fit       = (int64_t) (SNB_Q8_0_SLICE_PACK_CAP / per_slice);
+    return fit < 1 ? 1 : (fit < nslices ? fit : nslices);
+}
+
 namespace {
 
 class snb_q8_0_tensor_traits;
@@ -88,14 +122,16 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
     const char * layout_name() const override { return "q8_0_r4_snb"; }
 
     int repack(ggml_tensor * t, const void * data, size_t data_size) override {
-        GGML_ASSERT(t->type == GGML_TYPE_Q8_0 && data_size == ggml_nbytes(t));
-        snb_q8_0_repack(t->ne[0], t->ne[1], data, t->data);
+        GGML_ASSERT(t->type == GGML_TYPE_Q8_0 && data_size == ggml_nbytes(t) && snb_q8_0_shape_ok(t));
+        // a batched weight's slices start on group boundaries (snb_q8_0_shape_ok), so one pass over all rows
+        // is the per-slice repack, and slice s lands at s * ne01 * nb01 (task 081)
+        snb_q8_0_repack(t->ne[0], t->ne[1] * t->ne[2] * t->ne[3], data, t->data);
         return 0;
     }
 
-    // byte-neutral (34 B per 32 weights); only a row count that is not a multiple of 4 pads the last group
+    // byte-neutral (34 B per 32 weights); only a 2-D row count that is not a multiple of 4 pads the last group
     size_t repacked_size(const ggml_tensor * t) const override {
-        const size_t size = snb_q8_0_tensor_bytes(t->ne[0], t->ne[1]);
+        const size_t size = snb_q8_0_tensor_bytes(t->ne[0], t->ne[1]) * (size_t) (t->ne[2] * t->ne[3]);
         return size > ggml_nbytes(t) ? size : ggml_nbytes(t);
     }
 
@@ -123,9 +159,20 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
             // GGML_OP_MUL_MAT_ID deliberately unsupported: Q8_0 experts stay on the plain path.
             return false;
         }
-        if (ggml_n_dims(src0) != 2) {
+        if (!snb_q8_0_shape_ok(src0)) {
             return false;
         }
+        // batched weight (task 081): slice (i02, i03) must sit where the repack put it, i.e. contiguous slices
+        if (src0->ne[2] > 1 && src0->nb[2] != (size_t) src0->ne[1] * src0->nb[1]) {
+            return false;
+        }
+        if (src0->ne[3] > 1 && src0->nb[3] != (size_t) src0->ne[2] * src0->ne[1] * src0->nb[1]) {
+            return false;
+        }
+        if (src1->ne[2] % src0->ne[2] != 0 || src1->ne[3] % src0->ne[3] != 0) {
+            return false;
+        }
+        // src1 may be permuted / non-contiguous across columns and slices (wo_a's is): the pack reads it by stride
         if (src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float)) {
             return false;
         }
@@ -136,9 +183,6 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
             return false;
         }
         if (src0->nb[0] != sizeof(block_q8_0) || src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0])) {
-            return false;
-        }
-        if (src0->ne[2] != 1 || src0->ne[3] != 1) {
             return false;
         }
         return true;
@@ -153,11 +197,12 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
         if (op->op != GGML_OP_MUL_MAT || op->src[0]->type != GGML_TYPE_Q8_0) {
             return false;
         }
-        const int64_t k     = op->src[0]->ne[0];
-        const int64_t ncols = op->src[1]->ne[1];
-        // Activation pack (Q8_0_A4) for every column, plus one quantizer scratch per thread and,
-        // for the PP GEMM (n > GGML_CPU_BATCH_INVARIANT_N), one row-tile scale scratch per thread.
-        size = (size_t) ncols * snb_q8_0_act_col_stride(k) +
+        const int64_t k       = op->src[0]->ne[0];
+        const int64_t ncols   = op->src[1]->ne[1];
+        const int64_t nslices = op->src[1]->ne[2] * op->src[1]->ne[3];
+        // Activation pack (Q8_0_A4) for every column of a chunk of dst slices, plus one quantizer scratch per
+        // thread and, for the PP GEMM (n > GGML_CPU_BATCH_INVARIANT_N), one row-tile scale scratch per thread.
+        size = (size_t) snb_q8_0_slice_chunk(k, ncols, nslices) * (size_t) ncols * snb_q8_0_act_col_stride(k) +
                (size_t) n_threads * snb_q8_0_thread_scratch_bytes(k, ncols);
         return true;
     }
@@ -177,6 +222,10 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
             GGML_ASSERT(ne0 == ne00);
             GGML_ASSERT(nb00 == sizeof(block_q8_0));
             GGML_ASSERT(nb01 == ggml_row_size(GGML_TYPE_Q8_0, ne00));
+            if (ne02 != 1 || ne03 != 1) {
+                // layout_supports_op takes GET_ROWS on 2-D weights only; the rows below ignore i02/i03
+                GGML_ABORT("[snb-q8-0] GET_ROWS on the batched repacked tensor %s is not handled", src0->name);
+            }
 
             const int64_t nr = ggml_nelements(src1);
             const int     ith = params->ith;
@@ -214,6 +263,9 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
         const int64_t ncols = ne11;   // activation columns (tokens)
 
         GGML_ASSERT(k % SNB_Q8_0_QK == 0);
+        if (nrows == 0 || ncols == 0) {
+            return true;   // every thread leaves here: no barrier is skipped by only some of them
+        }
         if (src0->view_src != nullptr && src0->view_offs != 0) {
             GGML_ABORT("[snb-q8-0] MUL_MAT on a row view of a repacked tensor (view_offs=%zu, %s) is not supported",
                        src0->view_offs, src0->name);
@@ -223,53 +275,83 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
         GGML_ASSERT(nb01 == ggml_row_size(GGML_TYPE_Q8_0, k));
         GGML_ASSERT(nb10 == sizeof(float));
         GGML_ASSERT(nb0 == sizeof(float));
+        // batched weight (task 081): contiguous slices on group boundaries (layout_supports_op), broadcast as in
+        // ggml_compute_forward_mul_mat
+        GGML_ASSERT(ne02 == 1 || (nrows % SNB_Q8_0_ROWS == 0 && nb02 == (size_t) nrows * nb01));
+        GGML_ASSERT(ne03 == 1 || (nrows % SNB_Q8_0_ROWS == 0 && nb03 == (size_t) ne02 * nrows * nb01));
+        GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
 
         // the node's replica under --numa replicate (CPU_NUMA_REPL_PACKED, task 040), else src0->data
         const uint8_t * w          = (const uint8_t *) ggml_cpu_src_data(params, src0);
         const int64_t   ngroups    = (nrows + SNB_Q8_0_ROWS - 1) / SNB_Q8_0_ROWS;
-        const int64_t   row_begin  = SNB_Q8_0_ROWS * (ngroups * ith / nth);
-        const int64_t   row_end    = SNB_Q8_0_ROWS * (ngroups * (ith + 1) / nth);
         const size_t    dst_col    = nb1 / sizeof(float);
         const size_t    act_stride = snb_q8_0_act_col_stride(k);
+        const int64_t   r2         = ne12 / ne02;
+        const int64_t   r3         = ne13 / ne03;
+        const int64_t   nslices    = ne12 * ne13;   // dst slices
+        const int64_t   chunk      = snb_q8_0_slice_chunk(k, ncols, nslices);
 
         const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
 
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-        for (int64_t i12 = 0; i12 < ne12; ++i12) {
-            const float * x   = (const float *) ((const char *) src1->data + i13 * nb13 + i12 * nb12);
-            float *       out = (float *)       ((char *)       op->data   + i13 * nb3  + i12 * nb2);
+        uint8_t * act     = (uint8_t *) params->wdata;   // chunk x ncols packed columns
+        uint8_t * scratch = act + (size_t) chunk * (size_t) ncols * act_stride +
+                            (size_t) ith * snb_q8_0_thread_scratch_bytes(k, ncols);
+        // the PP GEMM's row-tile scale scratch sits behind this thread's quantizer scratch
+        float * dscale = (float *) (scratch + snb_q8_0_act_scratch_bytes(k));
 
-            uint8_t * act     = (uint8_t *) params->wdata;
-            uint8_t * scratch = act + (size_t) ncols * act_stride +
-                                (size_t) ith * snb_q8_0_thread_scratch_bytes(k, ncols);
-            // the PP GEMM's row-tile scale scratch sits behind this thread's quantizer scratch
-            float * dscale = (float *) (scratch + snb_q8_0_act_scratch_bytes(k));
+        for (int64_t s0 = 0; s0 < nslices; s0 += chunk) {
+            const int64_t ns = nslices - s0 < chunk ? nslices - s0 : chunk;
 
-            for (int64_t c = ith; c < ncols; c += nth) {
-                snb_q8_0_pack_act(k, (const float *) ((const char *) x + c * nb11),
-                                  act + (size_t) c * act_stride, scratch, from_float);
+            // pack column c of dst slice s0 + j / ncols (any src1 strides: the permuted wo_a activation included)
+            for (int64_t j = ith; j < ns * ncols; j += nth) {
+                const int64_t s   = s0 + j / ncols;
+                const int64_t c   = j % ncols;
+                const int64_t i12 = s % ne12;
+                const int64_t i13 = s / ne12;
+                const float * x   = (const float *) ((const char *) src1->data + c * nb11 + i12 * nb12 + i13 * nb13);
+                snb_q8_0_pack_act(k, x, act + (size_t) j * act_stride, scratch, from_float);
             }
             ggml_barrier(params->threadpool);
 
-            if (ncols <= 4) {
-                snb_q8_0_gemv(k, nrows, (int) ncols, w, act, act_stride, out, dst_col,
-                              row_begin, row_end);
-            } else if (ncols < SNB_Q8_0_PP_GEMM_MIN_COLS || !snb_q8_0_gemm_enabled()) {
-                // 5..16 columns stay on the per-column path: a speculative-decoding verification
-                // batch must be bit-identical to n = 1 decode (#27/task 031, protocol item 6b). It is
-                // also the A/B switch (GGML_CPU_SNB_Q8_0_GEMM=0) for the PP GEMM on the target.
-                snb_q8_0_gemm_q8(k, nrows, ncols, w, act, act_stride, out, dst_col,
-                                 row_begin, row_end);
-            } else {
-                // PP: 4 columns per pass, the ncols % 4 tail on the per-column path above - same
-                // int8 arithmetic and the same fp32 summation order, so every column of the GEMM
-                // output is bit-identical to what that path gives it.
-                snb_q8_0_gemm_r4(k, nrows, ncols, w, act, act_stride, out, dst_col,
-                                 row_begin, row_end, dscale);
+            // this thread's share of the chunk's (slice, 4-row group) pairs; for one slice (every 2-D weight, and
+            // PP) this is the plain static split of the row groups. A row group's result does not depend on the
+            // split, so neither the split nor the chunk size changes any output bit.
+            const int64_t gbeg = ns * ngroups * ith / nth;
+            const int64_t gend = ns * ngroups * (ith + 1) / nth;
+            for (int64_t sl = gbeg / ngroups; sl < ns && sl * ngroups < gend; ++sl) {
+                const int64_t g0 = (gbeg > sl * ngroups ? gbeg : sl * ngroups) - sl * ngroups;
+                const int64_t g1 = (gend < (sl + 1) * ngroups ? gend : (sl + 1) * ngroups) - sl * ngroups;
+                if (g0 >= g1) {
+                    continue;
+                }
+                const int64_t   s         = s0 + sl;
+                const int64_t   i12       = s % ne12;
+                const int64_t   i13       = s / ne12;
+                const uint8_t * ws        = w + (i12 / r2) * nb02 + (i13 / r3) * nb03;
+                const uint8_t * a         = act + (size_t) (sl * ncols) * act_stride;
+                float *         out       = (float *) ((char *) op->data + i12 * nb2 + i13 * nb3);
+                const int64_t   row_begin = SNB_Q8_0_ROWS * g0;
+                const int64_t   row_end   = SNB_Q8_0_ROWS * g1;
+
+                if (ncols <= 4) {
+                    snb_q8_0_gemv(k, nrows, (int) ncols, ws, a, act_stride, out, dst_col,
+                                  row_begin, row_end);
+                } else if (ncols < SNB_Q8_0_PP_GEMM_MIN_COLS || !snb_q8_0_gemm_enabled()) {
+                    // 5..16 columns stay on the per-column path: a speculative-decoding verification
+                    // batch must be bit-identical to n = 1 decode (#27/task 031, protocol item 6b). It is
+                    // also the A/B switch (GGML_CPU_SNB_Q8_0_GEMM=0) for the PP GEMM on the target.
+                    snb_q8_0_gemm_q8(k, nrows, ncols, ws, a, act_stride, out, dst_col,
+                                     row_begin, row_end);
+                } else {
+                    // PP: 4 columns per pass, the ncols % 4 tail on the per-column path above - same
+                    // int8 arithmetic and the same fp32 summation order, so every column of the GEMM
+                    // output is bit-identical to what that path gives it.
+                    snb_q8_0_gemm_r4(k, nrows, ncols, ws, a, act_stride, out, dst_col,
+                                     row_begin, row_end, dscale);
+                }
             }
 
             ggml_barrier(params->threadpool);
-        }
         }
 
         return true;
@@ -314,7 +396,7 @@ class snb_q8_0_extra_buffer_type : public ggml::cpu::extra_buffer_type {
 }  // namespace
 
 static bool snb_q8_0_tensor_enabled(const ggml_tensor * tensor) {
-    if (tensor->type != GGML_TYPE_Q8_0 || ggml_n_dims(tensor) != 2) {
+    if (tensor->type != GGML_TYPE_Q8_0 || !snb_q8_0_shape_ok(tensor)) {
         return false;
     }
     // debugging aid: GGML_CPU_SNB_Q8_0_SKIP=<substring> leaves matching tensors on the plain path
@@ -343,8 +425,9 @@ static enum ggml_status ggml_backend_cpu_snb_q8_0_buffer_init_tensor(ggml_backen
 
     static const char * trace = getenv("GGML_CPU_SNB_Q8_0_TRACE");
     if (trace != nullptr) {
-        GGML_LOG_INFO("[snb-q8-0] %-40s %s ne=[%lld, %lld] bytes=%zu -> %zu %s\n", tensor->name,
+        GGML_LOG_INFO("[snb-q8-0] %-40s %s ne=[%lld, %lld, %lld, %lld] bytes=%zu -> %zu %s\n", tensor->name,
                       ggml_type_name(tensor->type), (long long) tensor->ne[0], (long long) tensor->ne[1],
+                      (long long) tensor->ne[2], (long long) tensor->ne[3],
                       ggml_nbytes(tensor), ggml_backend_buft_get_alloc_size(buffer->buft, tensor),
                       tensor->extra ? "repacked" : "plain copy");
     }
@@ -421,11 +504,11 @@ static size_t ggml_backend_cpu_snb_q8_0_buffer_type_get_alignment(ggml_backend_b
     GGML_UNUSED(buft);
 }
 
-// Q8_0_R4 is 9.0 bpw instead of 8.5 bpw (+5.9% bytes) because the block scales are fp32.
+// Q8_0_R4 is byte-neutral (8.5 bpw, fp16 block scales); only a 2-D row count that is not a multiple of 4 pads.
 static size_t ggml_backend_cpu_snb_q8_0_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     GGML_UNUSED(buft);
 
-    if (tensor->type != GGML_TYPE_Q8_0 || ggml_n_dims(tensor) != 2) {
+    if (tensor->type != GGML_TYPE_Q8_0 || !snb_q8_0_shape_ok(tensor)) {
         return ggml_nbytes(tensor);
     }
     return snb_q8_0_traits().repacked_size(tensor);

@@ -233,6 +233,30 @@ allocation per graph; a leaner PP activation layout is a follow-up.
    anything else aborts (and `supports_op` refuses it). A `view_offs`-aware `nb[1]` would need a
    different layout (row-major), which would lose the 4-row interleave.
 
+## 7a. Batched weights (task 081) [verified]
+
+DSV4.1's attention output A projection `wo_a` is a 3-D Q8_0 weight `[n_head*head_dim/o_groups, o_lora_rank, o_groups]`
+(8 slices of 4096 x 1024 on the target) multiplied with a *permuted* activation
+(`ggml_permute(reshape_3d(out, k, o_groups, n_tokens), 0, 2, 1, 3)`: column stride `nb11 = k*o_groups*4`, slice stride
+`nb12 = k*4`). The layout and kernels are unchanged; only the shape rules and the driver grew:
+
+* **Layout.** A batched weight is taken when its slices hold a multiple of 4 rows (`o_lora_rank` = 1024, tiny model 32).
+  Then every slice starts on a group boundary, so repacking all `ne01*ne02*ne03` rows in one pass *is* the per-slice
+  repack, slice s sits at `s * ne01 * nb01` exactly as in the GGUF bytes (`nb02`/`nb03` still address it) and the size is
+  unchanged: **byte-neutral** (trace: `blk.N.attn_output_a.weight ne=[128, 32, 2, 1] bytes=8704 -> 8704 repacked`).
+  `ne01 % 4 != 0` would need per-slice padding (bytes, 6a) and stays on the plain path.
+* **Broadcast** like `ggml_compute_forward_mul_mat`: dst slice `(i12, i13)` reads weight slice
+  `(i12 / (ne12/ne02), i13 / (ne13/ne03))`.
+* **Permuted src1**: the Q8_0_A4 pack already reads one contiguous k-run per column, it now takes each column at
+  `c*nb11 + i12*nb12 + i13*nb13`, so the non-contiguous activation is made contiguous by the pack the kernel needs anyway
+  (no graph change).
+* **Threads.** n <= 16 (decode, speculative verification): all slices are packed at once (cap 4 MiB) and the threads
+  split the (slice, 4-row group) pairs, two barriers per op instead of two per slice. n >= 17: one slice at a time, the
+  2-D row split. The split never changes a bit: a row group's result does not depend on who computes it.
+* **Dispatch** per slice is the 2-D one (GEMV 1..4, per-column 5..16, GEMM >= 17), so every dst slice is bit-identical
+  to the 2-D R4 path on its weight slice (`tests/test-q8-0-tg-snb.cpp` §7 checks this, also for 2/3 threads and
+  n <= 16 batch invariance) and PP reaches the #69 GEMM (`snb_q8_0_gemm_r4_group`, the same out-of-line body).
+
 ## 8. What is not verified here
 
 * **No speed measurement on the target** (D30): no SNB hardware, dev timings are not target numbers.
