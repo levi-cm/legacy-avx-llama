@@ -759,7 +759,7 @@ static enum ggml_status numa_rows_buffer_init_tensor(ggml_backend_buffer_t buffe
             }
             // task 076: the load planner charged node k with these rows; like the replicas and expert shards (#53),
             // a failed binding on a real multi-node box is a load error, not silent first-touch placement
-            if (o1 > o0 && !numa_mbind_range((char *) tensor->data + o0, o1 - o0, k) && n > 1) {
+            if (o1 > o0 && !numa_mbind_range((char *) tensor->data + o0, o1 - o0, k, o1 - o0, 's') && n > 1) {
                 return GGML_STATUS_ALLOC_FAILED;
             }
         }
