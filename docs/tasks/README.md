@@ -195,7 +195,10 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 097 | margin-audit-2 | analysis | — Sol | merged #74 |
 | 098 | kit-numa-maps | M2 | — Sol | PR #79 (rebase) |
 | 099 | gate-coverage-map | M2 | — Sol | merged #87 |
-| 100 | perf-budget-v3 | analysis | — Sol (D36 medium) | running |
+| 100 | perf-budget-v3 | analysis | — Sol (D36 medium) | merged #93 |
+| 101 | numa-local-output-head | M2 | (053, 062) — Sol | running |
+| 102 | fa-decode-shared-sparse-setup | M2 | (066, 075) — Sol | running |
+| 103 | q8_0-r4-pp-schedule | M3 | (043, 081) — Sol | running |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
