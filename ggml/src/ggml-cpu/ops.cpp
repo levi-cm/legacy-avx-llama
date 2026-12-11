@@ -9204,10 +9204,8 @@ void ggml_compute_forward_top_k(
 }
 
 // Sparse K/V set (ggml_flash_attn_ext_set_n_kv_max): only the columns of a mask row whose value is not
-// -inf can contribute to that row's output. The row is therefore scanned once per thread into a column
-// list that every query row sharing it (all heads of a decode step) then iterates, instead of every head
-// walking the whole - mostly masked - cache. The list keeps the ascending column order of a full scan, so
-// the online-softmax accumulation order and the result are unchanged.
+// -inf can contribute to that row's output. Heads that share a mask can use the same column list.
+// The list keeps the ascending column order of a full scan and preserves the online-softmax order.
 struct ggml_fa_cols {
     int32_t *    idx  = nullptr; // column list in the per-thread scratch, nullptr = scan the full range
     int32_t      cap  = 0;       // capacity of idx
@@ -9239,9 +9237,10 @@ static void ggml_flash_attn_ext_cols_scan(
     }
 }
 
-// upper bound on the column list length: 4 B per entry per thread, 65536 entries = 256 KB per thread.
-// Real sparse hints are one to two thousand entries (GLM-5.3 top-2048, DSV4.1 k_sel + window).
-static constexpr int32_t GGML_FA_COLS_MAX = 65536;
+static int32_t ggml_flash_attn_ext_cols_cap(const ggml_tensor * dst, int64_t n_kv) {
+    const int32_t hint = ggml_get_op_params_i32(dst, 4);
+    return hint > 0 && hint <= GGML_FA_COLS_MAX && hint < n_kv && n_kv <= INT32_MAX ? hint : 0;
+}
 
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
@@ -9249,7 +9248,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         int ir0, int ir1,
         int64_t ic_start, int64_t ic_end,
         float * partials, int64_t partial_stride,
-        ggml_fa_cols * cols) {
+        ggml_fa_cols * cols, bool query_major = false) {
 
     const bool write_partials = (partials != nullptr);
     const ggml_tensor * q     = dst->src[0];
@@ -9339,8 +9338,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     for (int ir = ir0; ir < ir1; ++ir) {
         // q indices
         const int iq3 = ir/(neq2*neq1);
-        const int iq2 = (ir - iq3*neq2*neq1)/neq1;
-        const int iq1 = (ir - iq3*neq2*neq1 - iq2*neq1);
+        const int64_t stream_row = ir - iq3*neq2*neq1;
+        const int iq2 = query_major ? stream_row % neq2 : stream_row / neq1;
+        const int iq1 = query_major ? stream_row / neq2 : stream_row % neq1;
 
         const uint32_t h = iq2; // head index
         const float slope = (max_bias > 0.0f) ? h < n_head_log2 ? powf(m0, h + 1) : powf(m1, 2*(h - n_head_log2) + 1) : 1.0f;
@@ -9373,12 +9373,20 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
         const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
 
-        // sparse K/V set: collect this mask row's columns once and reuse the list for every row that has
-        // the same mask row (a decode step has one row for all heads, so this is one scan per thread)
+        // Collect the mask row's columns once and reuse them across consecutive heads.
         bool cols_ok = false;
         if (cols && cols->cap > 0 && mp && !bias_row && slope != 0.0f) {
             if (cols->row != (const char *) mp || cols->ic0 != ic_start || cols->ic1 != ic_end) {
-                ggml_flash_attn_ext_cols_scan(mp, ic_start, ic_end, slope, cols);
+#if defined(__AVX__)
+                if (query_major) {
+                    // This path uses the whole mask range and has no ALiBi.
+                    cols->n = ggml_fa_pf_collect_cols(mp, ic_end, cols->idx, cols->cap);
+                    cols->full = cols->n < 0;
+                } else
+#endif
+                {
+                    ggml_flash_attn_ext_cols_scan(mp, ic_start, ic_end, slope, cols);
+                }
                 cols->row = (const char *) mp;
                 cols->ic0 = (int32_t) ic_start;
                 cols->ic1 = (int32_t) ic_end;
@@ -10473,21 +10481,32 @@ static bool ggml_compute_forward_flash_attn_ext_pf_snb(
 
     const int64_t nhb   = (rk2 + GGML_FA_PF_HMAX - 1) / GGML_FA_PF_HMAX; // head blocks per KV head
     const int64_t hblk  = (rk2 + nhb - 1) / nhb;                         // heads per block (balanced)
-    const int64_t units = neq3*neq1*nek2*nhb;
+    const int64_t units_per_row = nek2*nhb;
+    const int64_t query_rows = neq3*neq1;
+    const int64_t units = query_rows*units_per_row;
 
     const int ith = params->ith;
     const int nth = params->nth;
 
+    const int32_t cols_cap = ggml_flash_attn_ext_cols_cap(dst, nek1);
+    // Keep each query row's blocks on one thread for full rounds of the pool. Distribute
+    // the remaining rows by head block so a short tail can still use more threads.
+    const int64_t shared_rows = cols_cap > 0 && units_per_row > 1 ? query_rows/nth*nth : 0;
+    const int64_t shared_units = shared_rows*units_per_row;
+    const size_t pf_wsize = ggml_fa_pf_wsize(DK, DV);
+    float * wbuf = (float *) params->wdata + (size_t) ith*pf_wsize;
+    int32_t * cols = shared_rows > 0 ? (int32_t *) ((float *) params->wdata + nth*pf_wsize) +
+                                       (size_t) ith*(cols_cap + CACHE_LINE_SIZE_F32) : nullptr;
+
     if (debug && ith == 0) {
         static std::atomic<int> n_printed{0};
         if (n_printed.fetch_add(1) < 16) {
-            fprintf(stderr, "[fa-prefill-snb] DK=%lld DV=%lld n_q=%lld heads=%lld kv_heads=%lld n_kv=%lld h_blk=%lld v_is_k=%d units=%lld nth=%d\n",
+            fprintf(stderr, "[fa-prefill-snb] DK=%lld DV=%lld n_q=%lld heads=%lld kv_heads=%lld n_kv=%lld h_blk=%lld v_is_k=%d units=%lld nth=%d shared_rows=%lld\n",
                     (long long) DK, (long long) DV, (long long) neq1, (long long) neq2, (long long) nek2,
-                    (long long) nek1, (long long) hblk, (int) v_is_k, (long long) units, nth);
+                    (long long) nek1, (long long) hblk, (int) v_is_k, (long long) units, nth, (long long) shared_rows);
         }
     }
 
-    float * wbuf = (float *) params->wdata + (size_t) ith*ggml_fa_pf_wsize(DK, DV);
     const float * sinks_data = sinks ? (const float *) sinks->data : nullptr;
 
     // debug (task 046): main's quantized Q rows, one per head of the work unit
@@ -10501,19 +10520,14 @@ static bool ggml_compute_forward_flash_attn_ext_pf_snb(
     const ggml_from_float_t q_to_vec_dot = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
     const ggml_vec_dot_t    q8_vec_dot   = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
 
-    // cyclic split: neighbouring query rows (similar causal lengths) go to different threads
-    for (int64_t iu = ith; iu < units; iu += nth) {
-        int64_t r = iu;
-        const int64_t hb  = r % nhb;  r /= nhb;
-        const int64_t ik2 = r % nek2; r /= nek2;
-        const int64_t iq1 = r % neq1; r /= neq1;
-        const int64_t iq3 = r;
-
+    const auto run_unit = [&](int64_t iu, int64_t iq1, int64_t iq3, const uint16_t * mp, int32_t n_cols) {
+        const int64_t hb  = iu % nhb;
+        const int64_t ik2 = (iu / nhb) % nek2;
         const int64_t ik3 = iq3 / rk3;
         const int64_t h0  = ik2*rk2 + hb*hblk;
         const int64_t nh  = std::min(hblk, (ik2 + 1)*rk2 - h0);
         if (nh <= 0) {
-            continue;
+            return;
         }
 
         ggml_fa_pf_unit u;
@@ -10527,7 +10541,7 @@ static bool ggml_compute_forward_flash_attn_ext_pf_snb(
         u.v      = (const char *) ggml_cpu_src_data(params, v) + ik2*nbv2 + ik3*nbv3;
         u.v_rs   = nbv1;
         u.v_is_k = v_is_k;
-        u.mask   = (const uint16_t *) ((const char *) mask->data + iq1*mask->nb[1] + (iq3 % mask->ne[3])*mask->nb[3]);
+        u.mask   = mp;
         u.n_kv   = nek1;
         u.scale  = scale;
         u.sinks  = sinks_data ? sinks_data + h0 : nullptr;
@@ -10549,7 +10563,22 @@ static bool ggml_compute_forward_flash_attn_ext_pf_snb(
         u.kq_pert  = kq_pert;
         u.out_pert = kq_on_this_node ? out_pert : 0.0f; // same node filter as the Q8Q emulation
 
-        ggml_fa_pf_run(u, wbuf);
+        ggml_fa_pf_run(u, wbuf, n_cols >= 0 ? cols : nullptr, n_cols);
+    };
+
+    const int64_t groups = shared_rows + (units - shared_units);
+    for (int64_t group = ith; group < groups; group += nth) {
+        const bool shared = group < shared_rows;
+        const int64_t first_unit = shared ? group*units_per_row : shared_units + (group - shared_rows);
+        const int64_t group_size = shared ? units_per_row : 1;
+        const int64_t query_row = first_unit/units_per_row;
+        const int64_t iq1 = query_row % neq1;
+        const int64_t iq3 = query_row / neq1;
+        const uint16_t * mp = (const uint16_t *) ((const char *) mask->data + iq1*mask->nb[1] + (iq3 % mask->ne[3])*mask->nb[3]);
+        const int32_t n_cols = shared ? ggml_fa_pf_collect_cols(mp, nek1, cols, cols_cap) : -1;
+        for (int64_t iu = first_unit; iu < first_unit + group_size; ++iu) {
+            run_unit(iu, iq1, iq3, mp, n_cols);
+        }
     }
     free(q8q);
     return true;
@@ -10915,14 +10944,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
-    // Sparse K/V set: n_kv_max (op param 4, see ggml_flash_attn_ext_set_n_kv_max) bounds the number of
-    // finite mask entries per row. The decode path then collects a mask row's columns once per thread
-    // instead of walking the whole, mostly masked, cache for every query head. Alibi slopes scale a row
-    // per head, so the list is only used without alibi (op param 1).
-    const int32_t n_kv_max  = ggml_get_op_params_i32(dst, 4);
+    // The mask must be shareable across heads. ALiBi or indexed bias can change visibility.
+    const int32_t n_kv_max  = ggml_flash_attn_ext_cols_cap(dst, n_kv_cols);
     const float   alibi     = ggml_get_op_params_f32(dst, 1);
-    const bool    sparse_kv = !use_ref && neq1 == 1 && n_kv_max > 0 && n_kv_max <= GGML_FA_COLS_MAX &&
-                              n_kv_max < n_kv_cols && dst->src[3] != nullptr &&
+    const bool    sparse_kv = !use_ref && n_kv_max > 0 && dst->src[3] != nullptr &&
                               dst->src[3]->ne[2] == 1 && alibi == 0.0f &&
                               !ggml_flash_attn_ext_has_bias(dst);
 
@@ -10957,28 +10982,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
     } else {
 
-        // total rows in q
-        const int64_t nr = neq1*neq2*neq3;
-
-        // disable for NUMA
-        const bool disable_chunking = ggml_is_numa();
-
-        // 4x chunks per thread
-        int nth_scaled = nth * 4;
-        int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
-        int64_t nchunk     = (nr + chunk_size - 1) / chunk_size;
-
-        if (nth == 1 || nchunk < nth || disable_chunking) {
-            nchunk = nth;
-        }
-
         if (ith == 0) {
             ggml_threadpool_chunk_set(params->threadpool, nth);
         }
 
         ggml_barrier(params->threadpool);
-
-        const int64_t dr = (nr + nchunk - 1) / nchunk;
 
 #if defined(__AVX__)
         // Q8_0 K/V: process all query heads that share a K/V row together (heads as columns)
@@ -11006,9 +11014,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                                 (long long) n_kv_cols, (long long) n_chunks, (long long) chunk_rows);
                     }
                     ggml_compute_forward_flash_attn_ext_q8_0_hc(params, dst, h_blk, n_chunks, chunk_rows,
-                            sparse_kv ? n_kv_max : 0);
+                            sparse_kv && neq1 == 1 ? n_kv_max : 0);
                     ggml_barrier(params->threadpool);
-                    ggml_fa_q8_0_hc_reduce(params, dst, h_blk, n_chunks, sparse_kv ? n_kv_max : 0);
+                    ggml_fa_q8_0_hc_reduce(params, dst, h_blk, n_chunks, sparse_kv && neq1 == 1 ? n_kv_max : 0);
                     return;
                 }
             }
@@ -11029,26 +11037,40 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 #endif
         use_tiled &= (DV % f32_epr == 0);
 #endif
+        // For sparse prefill on the per-row path, schedule all heads of one query together
+        // so the thread can reuse its mask list, including across different KV heads.
+        const bool query_major = sparse_kv && !use_tiled && neq1 >= GGML_FA_PF_MIN_Q &&
+                                 neq2 > 1 && neq1*neq3 >= nth;
+        const int64_t work_heads = query_major ? neq2 : 1;
+        const int64_t nr = neq1*neq2*neq3 / work_heads;
+        const int nth_scaled = nth * 4;
+        const int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
+        int64_t nchunk = (nr + chunk_size - 1) / chunk_size;
+        if (nth == 1 || nchunk < nth || ggml_is_numa()) {
+            nchunk = nth;
+        }
+        const int64_t dr = (nr + nchunk - 1) / nchunk;
         int current_chunk = ith;
 
         // sparse K/V set: one int32 column list per thread, placed after the partials and the per-thread
         // scratch (GGML_OP_FLASH_ATTN_EXT in ggml-cpu.c sizes it). Kept across chunks so that a thread
         // scans a mask row once, not once per chunk.
         ggml_fa_cols cols;
-        if (sparse_kv && !use_tiled) {
+        if (sparse_kv && (neq1 == 1 || query_major)) {
             cols.idx = (int32_t *) ((float *) params->wdata + nth*(DK + 2*DV + CACHE_LINE_SIZE_F32) + neq2*nth*(2 + DV)) + ith*n_kv_max;
             cols.cap = n_kv_max;
         }
 
         while (current_chunk < nchunk) {
-            const int64_t ir0 = dr * current_chunk;
-            const int64_t ir1 = MIN(ir0 + dr, nr);
+            const int64_t first_row = dr * current_chunk;
+            const int64_t ir0 = first_row*work_heads;
+            const int64_t ir1 = MIN(first_row + dr, nr)*work_heads;
 
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
             } else {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0,
-                    cols.idx ? &cols : nullptr);
+                    cols.idx ? &cols : nullptr, query_major);
             }
 
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
