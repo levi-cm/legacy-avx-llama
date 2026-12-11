@@ -97,7 +97,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 028 | tiny-ops-round2 | B | (017) | merged #20 |
 | 029 | kit-e2e-qemu | B | (011, 001, 007) | open |
 | 030 | mxfp4-pp-gemm | M3 | (008) | merged #21 |
-| 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | open |
+| 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | merged #27 |
 | 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | open |
 | 033 | autotune-apply | M1 | (006, 015, 009) | open |
 | 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
