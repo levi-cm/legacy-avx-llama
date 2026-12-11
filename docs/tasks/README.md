@@ -48,7 +48,8 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
    cmake, `qemu-x86_64` (always `-cpu SandyBridge`; without it QEMU runs AVX2 fine). Its own CPU has no
    AVX, so AVX binaries run **only** under qemu there. Rules: `nice -n 19`, `-j2`, work only in
    `~/lavx-scratch/<task-id>/`, delete it when done, leave nothing running.
-9. **Git/PR.** Commit in small logical commits with clear messages. Push your branch to `origin` (credentials: the repo-local gh helper, account levi-cm) and open a PR
+9. **Git/PR.** Commit in small logical commits with clear messages. Never run interactive git (an editor blocks your lane
+   forever): always `git commit -m ...`, `git merge --no-edit`, `GIT_EDITOR=true git rebase --continue`. Push your branch to `origin` (credentials: the repo-local gh helper, account levi-cm) and open a PR
    against `main` with `gh pr create`. **Do not merge.** The orchestrator runs the gate, reviews and merges.
    Never push to any other remote, never change repo visibility.
 10. **PR body = report.** Sections: Summary · Files · Commands run (exact, with trimmed output and exit
@@ -90,7 +91,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 |---|---|---|---|---|
 | 001 | gate-scripts | A | – | merged #14 |
 | 002 | costmodel | A | – | merged #2 |
-| 003 | tiny-models-kld | A | – | open (tiny models already in `.dev/models/tiny/`) |
+| 003 | tiny-models-kld | A | – | merged #37 |
 | 004 | fp16-free-audit | A | – | merged #6 |
 | 005 | engram-mxfp8 | A | – | merged #7 |
 | 006 | topology-autotune-skeleton | A | – | merged #1 |
