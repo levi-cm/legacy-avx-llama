@@ -220,22 +220,37 @@ bool llama_numa_plan_compute(
         llama_numa_plan &                             out,
         std::string &                                 err);
 
-// Design B load-time policy: dense weights replicated, expert rows sharded, lookup/head single-copy.
+// Design B load-time policy (tasks 067 + 076): dense weights replicated, routed expert rows sharded
+// (CPU_NUMA_SHARD), the Engram/PLE table row-split by node with node-local fetch (CPU_NUMA_ROWS),
+// token embeddings / output head single-copy interleaved. KV caches: one full copy per node
+// (CPU_NUMA_KV), reserved per node by the caller of llama_numa_load_check.
 llama_numa_placement llama_numa_load_preference(const char * name, const int64_t ne[4]);
+
+// Tensor classes of the load plan (rows of the dry-run summary).
+enum llama_numa_load_class {
+    LLAMA_NUMA_LOAD_DENSE   = 0, // replicated per node
+    LLAMA_NUMA_LOAD_EXPERTS = 1, // routed expert rows sharded per node
+    LLAMA_NUMA_LOAD_ENGRAM  = 2, // Engram/PLE table, row range per node
+    LLAMA_NUMA_LOAD_LOOKUP  = 3, // token embeddings / output head, single-copy interleaved
+    LLAMA_NUMA_LOAD_CLASS_COUNT,
+};
+llama_numa_load_class llama_numa_load_class_of(const char * name, const int64_t ne[4]);
+const char * llama_numa_load_class_name(llama_numa_load_class cls);
 
 // The loader supplies the actual allocation sizes after its compatibility probes. In contrast to
 // the hypothetical planner, there is no fallback to placements the executor cannot implement.
 struct llama_numa_load_item {
     std::string name;
-    llama_numa_placement placement;
+    llama_numa_placement placement; // what the chosen buffer type does
     std::vector<uint64_t> node_bytes;
-    llama_numa_placement preferred = LLAMA_NUMA_PLACE_REPLICATE;
+    llama_numa_load_class cls = LLAMA_NUMA_LOAD_DENSE;
 };
 struct llama_numa_load_budget {
     std::vector<uint64_t> budget;
     std::vector<uint64_t> used;
     std::vector<std::vector<uint64_t>> by_placement;
-    std::vector<std::vector<uint64_t>> by_class; // indexed by the preferred design-B placement
+    std::vector<std::vector<uint64_t>> by_class; // indexed by llama_numa_load_class
+    uint64_t kv_per_node = 0;                    // KV reserve held on every node (one replica each)
     bool feasible = false;
 };
 llama_numa_load_budget llama_numa_load_check(

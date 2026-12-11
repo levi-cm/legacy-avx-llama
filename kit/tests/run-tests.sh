@@ -171,6 +171,12 @@ if grep -qE "^\[dry-run\] env GGML_CPU_PROFILE=1 .* $PFX .*/llama-cli .*--numa (
 else
     bad "per-op profile runs do not go through the prefix"
 fi
+if grep -qE "^\[dry-run\] timeout -k 30 300 $PFX .*/llama-cli .*--numa replicate" \
+        "$TMP/dryrun-prefix.log"; then
+    ok "NUMA self-check runs through the prefix (task 056)"
+else
+    bad "NUMA self-check does not run through the prefix"
+fi
 if grep -qE '^LLAMA_API_KEY=[0-9a-f]{16,}' "$TMP/dryrun-prefix.log"; then
     bad "prefixed dry run printed an API key"
 else
@@ -251,6 +257,28 @@ if KIT_SERVER_ENV=$TMP/serve.env bash "$KIT/serve.sh" >"$TMP/serve-argv.log" 2>&
     fi
 else
     bad "serve.sh with a valid config exited non-zero"
+fi
+
+echo "== serve.sh without a key (task 078, D27) =="
+# an empty key must stop serve.sh before llama-server starts; an inherited LLAMA_ARG_NO_API_KEY
+# or LLAMA_API_KEY from the caller's shell must not change that
+sed 's/^LLAMA_API_KEY=.*/LLAMA_API_KEY=/' "$TMP/serve.env" >"$TMP/serve-nokey.env"
+if KIT_SERVER_ENV=$TMP/serve-nokey.env LLAMA_ARG_NO_API_KEY=1 \
+        bash "$KIT/serve.sh" >"$TMP/serve-nokey.log" 2>&1; then
+    bad "serve.sh started without an API key"
+else
+    if grep -q 'ENV_LLAMA_API_KEY' "$TMP/serve-nokey.log"; then
+        bad "serve.sh ran llama-server without an API key"
+    elif grep -q 'LLAMA_API_KEY is empty' "$TMP/serve-nokey.log"; then
+        ok "serve.sh refuses an empty API key before starting llama-server"
+    else
+        bad "serve.sh without a key: unclear error"
+    fi
+fi
+if grep -q -e '--no-api-key' -e '0\.0\.0\.0' "$TMP/serve-argv.log"; then
+    bad "serve.sh passes --no-api-key or a wildcard bind"
+else
+    ok "serve.sh passes no --no-api-key and no wildcard bind"
 fi
 
 echo "== shellcheck (optional) =="

@@ -147,8 +147,8 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 049 | prefix-cache | B | (039) | merged #38 |
 | 050 | dsv41-drift | M1 check | — Opus | merged #43 |
 | 051 | expert-prefetch | M2 | (029) — Opus | merged #40 (no code) |
-| 055 | kv-placement | M2 | (018, 029, 041) — Opus | PR #57 → reconciled in 076 |
-| 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | open |
+| 055 | kv-placement | M2 | (018, 029, 041) — Opus | landed via #62 |
+| 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | merged #63 |
 | 058 | upstream-scan | B | — Opus | merged #41 |
 | 059 | mhc-mix-fusion | M2 | (050, 013/020) — Codex | merged #47 |
 | 060 | r4-numa-opt-in | M2 | (040 #42, 025, 033, 045) — Codex | merged #49 |
@@ -167,9 +167,9 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 073 | perf-budget-v2 | analysis | (064, all merged) — Codex | merged #56 |
 | 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | open |
 | 075 | mmid-edge-review | review | (008…060, 034) — Codex | merged #59 |
-| 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | open |
+| 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | merged #62 |
 | 077 | graph-reference-review | review | (all graph/fusion work) — Opus | open |
-| 078 | server-lan-review | review | (011, 013, 036, 042) — Opus | open |
+| 078 | server-lan-review | review | (011, 013, 036, 042) — Opus | merged #64 |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.

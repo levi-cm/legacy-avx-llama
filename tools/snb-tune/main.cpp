@@ -595,6 +595,22 @@ int main(int argc, char ** argv) {
     snbtune::KernelKnobs knobs;
     (void) snbtune::probe_kernel_knobs(knobs, sysfs_root, warnings);
 
+    // task 056: a restricted affinity (taskset, numactl -C/-N, cgroup cpuset) makes every pin to the other
+    // CPUs fail; those threads then float and the per-node numbers in the profile are not per node
+    if (opt.sysfs_root.empty()) {
+        std::vector<int> all;
+        for (const snbtune::CpuInfo & c : topo.cpus) {
+            all.push_back(c.id);
+        }
+        const std::vector<int> outside = snbtune::platform::cpus_outside_affinity(all);
+        if (!outside.empty()) {
+            warnings.push_back("NUMA-CHECK WARN tune affinity: " + std::to_string(outside.size()) + " of " +
+                               std::to_string(all.size()) + " CPUs are outside this process's affinity (taskset/numactl/"
+                               "cgroup, first: cpu " + std::to_string(outside.front()) + "): pins to them fail and the "
+                               "per-node measurements are unreliable - run llama-snb-tune without CPU restrictions");
+        }
+    }
+
     const int logical = std::max(1, static_cast<int>(topo.cpus.size()));
     snbtune::BenchParams params;
     params.seed = opt.seed;
@@ -729,6 +745,12 @@ int main(int argc, char ** argv) {
         if (tuning.present && !tuning.tg.complete) {
             warnings.push_back("TG sweep was cut short by the time budget; the decision may be partial");
         }
+    }
+
+    if (snbtune::platform::pin_failures() > 0) {
+        warnings.push_back("NUMA-CHECK FAIL tune pin: " + std::to_string(snbtune::platform::pin_failures()) +
+                           " thread pin(s) were refused by the OS: those measurements ran on unpinned threads "
+                           "(wrong CPU/node), the profile's per-node numbers are unreliable");
     }
 
     const double total_seconds = snbtune::platform::now_seconds() - t_start;

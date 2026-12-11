@@ -1656,6 +1656,86 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
 
 
 # --------------------------------------------------------------------------------------
+# task 055: NUMA placement of the KV cache and the single-copy tables
+# --------------------------------------------------------------------------------------
+
+KV_PLACEMENTS = ("x1", "interleave", "replicate", "kv_range")
+
+
+def kv_placement(cost: Cost, target: dict, base_ms: float, skew: float = 1.0) -> list[dict]:
+    """Per-token time of the KV/indexer reads + writes under each placement, and TG t/s when it replaces the
+    balanced-local KV term that the TG models (v1 `expert_rows`, v2 `rows`) assume.
+
+    x1         : the whole cache on one node (first touch by the thread that clears/loads it, today's default)
+    interleave : pages interleaved over the nodes (`numactl --interleave=all`)
+    replicate  : one copy per node (task 055 CPU_NUMA_KV): every read local, every write x N
+    kv_range   : positions split by node, a node's threads read only its range (needs the FA/indexer split to
+                 follow node ranges; sparse selections are unbalanced: `skew` = busiest node's share x N of the
+                 selected rows, 1 = perfectly balanced, N = all selected rows on one node)
+    base_ms    : the TG step time (ms) of the model that already counts the KV as balanced and local
+    """
+    N = int(target["machine"]["nodes"])
+    bw = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9
+    src = float(target["remote"]["bw_all_cores_serving_one_node_gbps"]) * 1e9
+    hop = float(target["remote"]["bw_8thread_one_hop_gbps"]) * 1e9
+    K = cost.totals["kv_bytes"]                         # KV + indexer bytes read per token
+    W = cost.kv["store_bytes_per_token"]                # bytes written per token (all layers)
+    cache = cost.kv["cache_bytes_at_ctx"]
+    t_local = K / N / bw                                # what the TG models assume
+    rows = []
+    for pl in KV_PLACEMENTS:
+        if pl == "x1":
+            t = max(K / bw, K * (N - 1) / N / src)      # one node's DRAM / its links serve every reader
+            ram = cache
+            note = "all reads from one node: its DRAM and its serving links are the bottleneck"
+        elif pl == "interleave":
+            remote_per_reader = K / N * (N - 1) / N      # a node's threads read (N-1)/N of their share remotely
+            t = max(K / N / bw, remote_per_reader / hop, K / N * (N - 1) / N / src)
+            ram = cache
+            note = "1/N local; remote share limited by 8-thread one-hop reads"
+        elif pl == "replicate":
+            t = t_local + W * (N - 1) / hop             # remote writes of the other copies, by the writing thread
+            ram = cache * N
+            note = f"all reads local; writes x{N} ({W * (N - 1) / 1e3:.1f} KB/token remote)"
+        else:
+            # the indexer scan reads every position (balanced by construction), the selected rows follow `skew`
+            idx = cost.kv["index_read_bytes"] if cost.path == "sparse" else 0.0
+            t = (idx / N + (K - idx) / N * skew) / bw
+            ram = cache
+            note = (f"reads local, busiest node {skew:.2f}x the mean (sparse selections follow recency); "
+                    "needs a node-aware FA/indexer split, not bit-identical (partials merged per node)")
+        ms = base_ms - t_local * 1e3 + t * 1e3
+        rows.append({"placement": pl, "kv_ms": t * 1e3, "tg_ms": ms, "tps": 1e3 / ms,
+                     # busiest node: x1 holds the whole cache on one node, replicate a full copy on every node
+                     "ram_per_node": cache if pl in ("x1", "replicate") else cache / N,
+                     "ram_total": ram, "note": note})
+    return rows
+
+
+def render_kv_placement(target: dict, ctxs=(8192, 131072), paths=("sparse", "dense")) -> str:
+    """docs/research/kv-placement.md tables: DSV4.1 d26 and GLM-5.3 q4k, ctx 8K / 128K, sparse and dense path."""
+    sync, comp = load_sync(), load_compute()
+    out = ["| model | ctx | KV path | KV+index read/token | cache | placement | KV ms/token | TG t/s | KV RAM/node | note |",
+           "|---|---:|---|---:|---:|---|---:|---:|---:|---|"]
+    N = int(target["machine"]["nodes"])
+    for key, preset in (("dsv41", "d26"), ("glm53", "q4k")):
+        model = load_model(key, None)
+        profile = build_profile(model, preset, {}, None, None)
+        for ctx in ctxs:
+            for path in paths:
+                cost = compute_cost(model, profile, ctx, path)
+                sb = sync_budget(sync, target, model, mode="hier")
+                cp = compute_profile(cost, target, comp, "lut")
+                base = tg_placement_v2(cost, target, sb, cp, replicas=1, policy="rows", samples=20_000, seed=1)
+                skew = float(N)   # worst case for kv_range: every selected row on the newest node
+                for r in kv_placement(cost, target, base["total_ms"], skew=skew if path == "sparse" else 1.0):
+                    out.append(f"| {key} {preset} | {ctx // 1024}K | {path} | {cost.totals['kv_bytes'] / 1e6:,.1f} MB "
+                               f"| {cost.kv['cache_bytes_at_ctx'] / 1e9:.2f} GB | {r['placement']} | {r['kv_ms']:.2f} "
+                               f"| {r['tps']:.2f} | {r['ram_per_node'] / 1e9:.2f} GB | {r['note']} |")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------------------
 # v2 configs: sync budget (item 2) and per-type compute cost (item 3)
 # --------------------------------------------------------------------------------------
 
@@ -4382,6 +4462,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="task 039: long-prompt prefill model (ms per prompt token per component, levers) "
                          "for a prompt of N tokens; 'all' = 8K,32K,128K,256K")
     ap.add_argument("--ubatch", type=int, default=None, help="ubatch for --prefill (default prefill.json)")
+    ap.add_argument("--kv-placement", action="store_true",
+                    help="task 055: KV cache placement table (x1 / interleave / replicate / kv_range) for DSV4.1 "
+                         "d26 and GLM-5.3 q4k at 8K and 128K, sparse and dense KV path, and exit")
     ap.add_argument("--scenarios", action="store_true",
                     help="print the task-021 item-4 scenario grid (scenarios.json) and exit")
     ap.add_argument("--spec", metavar="D,A",
@@ -4421,6 +4504,9 @@ def main(argv: list[str] | None = None) -> int:
                         "levers": m1_levers(model,preset,target),
                         "workloads_all_local": m1_workloads(key,preset,target)}
         print(json.dumps(out, indent=2))
+        return 0
+    if args.kv_placement:
+        print(render_kv_placement(load_target()))
         return 0
     if args.scenarios:
         target = load_target()
