@@ -309,6 +309,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 060 r4-shard-opt-in | – | – | spec; starts after 040 |
 | 061 tbo-subset-trim (Codex) | codex | – | starting |
 | 062 mla-kshift (Codex) | codex | – | starting |
+| 063 router-topk-fusion (Codex) | codex | – | starting |
+| 064 perf-budget-audit (Codex) | codex | – | starting |
+| 065 kernel-margin-audit (Codex) | codex | – | starting |
+| 066 rmsnorm-quant-fusion (Codex) | codex | – | starting |
+| 067 numa-plan-at-load | – | – | spec; starts after #42 |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
