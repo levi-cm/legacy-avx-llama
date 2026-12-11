@@ -58,7 +58,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 
 | # | slug | wave | depends on | status |
 |---|---|---|---|---|
-| 001 | gate-scripts | A | – | open |
+| 001 | gate-scripts | A | – | merged #14 |
 | 002 | costmodel | A | – | merged #2 |
 | 003 | tiny-models-kld | A | – | open (tiny models already in `.dev/models/tiny/`) |
 | 004 | fp16-free-audit | A | – | merged #6 |
@@ -74,9 +74,9 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 014 | bf16-snb-paths | B | – | merged #9 |
 | 015 | numa-exec | B | (010 plan) — Opus lane | open |
 | 016 | indexer-fused | B | (012 findings) | open |
-| 017 | avx1-tiny-ops | B | (012 findings) | open |
+| 017 | avx1-tiny-ops | B | (012 findings) | merged #13 |
 | 018 | src1-pack-reuse | B | (012 findings) | open |
-| 019 | avx1-src1-quantizers | B | (012 findings) | open |
+| 019 | avx1-src1-quantizers | B | (012 findings) | merged #15 |
 | 020 | q8_0-tg-kernel | B | (008 repack framework; coordinate) | open |
 | 021 | costmodel-v2 | B | (002, 012, 004) | merged #10 |
 | 022 | fused-moe-gate-up | B/M2 | (008) — Opus lane | open |
@@ -84,6 +84,9 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 024 | numa-planner-v2 | B | (010, 021) | open |
 | 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | open |
 | 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | open |
+| 027 | scan-object-attribution | B | (001) | open |
+| 028 | tiny-ops-round2 | B | (017) | open |
+| 029 | kit-e2e-qemu | B | (011, 001, 007) | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
