@@ -1679,7 +1679,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format(
             ex == LLAMA_EXAMPLE_COMPLETION
                 ? "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)"
-                : "number of tokens to predict (default: %d, -1 = infinity)",
+                : ex == LLAMA_EXAMPLE_SERVER
+                    ? "number of tokens to predict (default: %d, -1 = infinity); a hard cap: a request's max_tokens / n_predict can only lower it"
+                    : "number of tokens to predict (default: %d, -1 = infinity)",
             params.n_predict),
         [](common_params & params, int value) {
             params.n_predict = value;
@@ -3746,6 +3748,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.endpoint_props = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_PROPS"));
+    add_opt(common_arg(
+        {"--n-probs-max"}, "N",
+        string_format("largest n_probs / logprobs / top_logprobs a request gets; a larger value is clamped to N (default: %d)", params.n_probs_max),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--n-probs-max must be >= 0");
+            }
+            params.n_probs_max = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_N_PROBS_MAX"));
     add_opt(common_arg(
         {"--slots"},
         {"--no-slots"},
