@@ -21,8 +21,11 @@ Cases (each starts its own llama-server on 127.0.0.1, <= 2 threads, tiny model o
 How the output is compared. Every case compares the generated token ids with a *shape-matched*
 reference: a fresh server of the same build that prefills the same prompt with the same -b/-ub.
 
-  ctx checkpoints off (`-ctxcp 0`): no reference, token-identical required. This is the losslessness
-  proof for the reuse itself - only a prefix whose KV rows are bit-exact can produce the same logits.
+  ctx checkpoints off (`-ctxcp 0`): token-identical required. This is the losslessness
+  check for the reuse itself (token equality alone does not prove logit equality).
+  For cache-reuse, use --batch 8 --ubatch 8 to make the 8-token shared head, the moved chunk,
+  and suffix align to ubatch boundaries in both the fresh and resumed runs. --shift-logprob-tol
+  checks the top-k logprobs for every generated token; --n-probs 4096 requests the tiny vocabulary.
 
   after-gen keeps the default checkpoints (a checkpoint is the only way to reuse past generated
   tokens). With checkpoints on, the server splits the last 4+n_ubatch and the last 4 prompt tokens
@@ -87,14 +90,19 @@ class Server:
             "-t", str(self.args.threads),
             "-tb", str(self.args.threads),
             "--no-warmup",
-        ] + self.extra
+        ] + (["-ctk", self.args.ctk] if self.args.ctk else []) + (
+            ["-ctv", self.args.ctv] if self.args.ctv else []) + self.extra
 
     def start(self):
         env = dict(os.environ)
         env.setdefault("LLAMA_LOG_COLORS", "0")
         self._log = open(self.log_path, "w", encoding="utf-8", errors="replace")
         self.proc = subprocess.Popen(self.argv(), stdout=self._log, stderr=subprocess.STDOUT, env=env)
-        self.wait_ready()
+        try:
+            self.wait_ready()
+        except BaseException:
+            self.stop()
+            raise
         return self
 
     def wait_ready(self, timeout=300.0):
@@ -174,14 +182,13 @@ class Server:
         }
         if n_probs:
             body["n_probs"] = n_probs
+            body["post_sampling_probs"] = False
         if extra:
             body.update(extra)
         res = self.post("/completion", body)
         probs = res.get("completion_probabilities", [])
-        first_top = []
-        if probs and n_probs:
-            first_top = [(int(q["id"]), float(q.get("logprob", q.get("prob", 0.0))))
-                         for q in probs[0].get("top_logprobs", [])]
+        all_top = [[(int(q["id"]), float(q["logprob"]))
+                    for q in step.get("top_logprobs", [])] for step in probs] if n_probs else []
         return {
             "tokens": [int(t) for t in res.get("tokens", [])],
             "prompt_n": int(res["timings"]["prompt_n"]),
@@ -189,7 +196,8 @@ class Server:
             "predicted_n": int(res["timings"]["predicted_n"]),
             "truncated": bool(res.get("truncated", False)),
             "id_slot": int(res.get("id_slot", -1)),
-            "first_top": first_top,
+            "first_top": all_top[0] if all_top else [],
+            "all_top": all_top,
         }
 
 
@@ -323,13 +331,13 @@ def case_cache_reuse(r):
     p1 = head + old_mid + tail
     p2 = head + tail + suffix
     flags = r.flags(["--cache-reuse", str(a.cache_reuse)])
-    ref = r.reference(p2, a.n_predict, "cache-reuse", flags)
+    ref = r.reference(p2, a.n_predict, "cache-reuse", flags, n_probs=a.n_probs)
 
     with r.server("cache-reuse", flags) as srv:
         # pin the slot: the shifted chunk is far below --slot-prompt-similarity, so without the pin the
         # task would land on an empty slot and never reach the K-shift
         srv.complete(p1, 0, extra={"id_slot": 0})
-        res = srv.complete(p2, a.n_predict, extra={"n_cache_reuse": a.cache_reuse, "id_slot": 0})
+        res = srv.complete(p2, a.n_predict, extra={"n_cache_reuse": a.cache_reuse, "id_slot": 0}, n_probs=a.n_probs)
         log = srv.log_text()
 
     refused = "cache reuse is not supported" in log or "cache_reuse is not supported" in log
@@ -337,7 +345,8 @@ def case_cache_reuse(r):
     # the common prefix is `head`; `tail` (>= cache_reuse tokens) sits 32 positions later in the cache
     # and has to be shifted by -32 to be reused
     if refused:
-        ok = matched  # nothing claimed, full re-prefill, output must be the fresh one
+        # Only the unchanged head may be reused; no moved token is valid.
+        ok = matched and res["cache_n"] <= len(head) and res["prompt_n"] == len(p2) - res["cache_n"]
         kind = "K-shift refused (logged)"
     else:
         ok = matched and res["cache_n"] > len(head)
@@ -345,6 +354,30 @@ def case_cache_reuse(r):
     detail = "%s, cache_n=%d prompt_n=%d, tokens %s" % (
         kind, res["cache_n"], res["prompt_n"],
         "== fresh" if matched else "DIFFER from fresh at %d" % first_diff(res["tokens"], ref["tokens"]))
+    # Compare logprobs by token ID, not by rank. Report all generation steps;
+    # the common-ID error alone is not sufficient if the top-k sets differ.
+    ref_top, got_top = ref["all_top"], res["all_top"]
+    # The HTTP API can omit the probability record of a token whose bytes
+    # are buffered for UTF-8 (the token ID is still returned). Require equal
+    # coverage and compare every exposed probability record; report coverage.
+    same_top = bool(ref_top) and len(ref_top) == len(got_top)
+    errors = []
+    first_delta = float("inf")
+    for step, (expected, actual) in enumerate(zip(ref_top, got_top)):
+        expected, actual = dict(expected), dict(actual)
+        same_top &= bool(expected) and expected.keys() == actual.keys()
+        step_errors = [abs(expected[i] - actual[i]) for i in expected.keys() & actual.keys()]
+        if step == 0:
+            first_delta = max(step_errors, default=float("inf"))
+        errors.extend(step_errors)
+    max_delta = max(errors, default=float("inf"))
+    detail += ", prob steps=%d/%d (fresh %d/%d), top-k IDs %s, first/max common logprob delta=%.6g/%.6g" % (
+        len(got_top), res["predicted_n"], len(ref_top), ref["predicted_n"],
+        "match" if same_top else "differ", first_delta, max_delta)
+    if a.shift_logprob_tol is not None:
+        ok &= same_top and res["predicted_n"] == ref["predicted_n"] and max_delta <= a.shift_logprob_tol
+    if a.expect_cache_reuse != "auto":
+        ok &= refused == (a.expect_cache_reuse == "refused")
     r.add("cache-reuse", ok, detail)
 
 
@@ -421,7 +454,9 @@ def main():
     ap.add_argument("--model", required=True, help="tiny same-arch GGUF (deepseek41 or glm-dsa)")
     ap.add_argument("--cases", default=",".join(CASES), help="comma-separated case list (default: all)")
     ap.add_argument("--port", type=int, default=18931, help="first loopback port to try")
-    ap.add_argument("--threads", type=int, default=2, help="server threads (D29: <= 2)")
+    ap.add_argument("--threads", type=int, choices=[1, 2], default=2, help="server threads (D29: <= 2)")
+    ap.add_argument("--ctk", help="explicit K-cache type (e.g. f32, f16, q8_0)")
+    ap.add_argument("--ctv", help="explicit V-cache type (e.g. f32, f16, q8_0)")
     ap.add_argument("--ctx", type=int, default=1024, help="context; the shared tiny models train at 512")
     ap.add_argument("--batch", type=int, default=64, help="n_batch")
     ap.add_argument("--ubatch", type=int, default=32, help="n_ubatch")
@@ -429,6 +464,9 @@ def main():
     ap.add_argument("--suffix-len", type=int, default=64)
     ap.add_argument("--n-predict", type=int, default=8)
     ap.add_argument("--cache-reuse", type=int, default=8, help="--cache-reuse chunk size (tokens)")
+    ap.add_argument("--expect-cache-reuse", choices=["auto", "refused", "used"], default="auto",
+                    help="require a particular cache-reuse outcome (task 062 regression)")
+    ap.add_argument("--shift-logprob-tol", type=float, help="also require all top-k IDs and logprobs to match within this tolerance in cache-reuse")
     ap.add_argument("--cache-ram", type=int, default=256, help="--cache-ram MiB")
     ap.add_argument("--ctx-checkpoints", type=int, default=32, help="checkpoints for the after-gen case")
     ap.add_argument("--logprob-tol", type=float, default=0.2, help="top-k logprob tolerance (nats) for after-gen")
