@@ -4390,7 +4390,7 @@ static void ggml_compute_forward_rms_norm_f32(
     };
     const bool can_split = n_packs > 0 &&
         (!keep_f32 || (!overlaps(dst, src0) && (!src1 || !overlaps(dst, src1))));
-    const int teams = can_split ? (int) std::min<int64_t>(nth, ne01) : nth;
+    const int teams = can_split ? (int) std::min<int64_t>(nth, std::max<int64_t>(1, ne01)) : nth;
     const int team = ith % teams;
     const int rank = ith / teams;
     const int workers = std::min(4, (nth - team + teams - 1) / teams);

@@ -3928,11 +3928,15 @@ struct ggml_cplan ggml_graph_plan(
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 static bool ggml_cpu_disable_moe_fusion = false;  // GGML_CPU_DISABLE_MOE_FUSION=1: only the MoE gate+up+GLU fusion (task 022)
 
+static int ggml_cpu_try_norm_pack(struct ggml_compute_params * params,
+        const struct ggml_cgraph * graph, int node_n, bool enabled, bool * force_consumer);
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
-        const struct ggml_compute_params * params,
-        const struct ggml_cplan * cplan) {
+        struct ggml_compute_params * params,
+        const struct ggml_cplan * cplan,
+        bool norm_pack, bool * norm_packed, bool * force_consumer) {
 
     if (ggml_cpu_disable_fusion || cplan->use_ref) {
         return 0;
@@ -3959,6 +3963,14 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     if (node->op == GGML_OP_RMS_NORM) {
+        // Prefer specialized multi-op fusions above this point; then try producing
+        // packs in the RMS_NORM(+MUL) node, including the single-norm case.
+        const int packed = ggml_cpu_try_norm_pack(params, cgraph, node_n, norm_pack, force_consumer);
+        if (packed >= 0) {
+            *norm_packed = true;
+            return packed;
+        }
+
         // RMS_NORM + MUL fusion
         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
         if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
@@ -3983,7 +3995,7 @@ static int ggml_cpu_try_fuse_ops(
 // Plan packs for the norm kernel, then compute the norm directly into them. All workers
 // select the same slots, and the normal graph barrier publishes the complete packs.
 static int ggml_cpu_try_norm_pack(struct ggml_compute_params * params,
-        const struct ggml_cgraph * graph, int node_n, bool enabled) {
+        const struct ggml_cgraph * graph, int node_n, bool enabled, bool * force_consumer) {
     struct ggml_tensor * norm = graph->nodes[node_n];
     if (!enabled || norm->op != GGML_OP_RMS_NORM || params->src1_pack == NULL ||
         params->use_ref || norm->src[0]->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32) {
@@ -4097,6 +4109,9 @@ static int ggml_cpu_try_norm_pack(struct ggml_compute_params * params,
         g_src1_pack_stats.norm_packs += produced;
         g_src1_pack_stats.norm_f32_elided += !keep_f32;
     }
+    // A next-node pack-only consumer must take its ordinary matmul path, not a
+    // different graph fusion that might read the omitted F32 tensor directly.
+    *force_consumer = !keep_f32;
     ggml_compute_forward_rms_norm_packed(params, norm, skipped ? out : NULL, packs, produced, keep_f32);
     return skipped;
 }
@@ -4121,6 +4136,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     // profiler was enabled with GGML_CPU_PROFILE=1 / LLAMA_PROFILE_OUT=...
     const bool prof = ggml_cpu_prof_enabled != 0;
     const bool norm_pack = !ggml_cpu_disable_fusion && ggml_cpu_norm_pack_enabled();
+    bool force_norm_consumer = false;
 
     struct ggml_compute_params params = {
         /*.ith        =*/ state->ith,
@@ -4164,11 +4180,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int64_t prof_t0 = prof ? ggml_cpu_prof_stamp() : 0;
-        const int n_packed = ggml_cpu_try_norm_pack(&params, cgraph, node_n, norm_pack);
-        const int n_fused = n_packed >= 0 ? n_packed : ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+        bool norm_packed = false;
+        const bool must_consume = force_norm_consumer;
+        force_norm_consumer = false;
+        const int n_fused = must_consume ? 0 :
+            ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan, norm_pack, &norm_packed, &force_norm_consumer);
         if (n_fused > 0) {
             node_n += n_fused;
-        } else if (n_packed < 0) {
+        } else if (!norm_packed) {
             ggml_compute_forward(&params, node);
         }
 
@@ -4179,7 +4198,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         // task 018: a node that wrote into the src1 of a cached pack drops that pack
-        if (n_packed < 0) {
+        if (!norm_packed) {
             for (int i = node_start; i <= node_n; i++) {
                 ggml_cpu_src1_pack_invalidate(&params, cgraph->nodes[i]);
             }
