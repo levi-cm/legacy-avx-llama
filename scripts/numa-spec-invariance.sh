@@ -74,7 +74,9 @@ run "$quant_mode" "$quant" --token-embedding-type q8_0 \
     --tensor-type 'blk\.1\.ffn_gate_shexp\.weight=iq4_nl' \
     --tensor-type 'blk\.1\.ffn_up_shexp\.weight=iq4_xs' \
     --tensor-type 'blk\.1\.ffn_down_shexp\.weight=q6_K' \
-    "$SOURCE" "$UNPINNED" q8_0 1 > "$OUT/quantize.log" 2>&1
+    "$SOURCE" "$UNPINNED" q8_0 1 > "$OUT/quantize.log" 2>&1 || {
+        rc=$?; tail -10 "$OUT/quantize.log"; exit "$rc"
+    }
 if ! grep -Eq 'blk\.1\.ffn_down_shexp\.weight.*converting to +q6_K ' "$OUT/quantize.log"; then
     echo "Q6_K fixture override did not take effect; see $OUT/quantize.log" >&2
     exit 1
@@ -82,7 +84,9 @@ fi
 # All tokens must hit a single expert, not just a random selection of the
 # eight tiny experts. In particular n=5..16 exercises the per-expert GEMM
 # dispatch boundary without exceeding the invariant token limit (task 075).
-run "$quant_mode" "$test_exe" --pin-expert-zero "$UNPINNED" "$MODEL" > "$OUT/pin-router.log" 2>&1
+run "$quant_mode" "$test_exe" --pin-expert-zero "$UNPINNED" "$MODEL" > "$OUT/pin-router.log" 2>&1 || {
+    rc=$?; tail -10 "$OUT/pin-router.log"; exit "$rc"
+}
 cat "$OUT/pin-router.log"
 
 # Trace lines at process exit describe *executed kernels*, not merely model
