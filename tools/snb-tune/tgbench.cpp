@@ -735,11 +735,13 @@ TgResults run_tg_benchmarks(const Topology & topo, const TgParams & params,
 
     // --- all nodes at once at the chosen setting ------------------------------------------
     if (best_t > 0) {
-        std::vector<int> all_nodes;
+        // `best_t` threads on *every* node: selecting one flat set would fill node 0's cores first
+        // (select_cpus goes node by node), which would measure fewer nodes than the engine uses.
+        std::vector<int> cpus;
         for (const NumaNode & n : topo.nodes) {
-            all_nodes.push_back(n.id);
+            const std::vector<int> part = select_cpus(topo, {n.id}, best_t);
+            cpus.insert(cpus.end(), part.begin(), part.end());
         }
-        const std::vector<int> cpus = select_cpus(topo, all_nodes, best_t * (int) nn);
         if (!cpus.empty()) {
             const std::vector<TgPart> parts = make_parts(topo, node_w, cpus, ngroups);
             std::vector<ActCol> use(cols.begin(), cols.begin() + 1);
