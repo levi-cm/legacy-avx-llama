@@ -36,6 +36,10 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
    unpack in the loop) as long as the kernel keeps ≥ 1.5× compute margin over the memory bound (uiCA weights/cycle vs
    the needed rate at 30 GB/s/socket on 8 cores). Any byte increase needs the TG cost from `tools/costmodel.py` in the PR
    and orchestrator approval (cap +3 %). (Seen in #25: +5.6 % bytes = ≈ −5 % GLM TG for no TG gain.)
+6b. **Repacks must not slow prompt processing.** A repacked weight can only be read by its repack kernels, so a repack
+   format also takes over PP. Show by uiCA that PP at n = 512 is not slower than the plain path (e.g. llamafile tinyBLAS /
+   tiled K-quant GEMM) — or ship the repack with its PP GEMM. Keep 5 ≤ n ≤ 16 on the per-column path (spec-decoding batch
+   invariance, #27 `GGML_CPU_BATCH_INVARIANT_N`). (Seen in #34: #32's Q8_0 PP loop at 4.44 MAC/cycle.)
 7. **ISA oracle on PCAlina:** Intel SDE
    `C:\Users\alina\levi-cm-projects\legacy-avx-llama\.dev\sde-external-10.13.1-2026-07-28-win\sde.exe -snb -- <prog> <args>`.
    Check the exit code. SDE prints a message and stops on an instruction SNB lacks.
@@ -108,6 +112,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 039 | long-prefill | M3 | — Opus lane | open |
 | 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | open |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
+| 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
