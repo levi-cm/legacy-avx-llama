@@ -10170,6 +10170,33 @@ static void ggml_flash_attn_ext_reduce_partials(
 // KV / GQA), see fa-prefill-snb.h. Returns false (and does nothing) when the op does not qualify; the
 // caller then runs the per-row path. GGML_FA_PREFILL_SNB=0 turns it off, GGML_FA_PREFILL_SNB_DEBUG=1
 // prints the shapes it takes.
+//
+// task 046 debug switches (all off unless set, all meant for -t 1 runs):
+//   GGML_FA_PREFILL_SNB_Q8Q=1        round Q to main's q8_0 grid, keep the fp32 dot (= the emulation
+//                                    #34 used to attribute glm-dsa's residual to main's Q rounding)
+//   GGML_FA_PREFILL_SNB_MAIN_KQ=1    additionally take the score from main's own q8_0 x q8_0 vec_dot
+//                                    (bit-exact scores; bisects "KQ arithmetic" vs "softmax/PV")
+//   GGML_FA_PREFILL_SNB_SCORE_PERT=X multiply every score by 1+X (model-sensitivity control only;
+//                                    not a correctness mode, it perturbs the result on purpose)
+//   GGML_FA_PREFILL_SNB_CHECK=1      after each node this path takes, re-run the same node on the
+//                                    per-row path into a scratch buffer, print the diff (max/mean,
+//                                    worst row and head) and both paths' error against exact
+//                                    attention in double for that row. Needs -t 1.
+static thread_local bool g_fa_pf_in_check = false; // set while the check re-runs the per-row path
+
+// task 046 debug: 0 = production, 1 = Q on main's q8_0 grid, 2 = main's own q8_0 x q8_0 KQ dot
+static int ggml_fa_pf_kq_dbg_mode() {
+    static const int m = [] {
+        const char * e = getenv("GGML_FA_PREFILL_SNB_MAIN_KQ");
+        if (e != nullptr && atoi(e) != 0) {
+            return (int) GGML_FA_PF_KQ_MAIN;
+        }
+        e = getenv("GGML_FA_PREFILL_SNB_Q8Q");
+        return e != nullptr && atoi(e) != 0 ? (int) GGML_FA_PF_KQ_Q8 : (int) GGML_FA_PF_KQ_F32;
+    }();
+    return m;
+}
+
 static bool ggml_compute_forward_flash_attn_ext_pf_snb(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -10182,6 +10209,11 @@ static bool ggml_compute_forward_flash_attn_ext_pf_snb(
         const char * e = getenv("GGML_FA_PREFILL_SNB_DEBUG");
         return e != nullptr && atoi(e) != 0;
     }();
+    const int kq_dbg = ggml_fa_pf_kq_dbg_mode(); // debug (task 046)
+    static const float kq_pert = [] { // debug: relative score perturbation, 0 = off
+        const char * e = getenv("GGML_FA_PREFILL_SNB_SCORE_PERT");
+        return e != nullptr ? (float) atof(e) : 0.0f;
+    }();
 
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
@@ -10189,7 +10221,7 @@ static bool ggml_compute_forward_flash_attn_ext_pf_snb(
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
-    if (!enabled || params->use_ref) {
+    if (!enabled || params->use_ref || g_fa_pf_in_check) {
         return false;
     }
     if (k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 || q->type != GGML_TYPE_F32) {
@@ -10260,6 +10292,16 @@ static bool ggml_compute_forward_flash_attn_ext_pf_snb(
     float * wbuf = (float *) params->wdata + (size_t) ith*ggml_fa_pf_wsize(DK, DV);
     const float * sinks_data = sinks ? (const float *) sinks->data : nullptr;
 
+    // debug (task 046): main's quantized Q rows, one per head of the work unit
+    const int64_t nb8 = DK/QK8_0;
+    block_q8_0 * q8q = nullptr;
+    if (kq_dbg != GGML_FA_PF_KQ_F32) {
+        q8q = (block_q8_0 *) malloc((size_t) GGML_FA_PF_HMAX*nb8*sizeof(block_q8_0));
+        GGML_ASSERT(q8q != nullptr);
+    }
+    const ggml_from_float_t q_to_vec_dot = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+    const ggml_vec_dot_t    q8_vec_dot   = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
+
     // cyclic split: neighbouring query rows (similar causal lengths) go to different threads
     for (int64_t iu = ith; iu < units; iu += nth) {
         int64_t r = iu;
@@ -10292,9 +10334,23 @@ static bool ggml_compute_forward_flash_attn_ext_pf_snb(
         u.sinks  = sinks_data ? sinks_data + h0 : nullptr;
         u.out    = (float *) ((char *) dst->data + (iq3*ne2*ne1 + h0 + iq1*ne1)*nb1);
         u.out_hs = nb1;
+        u.q8q     = nullptr;
+        u.q8_dot  = nullptr;
+        u.kq_mode = GGML_FA_PF_KQ_F32;
+        u.kq_pert = 0.0f;
+        if (q8q) {
+            for (int64_t h = 0; h < nh; ++h) {
+                q_to_vec_dot((const float *) ((const char *) u.q + h*u.q_hs), q8q + h*nb8, (int) DK);
+            }
+            u.q8q     = q8q;
+            u.q8_dot  = (ggml_fa_pf_vec_dot_t) q8_vec_dot;
+            u.kq_mode = kq_dbg;
+        }
+        u.kq_pert = kq_pert;
 
         ggml_fa_pf_run(u, wbuf);
     }
+    free(q8q);
     return true;
 #else
     GGML_UNUSED(params);
@@ -10305,9 +10361,195 @@ static bool ggml_compute_forward_flash_attn_ext_pf_snb(
 
 static void ggml_compute_forward_flash_attn_ext_f16(
         const ggml_compute_params * params,
+        ggml_tensor * dst);
+
+// task 046: exact attention for one (query row, head) of an FA node in double, over the stored q8_0 K/V
+// rows and the f32 Q row, with the per-row path's indexing (debug reference for the check below).
+#if defined(__AVX__)
+static void ggml_fa_pf_exact_row(
+        const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask,
+        const ggml_tensor * sinks, float scale, int64_t iq1, int64_t iq2, int64_t iq3,
+        std::vector<double> & out) {
+    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
+
+    const int64_t DK = nek0;
+    const int64_t DV = nev0;
+    const int64_t rk2 = neq2/nek2, rk3 = neq3/nek3;
+    const int64_t rv2 = neq2/nev2, rv3 = neq3/nev3;
+    const int64_t ik2 = iq2/rk2, ik3 = iq3/rk3;
+    const int64_t iv2 = iq2/rv2, iv3 = iq3/rv3;
+
+    const float * pq = (const float *) ((const char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
+    const ggml_fp16_t * mp = mask ? (const ggml_fp16_t *) ((const char *) mask->data + iq1*mask->nb[1] +
+            (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : nullptr;
+
+    const ggml_to_float_t k_to_float = ggml_get_type_traits(k->type)->to_float;
+    const ggml_to_float_t v_to_float = ggml_get_type_traits(v->type)->to_float;
+
+    std::vector<float> kb(DK), vb(DV);
+    out.assign(DV, 0.0);
+    double M = -INFINITY, S = 0.0;
+    for (int64_t ic = 0; ic < nek1; ++ic) {
+        const double mv = mp ? (double) GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0;
+        if (mv == -INFINITY) {
+            continue;
+        }
+        k_to_float((const char *) k->data + (ic*nbk1 + ik2*nbk2 + ik3*nbk3), kb.data(), DK);
+        v_to_float((const char *) v->data + (ic*nbv1 + iv2*nbv2 + iv3*nbv3), vb.data(), DV);
+        double s = 0.0;
+        for (int64_t d = 0; d < DK; ++d) {
+            s += (double) kb[d]*(double) pq[d];
+        }
+        s = s*scale + mv;
+        const double mnew = s > M ? s : M;
+        const double ms = exp(M - mnew);
+        const double vs = exp(s - mnew);
+        for (int64_t c = 0; c < DV; ++c) {
+            out[c] = out[c]*ms + vs*(double) vb[c];
+        }
+        S = S*ms + vs;
+        M = mnew;
+    }
+    if (sinks) {
+        const double sv = (double) ((const float *) sinks->data)[iq2];
+        const double mnew = sv > M ? sv : M;
+        const double ms = exp(M - mnew);
+        const double vs = exp(sv - mnew);
+        for (int64_t c = 0; c < DV; ++c) {
+            out[c] *= ms;
+        }
+        S = S*ms + vs;
+    }
+    if (S != 0.0) {
+        for (int64_t c = 0; c < DV; ++c) {
+            out[c] /= S;
+        }
+    }
+}
+
+// task 046: one report line per FA node the prefill path took: pf vs per-row (max/mean abs, worst row and
+// head) and both against exact attention for the worst row. Enabled by GGML_FA_PREFILL_SNB_CHECK=1.
+static void ggml_fa_pf_check_report(const ggml_tensor * dst, const float * pf, const float * row, int kq_dbg) {
+    static std::atomic<int> n_node{0};
+    const int id = n_node.fetch_add(1);
+
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    const int64_t DV  = dst->ne[0];
+    const int64_t ne1 = dst->ne[1]; // heads (the per-row path writes (i3*ne2*ne1 + head + token*ne1))
+    const int64_t ne2 = dst->ne[2]; // query rows
+    const int64_t ne3 = dst->ne[3];
+    const int64_t nr  = ne1*ne2*ne3;
+
+    float scale = 1.0f;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+
+    if (dst->nb[0] != sizeof(float) || dst->nb[1] != (size_t) DV*sizeof(float)) {
+        GGML_ABORT("fa-pf-check: dst layout not contiguous");
+    }
+
+    double max_abs = 0.0, sum_abs = 0.0, max_out = 0.0;
+    int64_t w = 0, n_over = 0;
+    for (int64_t r = 0; r < nr; ++r) {
+        for (int64_t c = 0; c < DV; ++c) {
+            const double a = pf [r*DV + c];
+            const double b = row[r*DV + c];
+            const double d = fabs(a - b);
+            if (d > max_abs) {
+                max_abs = d;
+                w = r;
+            }
+            sum_abs += d;
+            max_out = fmax(max_out, fabs(a));
+        }
+    }
+    for (int64_t r = 0; r < nr; ++r) { // count elements above 1e-6 of the output scale
+        for (int64_t c = 0; c < DV; ++c) {
+            if (fabs(pf[r*DV + c] - row[r*DV + c]) > 1e-6*max_out) {
+                ++n_over;
+            }
+        }
+    }
+
+    const int64_t i2 = w % ne1;             // head
+    const int64_t i1 = (w/ne1) % ne2;       // query row
+    const int64_t i3 = w/(ne1*ne2);         // stream
+
+    std::vector<double> ex;
+    ggml_fa_pf_exact_row(q, k, v, mask, sinks, scale, i1, i2, i3, ex);
+    double epf = 0.0, erow = 0.0, eex = 0.0;
+    for (int64_t c = 0; c < DV; ++c) {
+        epf  = fmax(epf,  fabs((double) pf [w*DV + c] - ex[c]));
+        erow = fmax(erow, fabs((double) row[w*DV + c] - ex[c]));
+        eex  = fmax(eex,  fabs(ex[c]));
+    }
+    if (eex == 0.0) {
+        eex = 1.0;
+    }
+
+    fprintf(stderr,
+            "[fa-pf-check] #%d %s DK=%lld DV=%lld n_q=%lld nh=%lld kv=%lld n_kv=%lld sinks=%d kq=%d"
+            " | pf-main max=%.3e rel=%.3e mean=%.3e over=%lld"
+            " | worst row=%lld head=%lld | vs exact there: pf %.3e main %.3e (rel, max|out|=%.3e)\n",
+            id, dst->name, (long long) k->ne[0], (long long) v->ne[0], (long long) ne2, (long long) ne1,
+            (long long) (q->ne[2]/k->ne[2]), (long long) k->ne[1], (int) (sinks != nullptr), kq_dbg,
+            max_abs, max_abs/max_out, sum_abs/(double) (nr*DV), (long long) n_over,
+            (long long) i1, (long long) i2, epf/eex, erow/eex, max_out);
+}
+#endif // __AVX__
+
+// task 046: re-run the node on the per-row path into a scratch buffer and report (needs -t 1)
+static void ggml_fa_pf_check_node(const ggml_compute_params * params, ggml_tensor * dst) {
+#if defined(__AVX__)
+    static const bool check = [] {
+        const char * e = getenv("GGML_FA_PREFILL_SNB_CHECK");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const int kq_dbg = ggml_fa_pf_kq_dbg_mode();
+    if (!check) {
+        return;
+    }
+    if (params->nth != 1) {
+        static std::atomic<int> warned{0};
+        if (warned.fetch_add(1) == 0) {
+            fprintf(stderr, "[fa-pf-check] needs -t 1 (nth=%d), skipping the per-node comparison\n", params->nth);
+        }
+        return;
+    }
+    const size_t nbytes = ggml_nbytes(dst);
+    std::vector<float> pf (nbytes/sizeof(float));
+    std::vector<float> row(nbytes/sizeof(float), 0.0f);
+    void * orig = dst->data;
+    memcpy(pf.data(), orig, nbytes);
+
+    dst->data = row.data();
+    g_fa_pf_in_check = true;
+    ggml_compute_forward_flash_attn_ext_f16(params, dst);
+    g_fa_pf_in_check = false;
+    dst->data = orig; // the rest of the run keeps using the prefill path's result
+
+    ggml_fa_pf_check_report(dst, pf.data(), row.data(), kq_dbg);
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(dst);
+#endif
+}
+
+static void ggml_compute_forward_flash_attn_ext_f16(
+        const ggml_compute_params * params,
         ggml_tensor * dst) {
 
     if (ggml_compute_forward_flash_attn_ext_pf_snb(params, dst)) {
+        ggml_fa_pf_check_node(params, dst);
         return;
     }
 
