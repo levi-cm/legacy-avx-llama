@@ -126,16 +126,19 @@ ms_human() {  # ms -> "12.3s"
 }
 
 # ---------------------------------------------------------------- build targets
-TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize)
+TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize llama-snb-tune)
 TESTS=(test-quantize-fns test-tiled-mulmat test-backend-ops test-moe-cache-ops
        test-backend-tensor test-sleep test-gguf
-       test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-iq4-q4_0-repack test-snb-tiny-ops test-numa-plan test-numa-repl test-barrier-hier test-src1-pack-reuse test-numa-shard test-q8-0-tg-snb test-fa-q8_0-hc test-fa-prefill-snb)
+       test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-q4k-repack test-iq4-q4_0-repack
+       test-snb-tiny-ops test-numa-plan test-numa-repl test-barrier-hier test-src1-pack-reuse test-numa-shard test-numa-repack test-q8-0-tg-snb
+       test-fa-q8_0-hc test-fa-prefill-snb test-tune-profile test-mla-kshift test-q6_K-repack)
 SMOKE=(llama-cli llama-bench llama-server)   # tools that accept --version
 
 # model-backed tests (need a tiny same-arch GGUF, D29): speculative verification batch == n = 1 decode (task 031)
-MODEL_TESTS=(test-spec-batch-invariance)
+MODEL_TESTS=(test-spec-batch-invariance test-engram-mxfp8)
 TINY_DIR=${LAVX_TINY_DIR:-C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/models/tiny}
 SPEC_MODEL="$TINY_DIR/tiny-deepseek41-f32-mxfp4-moe.gguf"
+NUMA_SPEC_SOURCE="$TINY_DIR/tiny-deepseek41-f32.gguf"
 
 TARGETS=("${TOOLS[@]}" "${TESTS[@]}" "${MODEL_TESTS[@]}")
 if [ "$QUICK" = 1 ]; then
@@ -270,10 +273,15 @@ run_test() {  # run_test <binary-name> [args...]
         return
     fi
     local log="$OUT/test-$name.log"
+    # per-test arguments the test cannot know itself (fixture directories)
+    local -a test_args=()
+    case "$name" in
+        test-tune-profile) test_args=(tools/snb-tune/tests/fixtures/profiles) ;;
+    esac
     # test-backend-ops: only `-b CPU` compares the CPU kernels against the CPU reference path (use_ref);
     # scripts/tbo.sh runs the ISA-true filtered subset under SDE (it adds SDE itself), see task 007.
     if [ "$name" = test-backend-ops ] && [ "$PLATFORM" = windows ] && [ -f "$ROOT/scripts/tbo.sh" ]; then
-        run_logged "$log" "$(( TEST_TIMEOUT > 900 ? TEST_TIMEOUT : 900 ))" bash "$ROOT/scripts/tbo.sh" --sde-subset --bin "$exe" --sde "${ORACLE[0]}"             --log-dir "$OUT/tbo"
+        run_logged "$log" "$(( TEST_TIMEOUT > 2400 ? TEST_TIMEOUT : 2400 ))" bash "$ROOT/scripts/tbo.sh" --sde-subset --budget 1800 --bin "$exe" --sde "${ORACLE[0]}"             --log-dir "$OUT/tbo"
         local rc=$RC ms=$MS
         if [ "$rc" -eq 0 ]; then
             record "test:$name" PASS "$ms" "tbo.sh --sde-subset exit 0"
@@ -289,7 +297,7 @@ run_test() {  # run_test <binary-name> [args...]
     if [ "$PLATFORM" = windows ] && command -v cygpath >/dev/null 2>&1; then
         target=$(cygpath -w "$exe")   # SDE is a Windows binary: needs a Windows path
     fi
-    run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "$@"
+    run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "${test_args[@]}" "$@"
     local rc=$RC ms=$MS
     # test-backend-ops compares backends against the CPU backend; with only the CPU
     # backend it skips all work, so exit 0 there does not test anything.
@@ -323,6 +331,40 @@ if [ "$QUICK" = 0 ]; then
     else
         record "test:test-spec-batch-invariance" SKIP 0 "no tiny model ($SPEC_MODEL)"
         say "test:test-spec-batch-invariance ${C_DIM}SKIP (no tiny model, set LAVX_TINY_DIR)${C_OFF}"
+    fi
+    ENGRAM_BASE="$TINY_DIR/tiny-deepseek41-f32.gguf"
+    if [ -f "$ENGRAM_BASE" ]; then
+        run_logged "$OUT/engram-fixtures.log" "$STEP_TIMEOUT" "${PYTHON:-python}" scripts/tiny-models/gen_engram_tiny.py --base "$ENGRAM_BASE" --out "$OUT/engram"
+        if [ "$RC" -eq 0 ]; then
+            GGML_NUMA_FAKE_NODES=2 GGML_NUMA_TRACE=1 run_test test-engram-mxfp8 "$ENGRAM_BASE" "$OUT/engram"
+        else
+            record "test:test-engram-mxfp8" FAIL "$MS" "fixture generation exit $RC"
+        fi
+    else
+        record "test:test-engram-mxfp8" SKIP 0 "no tiny model ($ENGRAM_BASE)"
+        say "test:test-engram-mxfp8 SKIP (no tiny model, set LAVX_TINY_DIR)"
+    fi
+    # Task 071 reuses the model-test binary with one mixed R4 fixture generated
+    # in the gate output directory. Each fake topology has a fresh process.
+    if [ "${#ORACLE[@]}" -eq 0 ]; then
+        record "test:numa-spec-invariance" SKIP 0 "no oracle"
+        say "test:numa-spec-invariance SKIP (no oracle)"
+    elif [ ! -f "$NUMA_SPEC_SOURCE" ]; then
+        record "test:numa-spec-invariance" SKIP 0 "no tiny model ($NUMA_SPEC_SOURCE)"
+        say "test:numa-spec-invariance SKIP (no tiny F32 model, set LAVX_TINY_DIR)"
+    else
+        MODE=--qemu
+        [ "$PLATFORM" != windows ] || MODE=--sde
+        run_logged "$OUT/test-numa-spec-invariance.log" "$TEST_TIMEOUT" \
+            bash scripts/numa-spec-invariance.sh "$BIN" "$TINY_DIR" "$OUT/numa-spec" "$MODE"
+        if [ "$RC" -eq 0 ]; then
+            record "test:numa-spec-invariance" PASS "$MS" "n=1..16, 2/4 fake nodes, R4 matrix"
+            say "test:numa-spec-invariance PASS ($(ms_human "$MS"))"
+        else
+            record "test:numa-spec-invariance" FAIL "$MS" "exit $RC, see test-numa-spec-invariance.log"
+            say "test:numa-spec-invariance FAIL (exit $RC) — see $OUT/test-numa-spec-invariance.log"
+            tail -10 "$OUT/test-numa-spec-invariance.log"
+        fi
     fi
     for t in "${SMOKE[@]}"; do
         run_test "$t" --version

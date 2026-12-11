@@ -69,6 +69,13 @@ add_library(llama-numa-plan-core STATIC llama-numa-plan.cpp)
 target_include_directories(llama-numa-plan-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features   (llama-numa-plan-core PRIVATE cxx_std_17)
 
+# Machine profile reader + tuning policy (task 033): also pure (profile + user flags -> settings),
+# so the policy is unit-tested without a model, a box or ggml.
+add_library(llama-tune-profile-core STATIC llama-tune-profile.cpp)
+target_include_directories(llama-tune-profile-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features   (llama-tune-profile-core PRIVATE cxx_std_17)
+# (-fPIC for both cores: set below next to the llama link line, #53; needed for Linux shared builds)
+
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
 target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
@@ -76,7 +83,8 @@ target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)
-target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+set_target_properties(llama-numa-plan-core llama-tune-profile-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads llama-numa-plan-core llama-tune-profile-core)
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

@@ -7,6 +7,11 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-numa-plan.h"
+#include "llama-numa-load.h"
+#include "llama-tune-profile.h"
+#include "ggml-cpu.h"
+#include <fstream>
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -29,6 +34,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
+#include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
@@ -1858,6 +1864,173 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+// The executor uses node indices 0..n-1, the same contiguous sysfs IDs used by ggml_numa_init.
+static std::vector<llama_numa_profile_node> numa_load_nodes(int n, const char * profile_path, bool dry_run) {
+    std::vector<llama_numa_profile_node> nodes;
+    llama_tune_profile profile;
+    const bool fake = ggml_backend_cpu_numa_is_fake();
+    if (profile_path && llama_tune_profile_load(profile_path, profile)) {
+        if (profile.n_nodes != n) {
+            throw std::runtime_error("NUMA plan: tune profile node count does not match the executor");
+        }
+    }
+    size_t host_free = 0, host_total = 0;
+    ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &host_free, &host_total);
+#if defined(__linux__)
+    if (fake) {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string key;
+        uint64_t kib;
+        std::string units;
+        while (meminfo >> key >> kib >> units) {
+            if (key == "MemAvailable:") {
+                host_free = kib * 1024;
+                break;
+            }
+        }
+    }
+#endif
+    for (int i = 0; i < n; ++i) {
+        uint64_t avail = host_free / n;
+#if defined(__linux__)
+        if (!fake) {
+            std::ifstream meminfo("/sys/devices/system/node/node" + std::to_string(i) + "/meminfo");
+            std::string line;
+            bool found = false;
+            while (std::getline(meminfo, line)) {
+                const auto pos = line.find("MemFree:");
+                if (pos != std::string::npos) {
+                    std::istringstream input(line.substr(pos + 8));
+                    uint64_t kib = 0;
+                    if (input >> kib) {
+                        avail = kib * 1024;
+                        found = true;
+                    }
+                    break;
+                }
+            }
+            if (!found) {
+                throw std::runtime_error("NUMA plan: cannot read free RAM for node " + std::to_string(i));
+            }
+        }
+#endif
+        if (profile.ok) {
+            const auto it = std::find_if(profile.nodes.begin(), profile.nodes.end(),
+                    [i](const llama_tune_profile_node & node) { return node.id == i; });
+            if (it == profile.nodes.end()) {
+                throw std::runtime_error("NUMA plan: tune profile has incompatible node IDs");
+            }
+            if (it->mem_bytes) {
+                avail = fake && dry_run ? it->mem_bytes : std::min(avail, it->mem_bytes);
+            }
+        }
+        nodes.push_back({ i, avail });
+    }
+    return nodes;
+}
+
+static void numa_load_verify(const llama_model_loader & ml, const llama_model_params & params,
+                             const llama_hparams & hparams, llm_arch arch, int n) {
+    auto nodes = numa_load_nodes(n, params.numa_plan_profile, params.numa_plan_dry_run);
+    std::vector<llama_numa_load_item> items;
+    for (const auto & entry : ml.ctx_map) {
+        const auto buft = entry.first.buft;
+        const bool repl = buft == ggml_backend_cpu_numa_repl_buffer_type() ||
+                          buft == ggml_backend_cpu_numa_repl_packed_buffer_type();
+        const bool shard = buft == ggml_backend_cpu_numa_shard_buffer_type();
+        for (auto * t = ggml_get_first_tensor(entry.second.get()); t; t = ggml_get_next_tensor(entry.second.get(), t)) {
+            if (t->view_src) {
+                continue; // alias, not an additional physical allocation
+            }
+            const uint64_t align = ggml_backend_buft_get_alignment(buft);
+            const uint64_t size = ggml_backend_buft_get_alloc_size(buft, t);
+            const uint64_t padded = (size + align - 1) / align * align;
+            llama_numa_load_item item{t->name, repl ? LLAMA_NUMA_PLACE_REPLICATE :
+                         shard ? LLAMA_NUMA_PLACE_SHARD_ROWS : LLAMA_NUMA_PLACE_INTERLEAVE,
+                         std::vector<uint64_t>(n)};
+            item.preferred = shard ? LLAMA_NUMA_PLACE_SHARD_ROWS : llama_numa_load_preference(t->name, t->ne);
+            for (int i = 0; i < n; ++i) {
+                if (shard) {
+                    item.node_bytes[i] = ggml_backend_cpu_numa_shard_alloc_size(t, i);
+                } else if (repl) {
+                    item.node_bytes[i] = padded;
+                } else {
+                    // Interleave first-touch can stripe transparent huge pages as well as
+                    // base pages. Charge conservatively for one stripe and alignment slop;
+                    // small tensors may sit on a single pre-existing heap page.
+                    constexpr uint64_t stripe = 2 * 1024 * 1024;
+                    const uint64_t page_padded = (padded + 4095) / 4096 * 4096;
+                    item.node_bytes[i] = n == 1 ? padded : std::min(page_padded,
+                            ((padded / stripe + 2 + n - 1) / n) * stripe);
+                }
+            }
+            if (const char * trace = std::getenv("GGML_NUMA_TRACE"); trace && std::atoi(trace) != 0) {
+                std::ostringstream line;
+                line << "numa-plan tensor: " << ggml_backend_buft_name(buft) << " " << t->name;
+                for (uint64_t bytes : item.node_bytes) {
+                    line << " " << bytes;
+                }
+                std::fprintf(stderr, "%s\n", line.str().c_str());
+            }
+            items.push_back(std::move(item));
+        }
+    }
+    const uint64_t ctx = params.numa_plan_n_ctx ? params.numa_plan_n_ctx : hparams.n_ctx_train;
+    // Size the cache from the actual model hparams, not the full-size target model's shape.
+    // Use F32 even when the configured KV type is Q8. For DSV4 the raw SWA allocation is
+    // bounded by a full context, plus the compressed KV source layers and indexer.
+    // This is an estimate (state and allocation overhead use the D20 margin).
+    uint64_t kv_per_token = 0;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (!hparams.has_kv(il)) {
+            continue;
+        }
+        const uint64_t k = hparams.n_embd_k_gqa(il);
+        const uint64_t v = hparams.n_embd_v_gqa(il);
+        if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_DEEPSEEK4) {
+            kv_per_token += 4 * k;
+            const uint32_t ratio = hparams.dsv4_compress_ratios[il];
+            const bool owns = arch != LLM_ARCH_DEEPSEEK41 || hparams.dsv41_kv_src[il] == (int32_t) il;
+            if (ratio && owns) {
+                const uint64_t comp = hparams.n_embd_head_k() + uint64_t(hparams.indexer_head_size);
+                // Round up rather than assume exact divisibility for the smaller contexts.
+                kv_per_token += (4 * comp + ratio - 1) / ratio;
+            }
+        } else {
+            const uint64_t mla = hparams.is_mla() ?
+                uint64_t(hparams.n_embd_head_k_mla()) + hparams.n_embd_head_v_mla() : 0;
+            kv_per_token += 4 * std::max(k + v, mla);
+            if (arch == LLM_ARCH_GLM_DSA) {
+                kv_per_token += 4ULL * hparams.indexer_head_size; // every layer is a conservative bound
+            }
+        }
+    }
+    const uint64_t kv = kv_per_token && ctx > UINT64_MAX / kv_per_token ?
+                        UINT64_MAX : ctx * kv_per_token;
+    // KV is single-copy and allocated under the interleave policy. Still reserve the
+    // whole estimate on each node: multiple small state allocations need not stripe
+    // perfectly. The budget check never assumes KV is replicated in physical memory.
+    const auto budget = llama_numa_load_check(nodes, items, kv);
+    const std::string summary = llama_numa_load_summary(nodes, budget);
+    std::fprintf(stderr, "%s", summary.c_str());
+    std::fprintf(stderr, "NUMA plan: KV reserve (conservative per-node estimate)=%" PRIu64 " bytes\n", kv);
+    for (const char * name : {"GGML_NUMA_REPL_MAX_MIB", "GGML_NUMA_REPL_EXPERTS",
+                             "GGML_NUMA_SHARD_EXPERTS", "GGML_NUMA_REPACK"}) {
+        if (const char * value = std::getenv(name)) {
+            std::fprintf(stderr, "NUMA plan override: %s=%s\n", name, value);
+        }
+    }
+    if (!budget.feasible) {
+        const char * error = "NUMA plan exceeds per-node free RAM budget; try a smaller context "
+                             "or GGML_NUMA_REPL_MAX_MIB=0 (single-copy dense weights); "
+                             "dense row sharding is not implemented";
+        // The common CLI logger is asynchronous and can lose its last message on early exit.
+        // Always show the actionable refusal alongside the synchronous plan summary.
+        std::fprintf(stderr, "%s\n", error);
+        throw std::runtime_error(error);
+    }
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -1866,7 +2039,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const int n_layer_all = hparams.n_layer_all;
     const int n_gpu_layers = this->n_gpu_layers();
 
-    const bool use_mmap_buffer = true;
+    const int numa_nodes = ggml_backend_cpu_numa_repl_n_replicas();
+    const bool plan_numa = numa_nodes > 0;
+    if (params.numa_plan_dry_run && !plan_numa) {
+        throw std::runtime_error("NUMA dry-run requires --numa replicate");
+    }
+    // Actual placement, not demand-paged file mappings: load the entire model into RAM.
+    // The input may still be mmap'ed for reading, but single-copy weights must be allocated
+    // by the CPU backend under the interleave policy rather than mapped file pages.
+    const bool use_mmap_buffer = !plan_numa;
+    if (plan_numa) {
+        if (ml.lazy.mode == LLAMA_LAZY_MODE_ON) {
+            LLAMA_LOG_WARN("%s: NUMA plan requires resident weights; disabling lazy loading\n", __func__);
+        }
+        ml.lazy.mode = LLAMA_LAZY_MODE_OFF;
+    }
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
@@ -2025,6 +2212,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
+    if (plan_numa && (!ml.no_alloc || params.numa_plan_dry_run)) {
+        numa_load_verify(ml, params, hparams, arch, numa_nodes);
+        if (params.numa_plan_dry_run) {
+            return true; // no mmap, no weight allocation, no tensor reads
+        }
+    }
+    numa_load_interleave interleave(plan_numa && !ml.no_alloc ? numa_nodes : 0);
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -3723,6 +3917,9 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.numa_plan_dry_run           =*/ false,
+        /*.numa_plan_profile           =*/ nullptr,
+        /*.numa_plan_n_ctx             =*/ 0,
     };
 
     return result;

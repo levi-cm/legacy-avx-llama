@@ -188,6 +188,52 @@ Reading of the table:
   `--mode cross-isa` exists for the SNB‑vs‑scalar A/B and will still be too tight for `q4_0` on
   random weights; use the F32 or the real model for that direction.
 
+## KV-cache default and the truth reference (task 050, main 9e64185)
+
+The table above was measured at c399d10 with an **f16** KV cache. Since #5 the common default is a
+**q8_0** K/V cache (`common/common.h`, D8), so `llama-perplexity`, and with it `kld.sh`, now runs with
+q8_0 K/V plus flash-attn. Together with #32's Q8_0 R4 repack (a different, scalar-like reduction order
+for the dense Q8_0 matmuls), that moved deepseek41 q8_0 SNB-vs-ref from 0.0048 to 0.075. With
+`LLAMA_ARG_CACHE_TYPE_K/V=f16` and `LLAMA_ARG_REPACK=0`, main reproduces the old row exactly
+(0.004773 / 0.660 / 95.24 %).
+
+This is not an error. Each quantization step (q8_0 activations, q8_0 K/V, Q quantized inside FA) turns
+a 1-ulp difference into whole int8 steps, and each discrete choice (MoE top-k, DSA/CSA indexer top-k)
+turns those into a different routing. In task 050's per-node dumps, the first divergent node is layer-0
+`FLASH_ATTN_EXT` at 1.4e-7 relative RMS. One q8_0 matmul later the difference is 2.5e-4, and by layer 3,
+22 % of the indexer top-k entries differ. An SNB-vs-ref KLD on a quantized random-weight model therefore
+measures the distance between two noise draws. The question that matters is whether the SNB build is
+farther from the *exact* model than the reference build. `scripts/kld-truth.sh` answers it: truth = the
+same weight values dequantized to F32, F32 K/V, no repack, ref build.
+
+M1 table: ctx 128, `-t 2`, `GGML_FA_PREFILL_SNB=0`, branch builds (`.dev/build-ref` vs `.dev/build-snb`).
+SNB-vs-ref columns: `kld.sh`, 4 chunks. Truth columns: `kld-truth.sh`, 16 chunks. Ratio = test/ref, PASS ≤ 1.25.
+q4_k has no truth column (`--embd-type` cannot keep its q4_K `token_embd` and q5_0 Engram table at once).
+
+| arch | quant | SNB vs ref, q8_0 KV: mean KLD | max | top-1 | SNB vs ref, f16 KV: mean KLD | top-1 | ref → truth | SNB → truth | ratio |
+|---|---|---|---|---|---|---|---|---|---|
+| `llama` | q8_0 | 0.000902 | 0.004195 | 99.2 % | 0.000346 | 99.2 % | 0.002521 | 0.002494 | 0.989 |
+| `llama` | mxfp4-moe | 0.000902 | 0.004195 | 99.2 % | 0.000346 | 99.2 % | 0.002521 | 0.002494 | 0.989 |
+| `llama` | q4_k | 0.002208 | 0.01153 | 96.0 % | 0.002827 | 96.8 % | – | – | – |
+| `qwen3moe` | q8_0 | 0.020775 | 2.941 | 94.4 % | 0.044721 | 94.0 % | 0.2818 | 0.2727 | 0.968 |
+| `qwen3moe` | mxfp4-moe | 0.014164 | 2.664 | 96.8 % | 0.010981 | 98.0 % | 0.3465 | 0.3444 | 0.994 |
+| `qwen3moe` | q4_k | 0.072778 | 4.493 | 95.2 % | 0.071715 | 94.0 % | – | – | – |
+| `deepseek2` | q8_0 | 0.014511 | 1.185 | 97.6 % | 0.039335 | 96.0 % | 0.08604 | 0.07965 | 0.926 |
+| `deepseek2` | mxfp4-moe | 0.012445 | 1.81 | 98.4 % | 0.036229 | 97.6 % | 0.1107 | 0.1089 | 0.984 |
+| `deepseek2` | q4_k | 0.034306 | 5.285 | 96.0 % | 0.141063 | 92.5 % | – | – | – |
+| `deepseek41` | q8_0 | 0.075098 | 4.186 | 92.1 % | 0.014305 | 97.6 % | 0.2248 | 0.2293 | 1.020 |
+| `deepseek41` | mxfp4-moe | 0.082115 | 7.447 | 96.8 % | 0.04346 | 96.0 % | 0.2703 | 0.2742 | 1.014 |
+| `deepseek41` | q4_k | 0.135333 | 4.932 | 87.7 % | 0.064229 | 92.9 % | – | – | – |
+| `glm-dsa` | q8_0 | 0.005381 | 0.7981 | 99.2 % | 0.007602 | 97.2 % | 1.3 | 1.304 | 1.003 |
+| `glm-dsa` | mxfp4-moe | 0.014405 | 3.404 | 99.2 % | 0.015129 | 98.0 % | 1.249 | 1.245 | 0.997 |
+| `glm-dsa` | q4_k | 0.071186 | 2.982 | 93.7 % | 0.09759 | 91.3 % | – | – | – |
+
+Reading: on every model the SNB build is within −7 %…+2 % of the reference build's distance to the
+truth, with the sign alternating, so there is no systematic bias. The large truth KLDs are the cost of q8_0 weights + q8_0 KV
+on these near-tie random models (glm-dsa: q8_0 KV alone costs 0.74 vs F32 KV, f16 KV 0.0086; llama
+3e-4). Per-node tools: `LLAMA_DEBUG_DUMP_DIR=<dir> llama-eval-callback ...` +
+`scripts/tiny-models/cmp-dump.py <dumpA> <dumpB>`.
+
 ## Oracle
 
 ```bash
@@ -214,3 +260,28 @@ the whole graph on an emulated Sandy Bridge.
   the KLD check on the real GGUF.
 * No performance conclusions of any kind: PCAlina is dev hardware (AGENTS.md), all timings in this
   directory are wall-clock only.
+
+## DeepSeek41 MXFP8 Engram end-to-end (task 072)
+
+The default task-003 F32 DeepSeek41 backbone has a 32-by-508 Engram table.
+Generate deterministic **external PLE-only shards** (the same layout as the
+separate table in D26); the backbone is identical for every case:
+
+```bash
+BASE=C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/models/tiny/tiny-deepseek41-f32.gguf
+python scripts/tiny-models/gen_engram_tiny.py --base "$BASE" --out tmp/engram
+bash scripts/snb-build.sh .dev/build-snb test-engram-mxfp8
+GGML_NUMA_FAKE_NODES=2 GGML_NUMA_TRACE=1 bash scripts/oracle-run.sh --sde --timeout 120 -- \
+    .dev/build-snb/bin/test-engram-mxfp8.exe "$BASE" tmp/engram
+```
+
+The stdlib generator writes its own MANIFEST.json (backbone and shard hashes).
+Type 44 and type 43 files have identical MXFP8 payloads; the F32 shard contains
+the independently decoded exact values. Three deliberately invalid shards cover
+truncation, excess payload and a non-block-aligned width. The test forces lazy
+reading (AUTO would not select tiny tables), checks the prefetch and repair logs,
+observes the actual GET_ROWS source buffer/type, and compares the gathered F32
+rows and every raw F32 logit through prompt and token-by-token decoding with
+NUMA off and two fake nodes. The fake-node run checks single-copy placement,
+not physical page locality. The full gate generates these small shards in its
+own log directory whenever the default F32 backbone is available.

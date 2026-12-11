@@ -157,5 +157,6 @@ AGENTS.local.md
 
 # Field kit (task 011): generated artifacts and the API key must never be committed.
 /kit/server.env
+/kit/profile.json
 /report/
 /build-kit/

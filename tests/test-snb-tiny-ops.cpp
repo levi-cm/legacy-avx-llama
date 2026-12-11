@@ -11,6 +11,7 @@
 //   * ROPE (NORMAL/NEOX, with and without n_offs, non-inplace and inplace), the
 //     vectorized rotation and the copied rest of the row                      -- bit-exact
 //   * DSV4_HC_COMB Sinkhorn normalization                                      -- bit-exact
+//   * LIGHTNING_INDEXER decode vs original 4-row fused path                  -- bit-exact
 //   * TOP_K_MASK (f16 and f32 masks, tails)                                    -- bit-exact
 //   * RMS_NORM (sum of squares in ggml_float), plain and fused with MUL          -- close (summation order)
 //   * SUM_ROWS and NORM (mean / variance in ggml_float)                        -- close (summation order)
@@ -68,11 +69,11 @@ static void * alloc_ctx(struct ggml_context ** ctx, size_t mem) {
     return *ctx;
 }
 
-// computes one output tensor on the CPU backend with 1 thread
-static void compute(struct ggml_context * ctx, struct ggml_tensor * out) {
+// computes one output tensor on the CPU backend (1 or 2 threads, D29)
+static void compute(struct ggml_context * ctx, struct ggml_tensor * out, int n_threads = 1) {
     struct ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
-    ggml_graph_compute_with_ctx(ctx, gf, 1);
+    ggml_graph_compute_with_ctx(ctx, gf, n_threads);
 }
 
 // ---------------------------------------------------------------------------
@@ -516,6 +517,66 @@ static int64_t check_hc_comb(int64_t n_tokens, float eps, int32_t n_iter) {
 }
 
 // ---------------------------------------------------------------------------
+// HC_MIX against the actual pre-fusion graph, including the packed output views.
+static int64_t check_hc_mix(int64_t n_embd, int64_t n_tokens, int n_threads) {
+    struct ggml_context * ctx;
+    alloc_ctx(&ctx, 16u << 20);
+    constexpr int64_t hc = 4;
+    constexpr int64_t nm = 24;
+    constexpr float eps = 1e-6f;
+    constexpr int32_t n_iter = 20;
+    struct ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+    struct ggml_tensor * fn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc*n_embd, nm);
+    struct ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+    struct ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nm);
+    for (auto * t : { x, fn, scale, base }) {
+        float * data = (float *) t->data;
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+            data[i] = frand()*0.25f;
+        }
+    }
+
+    struct ggml_tensor * mix = ggml_dsv4_hc_mix(ctx, x, fn, scale, base, eps, eps, n_iter);
+    compute(ctx, mix, n_threads);
+    struct ggml_tensor * logits = ggml_mul_mat(ctx, fn,
+            ggml_rms_norm(ctx, ggml_reshape_2d(ctx, x, hc*n_embd, n_tokens), eps));
+    struct ggml_tensor * weights[2];
+    for (int i = 0; i < 2; ++i) {
+        struct ggml_tensor * w = ggml_view_2d(ctx, logits, hc, n_tokens, logits->nb[1], i*hc*sizeof(float));
+        w = ggml_mul(ctx, w, ggml_view_1d(ctx, scale, 1, i*sizeof(float)));
+        w = ggml_add(ctx, w, ggml_view_1d(ctx, base, hc, i*hc*sizeof(float)));
+        w = ggml_sigmoid(ctx, w);
+        weights[i] = i == 0 ? ggml_scale_bias(ctx, w, 1.0f, eps) : ggml_scale(ctx, w, 2.0f);
+        compute(ctx, weights[i]);
+    }
+    struct ggml_tensor * comb = ggml_dsv4_hc_comb(ctx, logits, scale, base, eps, n_iter);
+    compute(ctx, comb);
+
+    int64_t bad = 0;
+    const float * packed = (const float *) mix->data;
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        const float * ref[] = { (const float *) weights[0]->data + t*hc,
+                                (const float *) weights[1]->data + t*hc,
+                                (const float *) comb->data + t*hc*hc };
+        for (int i = 0; i < 3; ++i) {
+            const float * got = packed + t*nm + i*hc;
+            const int64_t n = i == 2 ? hc*hc : hc;
+            // Larger batches can use a different matmul reduction kernel.
+            if (n_tokens <= 16) {
+                bad += diff_bits(got, ref[i], n, "hc_mix");
+            } else {
+                for (int64_t j = 0; j < n; ++j) {
+                    bad += !(fabsf(got[j] - ref[i][j]) <= 2e-5f);
+                }
+            }
+        }
+    }
+    printf("DSV4_HC_MIX n_embd=%lld tokens=%lld threads=%d: %s\n",
+            (long long) n_embd, (long long) n_tokens, n_threads, bad == 0 ? "OK" : "FAIL");
+    ggml_free(ctx);
+    return bad;
+}
+
 // TOP_K_MASK: the -inf fill and the kept cells (f16 and f32 masks, with tails)
 
 static int64_t check_top_k_mask(int64_t n_kv, enum ggml_type type, int64_t n_top) {
@@ -744,11 +805,85 @@ static int64_t check_top_k(int64_t ne0, int64_t k) {
     return bad;
 }
 
+// Same Q, K, head weights and mask on decode and the small multi-token
+// fused path. In addition to random finite values, exercise negative weights,
+// masked runs, finite mask biases, six-row tails and unaligned/strided views.
+static int64_t check_indexer_tg(ggml_type type, int64_t n, int64_t nh, int64_t kv, bool strided) {
+    ggml_context * ctx;
+    alloc_ctx(&ctx, 8u << 20);
+
+    const int64_t qstride = n + (strided ? 1 : 0);
+    ggml_tensor * qbase = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, qstride, nh, 2, 1);
+    float * qdata = (float *) qbase->data;
+    for (int64_t j = 0; j < n; ++j) {
+        for (int64_t h = 0; h < nh; ++h) {
+            const float v = frand();
+            qdata[h*qstride + j + (strided ? 1 : 0)] = v;
+            qdata[(nh + h)*qstride + j + (strided ? 1 : 0)] = v;
+        }
+    }
+    auto qview = [&](int64_t nt) {
+        return ggml_view_4d(ctx, qbase, n, nh, nt, 1, qbase->nb[1],
+                qbase->nb[2], qbase->nb[3], strided ? sizeof(float) : 0);
+    };
+
+    ggml_tensor * kbase = ggml_new_tensor_4d(ctx, type, n*(strided ? 2 : 1), 1, kv, 1);
+    ggml_tensor * k = ggml_view_4d(ctx, kbase, n, 1, kv, 1,
+            kbase->nb[1], kbase->nb[2], kbase->nb[3], 0);
+    std::vector<float> krow(kbase->ne[0]);
+    for (int64_t r = 0; r < kv; ++r) {
+        for (float & v : krow) {
+            v = frand();
+        }
+        char * row = (char *) kbase->data + r*kbase->nb[2];
+        ggml_get_type_traits_cpu(type)->from_float(krow.data(), row, kbase->ne[0]);
+        if (type == GGML_TYPE_F16) {
+            // Preserve the previous fused conversion, including signed zero,
+            // subnormal boundary and extreme finite F16 values.
+            const ggml_fp16_t edge[] = { 0x0000, 0x8000, 0x0001, 0x8001, 0x03ff,
+                    0x83ff, 0x0400, 0x8400, 0x7bff, 0xfbff };
+            memcpy(row, edge, sizeof(edge));
+        }
+    }
+
+    ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, 2, 1, 1);
+    for (int64_t h = 0; h < nh; ++h) {
+        ((float *) w->data)[h] = ((float *) w->data)[nh + h] = frand();
+    }
+    ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, 2, 1, 1);
+    for (int64_t r = 0; r < kv; ++r) {
+        const float v = r % 19 == 0 || r % 19 == 1 ? -INFINITY : frand();
+        ((ggml_fp16_t *) m->data)[r] = ((ggml_fp16_t *) m->data)[kv + r] = ggml_fp32_to_fp16(v);
+    }
+    ggml_tensor * w1 = ggml_view_4d(ctx, w, nh, 1, 1, 1, w->nb[1], w->nb[2], w->nb[3], 0);
+    ggml_tensor * m1 = ggml_view_4d(ctx, m, kv, 1, 1, 1, m->nb[1], m->nb[2], m->nb[3], 0);
+
+    ggml_tensor * tg = ggml_lightning_indexer(ctx, qview(1), k, w1, m1);
+    ggml_tensor * ref = ggml_lightning_indexer(ctx, qview(2), k, w, m);
+    compute(ctx, tg);
+    compute(ctx, ref);
+    const int64_t bad = diff_bits((const float *) tg->data, (const float *) ref->data, kv, "indexer TG");
+    printf("LIGHTNING_INDEXER TG %s n=%lld nh=%lld kv=%lld strided=%d: %s\n",
+            ggml_type_name(type), (long long) n, (long long) nh, (long long) kv, strided, bad == 0 ? "OK" : "FAIL");
+    ggml_free(ctx);
+    return bad;
+}
+
 // ---------------------------------------------------------------------------
 
 int main(void) {
     int64_t bad = 0;
 
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+        for (int64_t n : { 64, 96, 128 }) {
+            for (int64_t nh : { 2, 32 }) {
+                for (int64_t kv : { 7, 8, 13, 37, 73 }) {
+                    bad += check_indexer_tg(type, n, nh, kv, false);
+                    bad += check_indexer_tg(type, n, nh, kv, true);
+                }
+            }
+        }
+    }
     bad += check_binary_all();
 
     for (int64_t n_embd : { int64_t(8), int64_t(31), int64_t(33), int64_t(512), int64_t(5120) }) {
@@ -792,6 +927,12 @@ int main(void) {
     bad += check_hc_comb(3, 1e-6f, 20);
     bad += check_hc_comb(2, 1e-6f,  1);
     bad += check_hc_comb(2, 1e-3f,  3);
+    bad += check_hc_mix(33, 1, 1);
+    bad += check_hc_mix(33, 1, 2);
+    bad += check_hc_mix(128, 2, 2);
+    bad += check_hc_mix(128, 7, 1);
+    bad += check_hc_mix(128, 64, 2);
+    bad += check_hc_mix(5120, 1, 2);
 
     for (int64_t n_kv : { int64_t(1), int64_t(7), int64_t(8), int64_t(9), int64_t(64), int64_t(1000) }) {
         bad += check_top_k_mask(n_kv, GGML_TYPE_F16, 3);
