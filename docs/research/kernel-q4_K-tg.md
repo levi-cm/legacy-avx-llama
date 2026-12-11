@@ -178,10 +178,12 @@ ran on the Athlon X4. All numbers assume L1 hits.
 
 ## 6b. Prompt processing (protocol item 6b)
 
-A repacked weight can only be read by its own kernels, so the repack also owns PP. On this branch the SNB build has no
-Q4_K PP GEMM, so `n > GGML_CPU_BATCH_INVARIANT_N` (16) columns run through the same GEMV kernel in **4-column chunks
-over ~64 KB row tiles** (`tensor_traits_q4_K_r4_snb::run`, L2-resident weight tile). At n = 512 that is 128 chunks per
-row tile. Measured with uiCA `-arch SNB` (L1/L2 hit assumption) against the plain paths, per weight and column:
+A repacked weight can only be read by its own kernels, so the repack also owns PP. This branch has no Q4_K PP GEMM, so
+**every n > 4** (5..16 included) runs through the same GEMV kernel in **4-column chunks over ~64 KB row tiles**
+(`tensor_traits_q4_K_r4_snb::run`, L2-resident weight tile); at n = 512 that is 128 chunks per row tile. That keeps the
+per-column path for 5 ≤ n ≤ 16, and because each output element is an independent dot product the result does not depend
+on the batch composition at all (#27). Measured with uiCA `-arch SNB` (L1/L2 hit assumption) against the plain paths,
+per weight and column:
 
 | path (n = 512 uses this) | unit | uiCA cycles | cyc / weight·column | MAC/cycle |
 |---|---|---|---|---|
