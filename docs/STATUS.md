@@ -5,6 +5,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **068 merged (#58)**: Q4_K R4 8-column PP GEMM (AVX1), dispatch only above n = 16 (MUL_MAT and, with the orchestrator's
+  8bde286, MUL_MAT_ID by token batch per the 075 rule). GCC-modelled PP 1.28× vs #25's 4-column path (#56: ≈ +14 % GLM PP). Truth
+  check vs F32: ratio 1.000 (tiny glm-dsa) / 0.998 (tiny llama). Gate on #58 + main PASS (597/597).
+- 2026-12-11 · **#55 (070) reopened**: with #56's faster GLM baseline (263.8 ms/token @128K, indexer 22.2 ms) its 1.2× indexer is ≈ 1.4 %
+  GLM TG — above the 1 % rule I closed it under (computed on #48's 416 ms). Re-gating on main.
 - 2026-12-11 · **075 merged (#59)** (Sol review; run killed by OpenAI's filter, orchestrator rebased, gated, opened the PR): MUL_MAT_ID
   **spec-decoding invariance bug fixed** — MXFP4 R4 (unfused + fused gate/up) and Q4_0/IQ4 R4 chose the paired-column GEMM by
   per-expert columns (`cne1 > 4` / `> 16`), so a ≤ 16-token verify batch with > 4 tokens on one expert (or duplicate ids) summed in a
@@ -394,6 +399,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
 | 055 kv-placement (Opus) | claude | #57 | done; conflicts with #53 → task 076 reconciles |
 | 076 numa-plan-kv-engram (Opus) | claude | – | running |
+| 077 graph-reference-review (Opus) | claude | – | starting |
+| 078 server-lan-review (Opus) | claude | – | starting |
 | 056 numa-review (Opus) | – | – | starting |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
@@ -405,10 +412,10 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 065 kernel-margin-audit (Codex) | codex | #45 | **merged** |
 | 066 rmsnorm-quant-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
 | 067 numa-plan-at-load (Sol) | codex | #53 | **merged** |
-| 068 q4k-pp-gemm (Sol) | codex | #58 | gating after 075 (orchestrator added the 075 MMID rule, 8bde286) |
+| 068 q4k-pp-gemm (Sol) | codex | #58 | **merged** |
 | 069 q6k-numa-opt-in (Sol) | codex | #54 | **merged** |
-| 070 indexer-tg-tiling (Sol) | codex | #55 | closed unmerged (< 1 %) |
-| 071 numa-spec-invariance (Sol) | codex | – | starting |
+| 070 indexer-tg-tiling (Sol) | codex | #55 | reopened (1.4 % after #56), gating |
+| 071 numa-spec-invariance (Sol) | codex | #60 | gating |
 | 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | #52 | **merged** |
 | 073 perf-budget-v2 (Sol) | codex | #56 | **merged** |
 | 074 fa-edge-review (Sol) | codex | – | starting |
