@@ -13495,7 +13495,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // cover every column dispatch at small M/K. The dedicated test-*repack and test-mxfp4-moe-glu
     // binaries in the gate also check the layout, scalar reference, and fused GLU paths directly.
     for (ggml_type type : {GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL,
-                           GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K}) {
+                           GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
         const int64_t block = ggml_blck_size(type);
         const int64_t k = 3 * block;  // odd K-block count (including the MXFP4 odd-block tail)
         // 1..4 GEMV specializations, 5..16 small batches, 17/19 odd PP tails, and 64-column PP.
@@ -15896,7 +15896,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // repeated expert ids within a row (the SNB R4 repack MUL_MAT_ID paths size their per-expert row map by
     // n_ids * n_tokens because of this: MXFP4/#8, Q4_K/#25, Q8_0/#32 and the #33 types)
-    for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_MXFP4, GGML_TYPE_Q4_K}) {
+    for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_MXFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         for (int n : {9, 16, 33, 64}) {
             test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, false, 1024, n, 256));
         }
