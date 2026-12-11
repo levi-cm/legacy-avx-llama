@@ -36,6 +36,12 @@
 # LLAMA_EXTRA_ARGS. An explicit -np / -c / -ub / -b / --spec-type / -md on the command line (or in
 # LLAMA_EXTRA_ARGS) wins over the computed one, and the clamp then follows the slot count that was
 # actually asked for.
+#
+# Request limits (task 079, server defaults, nothing to pass here): GET /slots is off (add --slots to
+# LLAMA_EXTRA_ARGS for monitoring; it never shows prompts or answers), n_probs / top_logprobs are capped
+# at 20 (--n-probs-max N raises it). -n N is a hard cap on the answer length that a request's max_tokens
+# can only lower; this script passes no -n (no cap: an answer ends at the context end), add e.g.
+# "-n 16384" to LLAMA_EXTRA_ARGS to bound one request's run time.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
