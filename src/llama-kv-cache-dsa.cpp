@@ -166,13 +166,9 @@ llama_memory_context_ptr llama_kv_cache_dsa::init_update(llama_context * lctx, b
 }
 
 bool llama_kv_cache_dsa::get_can_shift() const {
-    // K-shift (--cache-reuse, ctx_shift) rewrites a cached K row by re-applying RoPE at the new
-    // position. For an MLA row [kv_lora | k_pe] that needs the partial-rotary offset of the model's
-    // RoPE params, and the lightning-indexer rows need it too; measured on tiny deepseek2/glm-dsa the
-    // shifted rows come out wrong either way (f16 and q8_0 K, with and without the attention rotation),
-    // and the server then continues from a corrupted prefix. Keep shifting off until the shift graph
-    // handles MLA + indexer rows: the server falls back to a full re-prefill instead of wrong output
-    // (same reasoning as llama_kv_cache_dsv4::get_can_shift).
+    // Even with a correct delta RoPE on both [kv_lora | k_pe] and indexer K,
+    // changing earlier tokens changes the latent and the indexer's hidden
+    // inputs. Require fresh-prefill equivalence of both caches before enabling.
     return false;
 }
 

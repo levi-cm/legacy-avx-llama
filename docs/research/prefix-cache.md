@@ -5,7 +5,8 @@ A 128K prompt costs 36.6 min to prefill on the target for DSV4.1 and 3.7 h for G
 prefill only the new tokens. This note is the end-to-end check of that path for the two KV caches that
 are not a plain token cache — DSV4 (`src/llama-kv-cache-dsv4.cpp`: compressed KV, SWA window, indexer
 cache, compressor state) and GLM-5.3's MLA + DSA cache (`src/llama-kv-cache-dsa.cpp`) — plus the one
-bug it found (`--cache-reuse` on MLA rows) and the fix (shift disabled for that cache).
+bug it found (`--cache-reuse` on MLA rows). Task 062 revisited the delta-RoPE graph and
+the safety of reusing moved chunks; see ?4.
 
 Everything here was run on `tiny-deepseek41-f32-{q8_0,mxfp4-moe}.gguf` and `tiny-glm-dsa-f32-q8_0.gguf`
 (D29, 2 threads, loopback server, high port) with `scripts/prefix-cache-check.py`. No speed number is
@@ -80,12 +81,11 @@ differ between a default-checkpoint resumed run and a one-shot prefill, and they
 of the *appended* tokens (one q8_0 row per raw layer, ±1 per quant byte) — the prefix rows are
 byte-identical. That is the shape effect above, not a cache defect.
 
-## 4. `--cache-reuse` (K-shift) on MLA rows produced wrong output — now disabled
+## 4. `--cache-reuse` (K-shift): positional rotation is not fresh prefill (tasks 049, 062)
 
-`--cache-reuse N` shifts a cached chunk of K to new positions: `seq_rm` + `seq_add`, then
-`build_graph_shift` re-applies RoPE to the moved rows (`llama_kv_cache::build_rope_shift`). On the
-`glm-dsa` cache (`llama_kv_cache_dsa`: MLA rows `[kv_lora | k_pe]` plus a lightning-indexer cache)
-the shifted rows came out wrong:
+`--cache-reuse N` removes the old middle (`seq_rm`) then moves cached rows of a matching
+chunk (`seq_add`), at `tools/server/server-context.cpp:4174?4175`. The shift graph applies
+RoPE with the **delta** position, not the absolute position. Task 049 observed:
 
 ```
 tiny-glm-dsa  prompt A = 8 + 32 + 280 tokens, prompt B = 8 + 280 + 64 (32 tokens dropped)
@@ -93,26 +93,83 @@ tiny-glm-dsa  prompt A = 8 + 32 + 280 tokens, prompt B = 8 + 280 + 64 (32 tokens
                 fresh top-1 = (1853, -1.049), shifted top-1 = (369, -1.618)
 ```
 
-Same result with `-ctk/-ctv f16` (the RoPE fast path and the f32-convert path), and with
-`LLAMA_ATTN_ROT_DISABLE=1` (the Hadamard attention rotation), so it is not the quantized-row path and
-not the rotation. `tiny-deepseek2` (plain `llama_kv_cache`, the same `n_lora_kv > 0` MLA layout)
-behaves the same way, while `tiny-llama` only diverges at token 4 (the expected re-quantization noise
-of rotating a q8_0 row). So the shared cause is the shift's RoPE on a partial-rotary MLA row
-(`n_offs = n_embd_head_k - n_rot`) — plus, for GLM-DSA, the indexer rows — not the DSV4/DSA cache
-bookkeeping.
+The original observation was the same with f16 and q8_0 KV, and with Hadamard attention
+rotation disabled on the plain `deepseek2` model. This was initially attributed to the
+partial-rotary slice. Task 062 investigated the two effects separately:
 
-`llama_kv_cache_dsv4::get_can_shift()` already returned `false` for exactly this reason. This task
-makes `llama_kv_cache_dsa::get_can_shift()` do the same, so:
+* **Layout:** `deepseek2.cpp:522?528,569` and `glm-dsa.cpp:350?359,388` split off
+  `k_pe`, apply forward RoPE to this separate slice and concatenate `[kv_lora | k_pe]`.
+  The cached width is the **absorbed** `n_embd_head_k(il)` (`kv_lora_rank + n_rot`), not
+  the decompressed `n_embd_head_k_mla()` (nope + rope). `llama_model.cpp:2980?2981`
+  already selects per-layer `n_rot` and `n_offs = n_embd_head_k - n_rot`. Both tiny models
+  use a 64-float row with 32 trailing rotary channels. Their forward RoPE is NORMAL
+  (adjacent pairs, `llama-model.cpp:3878?3915`), not NEOX (split halves).
+* **DSA indexer:** `glm-dsa.cpp:278?292` applies indexer RoPE, then Hadamard, and writes
+  the K row. The indexer's rotary prefix is `[rope | nope]`, offset 0, NORMAL rather
+  than the base indexer default NEOX (`glm-dsa.cpp:179?185`, `llama-model.cpp:2995?3004`).
+  Its cache has its own hparams with the indexer head size and one KV head
+  (`llama-kv-cache-dsa.cpp:38?42`). The shift graph uses those cache-specific dimensions
+  and the indexer's virtual `get_rope_params_indexer`, not the MLA head size or offset.
+* **Shift graph:** the extracted production helper in `src/llama-kv-cache-shift.h`
+  uses a strided rotary-only view for f32/f16 when no transform/norm is needed; otherwise
+  it casts whole K rows to f32, undoes Hadamard and K norm if present, rotates using the
+  model's offset, restores the transforms and converts back to cache type. Consequently
+  quantized blocks need not align with `k_pe` and the same helper works for both layouts.
+* **A real RoPE bug:** the old shift used `rp.attn_factor` (forward magnitude) again
+  in both paths of `llama-kv-cache.cpp:2297?2322` (before 062). The CPU RoPE additionally
+  multiplies by `1 + 0.1 log(1/freq_scale)` in YaRN (`ggml/src/ggml-cpu/ops.cpp:6454?6468`).
+  If forward encoding is `m R(p)x`, a shift must apply `R(d)` so its result is
+  `m R(p+d)x`, **not** `m? R(p+d)x`. This also affected zero-delta rows. Task 062
+  compensates the implicit YaRN magnitude without changing the angular parameters,
+  frequency factors or mode. The new `test-mla-kshift` exercises the shared graph
+  against direct encoding at the new position, including non-unit forward magnitude,
+  positive/negative/zero deltas, NORMAL and NEOX, and f32/f16/q8_0 with and without Hadamard.
 
-* `--cache-reuse N` on such a model logs `cache reuse is not supported - ignoring n_cache_reuse = N`
-  and the request is answered from a full re-prefill (correct output, no shift);
-* `ctx_shift` stays off (it is `false` by default in this fork anyway);
-* the ordinary prefix cache (in-place append, checkpoints, `--cache-ram`, slot files) is unaffected —
-  those do not shift anything.
+The tiny GGUFs have no YaRN scaling configured (`scripts/tiny-models/gen_tiny.py:361?368`), so
+that magnitude bug alone cannot explain the old tiny-model divergence. Even a perfect delta
+rotation moves **only the position encoding of an unchanged hidden row**. After deletion of a
+middle message, later tokens attend to a different history; their higher-layer compressed KV
+latent, rotary input and DSA indexer input are different from fresh prefill. The K-shift cannot
+recompute any of them. This is not a rounding or quantization issue, and switching RoPE layouts
+or re-rotating the indexer cannot solve it.
 
-Note this is *not* a DSV4/GLM-DSA-only bug: `llama_kv_cache::get_can_shift()` still says `true` for
-MLA models such as `deepseek2`. Disabling it there is a one-line change but it changes behaviour for
-architectures outside this lane, so it is listed as a follow-up (§6) instead.
+Measured on the pre-062 SNB server, `tiny-deepseek2-f32-q8_0.gguf`, f32 K/V, 8/8 batch/ubatch:
+`cache_n=288 prompt_n=64`, first greedy token differs, max common top-16 logprob delta 5.27415.
+To isolate the cause, save each slot after the two `n_predict=0` prefills (fresh vs shifted)
+using `--slot-save-path` and `/slots/0?action=save`. Decode the state metadata and compare
+F32 K rows by their logical position, not physical cell index (`state_write_meta` / `state_write_data`
+in `llama-kv-cache.cpp`). On the 280 reused rows at positions 8?287:
+
+| layer | latent max abs error (first 32 floats) | rotary max abs error (last 32 floats) |
+|---|---:|---:|
+| 0 | 0 | 3.87e-5 |
+| 1 | 1.956 | 1.925 |
+| 2 | 3.427 | 2.815 |
+| 3 | 4.329 | 3.322 |
+
+Both files contain 352 positions. Layer 0's latent is exactly equal and its rotary part
+has only float noise; layer 1's **nonrotary** latent is already wrong. The first attention
+layer consumes the dropped tokens in the original prefill, then the next layer projects
+its changed hidden input into KV (`deepseek2.cpp:511?529,567?569`). No replacement RoPE
+can recover this latent. Vanilla K/V caches also have this approximation when reusing
+non-prefix chunks; that general server behavior is outside this MLA lane.
+
+Task 062 therefore keeps all DSA caches disabled and refuses plain KV-cache MLA / low-rank-KV
+models as well (`llama_kv_cache::get_can_shift()`). DSV4 remains disabled because compressed rows
+mix positions and their metadata derives from blocks. For these families:
+
+* `--cache-reuse N` logs `cache reuse is not supported - ignoring n_cache_reuse = N` and
+  evaluates the changed suffix normally (only the unchanged common prefix is reused);
+* `ctx_shift` remains unavailable; it was off by default already;
+* in-place append, checkpoints, RAM prompt cache and slot files are unaffected.
+
+The code does not claim exact reuse of moved MLA chunks; a positional rotation unit test
+is necessary but not sufficient evidence for that claim. The fresh-prefill oracle uses
+`--batch 8 --ubatch 8` so the 8-token unchanged head, 32-token deletion and the reused boundary
+are divisible by the ubatch size, and compares the same token IDs and log probabilities for
+all generation steps, not just the first sampled token. `--ctk/--ctv` set cache precision,
+`--expect-cache-reuse refused` requires a logged refusal and no reuse beyond the unchanged head,
+and `--shift-logprob-tol` makes the top-k logprob comparison a strict gate.
 
 ## 5. How to re-run
 
@@ -131,9 +188,9 @@ tolerance used there.
 
 ## 6. Follow-ups
 
-1. **Fix the MLA K-shift** (`build_rope_shift` / `get_rope_params` for `n_lora_kv > 0`, and the
-   indexer cache), then re-enable `--cache-reuse` for `llama_kv_cache_dsa` and decide about
-   `llama_kv_cache` + `deepseek2`/`deepseek41`-style MLA models.
+1. **Exact non-prefix reuse:** task 062 corrects delta-RoPE magnitude and fails closed for MLA/DSA.
+   Re-enabling them needs a way to reconstruct the affected hidden states, not merely to rotate K.
+   Audit the generic non-prefix `--cache-reuse` approximation separately.
 2. `server_prompt_cache::find_better` uses a strict `f_keep_best < f_keep_cur`, so when two cached
    entries are both complete prefixes of the new prompt it keeps the *older/shorter* one. Measured:
    320 of the 384 reusable tokens (the 384-token entry is in the cache and not chosen). Tie-break on
