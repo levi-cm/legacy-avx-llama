@@ -465,6 +465,23 @@ static ggml_backend_buffer_t numa_repl_buft_alloc_buffer(ggml_backend_buffer_typ
     }
     GGML_LOG_INFO("%s: %s %d replica(s) x %.2f MiB (%s)\n", __func__, numa_repl_buft_get_name(buft), n, size / 1024.0 / 1024.0,
         g_repl_mbind ? "mbind per node" : (g_repl_fake ? "fake nodes, no mbind" : "no mbind"));
+#if defined(__linux__)
+    if (const char * trace = std::getenv("GGML_NUMA_MAPS"); trace && strcmp(trace, "1") == 0) {
+        for (int k = 0; k < n; ++k) {
+            if (ctx->map_size[k] == 0) {
+                continue;
+            }
+            auto * start = static_cast<char *>(ctx->base[k]);
+            // Report the reserved VMA extent as well as the logical weight ranges (emitted by
+            // llama-model). A resident THP may include some of the unused tail of the replica.
+            if (buft == g_buft_kv) {
+                fprintf(stderr, "NUMA-MAP-REGION %p %p kv %d\n", start, start + ctx->map_size[k], ggml_cpu_numa_node_id(k));
+            } else {
+                fprintf(stderr, "NUMA-MAP-RESERVATION %p %p\n", start, start + ctx->map_size[k]);
+            }
+        }
+    }
+#endif
     return ggml_backend_buffer_init(buft, numa_repl_buffer_iface, ctx, size);
 }
 

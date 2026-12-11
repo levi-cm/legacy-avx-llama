@@ -374,6 +374,49 @@ def numa_check_section(out):
     return lines
 
 
+def numa_maps_section(out):
+    data = load_json(os.path.join(out, "numa-maps", "summary.json"))
+    if not data:
+        return ["No native NUMA page snapshot is available. The bench stage skips it under `--exec-prefix`."]
+    if "error" in data:
+        return ["NUMA page snapshot unavailable. %s. See `report/numa-maps/`." % data["error"]]
+
+    classes = data["classes"]
+    plan = data["plan"]
+    nodes = set(plan)
+    for row in classes.values():
+        nodes.update(row["resident"])
+    rows = []
+    for cls, row in classes.items():
+        for node in sorted(nodes, key=int):
+            planned = plan.get(node, {}).get(cls)
+            resident = row["resident"].get(node, 0)
+            wrong = row["off_plan"].get(node, 0)
+            if planned or resident:
+                rows.append((cls, node, f"{planned:,}" if planned is not None else "—", f"{resident:,}",
+                             f"**{wrong:,}**" if wrong else "0"))
+    lines = [
+        "Post-load `numa_maps` residency against `--numa-plan-dry-run`, in %s-byte base pages."
+        % f"{data['page_size']:,}",
+        "",
+    ]
+    lines += md_table(["tensor class", "Linux node", "planned bytes", "confirmed resident pages",
+                       "confirmed off-plan pages"], rows)
+    lines += [
+        "",
+        "Off-plan pages sit outside their bound node or, for interleaved weights, outside the plan's node set. "
+        "Interleaved weights use a conservative per-node budget. KV uses the dry run's F32 reserve. "
+        "Resident counts can include padding covered by huge pages.",
+    ]
+    unclear = ["%s ≤ %s" % (cls, f"{row['unverified']:,}") for cls, row in classes.items() if row["unverified"]]
+    if unclear:
+        lines += ["", "**Pages with uncertain ownership or residency** (upper bounds per class): " + ", ".join(unclear) + "."]
+    if data["missing"]:
+        lines += ["", "**No captured ranges** for " + ", ".join(data["missing"]) + "."]
+    lines += ["", "Raw evidence and the dry-run plan are in `report/numa-maps/`."]
+    return lines
+
+
 
 
 def human_bytes(n):
@@ -538,6 +581,10 @@ def build_report(args):
 
     L += ["### NUMA self-checks", ""]
     L += numa_check_section(out)
+    L.append("")
+
+    L += ["### NUMA page residency", ""]
+    L += numa_maps_section(out)
     L.append("")
 
     L += ["## 6. Benchmarks", ""]

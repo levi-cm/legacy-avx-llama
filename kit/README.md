@@ -66,6 +66,20 @@ weight type, the barrier/idle share and the straggler share, per layer role. `RE
 summary; `tools/costmodel/calibrate.py` compares a profile with the cost model. `--no-profile`
 skips these runs.
 
+Stage 7 also checks real page placement. It loads the `--model` in replicate mode at
+the default serving context (131072, Q8 KV), or uses the tiny smoke model at context
+512. The kit runs a NUMA plan dry run and then starts a temporary, authenticated
+loopback server on an ephemeral port. After loading, it captures `/proc/<pid>/maps`,
+`/proc/<pid>/numa_maps` and, when installed, `numastat -p`, then stops the server.
+
+The NUMA page residency table in `REPORT.md` lists the plan's bytes, confirmed
+resident pages and off-plan pages by tensor class and Linux node. The counts use base
+pages and can include resident huge-page padding. Shared VMAs can limit attribution.
+The report shows how many additional pages may be involved when it cannot assign
+them to a class and node. Raw evidence is in `report/numa-maps/`. This check runs
+independently of `--no-profile` and is skipped with `--exec-prefix` because
+qemu-user exposes the emulator's host mappings.
+
 ## Starting the server afterwards
 
 ```bash

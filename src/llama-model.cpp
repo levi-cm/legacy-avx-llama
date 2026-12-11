@@ -1930,6 +1930,47 @@ static std::vector<llama_numa_profile_node> numa_load_nodes(int n, const char * 
     return nodes;
 }
 
+static llama_numa_load_class numa_load_class(ggml_backend_buffer_type_t buft, const ggml_tensor * t) {
+    return buft == ggml_backend_cpu_numa_shard_buffer_type() ? LLAMA_NUMA_LOAD_EXPERTS :
+           llama_numa_load_class_of(t->name, t->ne);
+}
+
+#if defined(__linux__)
+static void numa_trace_weight_ranges(ggml_context * ctx, int n) {
+    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src || !t->buffer || !t->data) {
+            continue;
+        }
+        const auto buft = ggml_backend_buffer_get_type(t->buffer);
+        const char * cls = llama_numa_load_class_name(numa_load_class(buft, t));
+        const auto emit = [cls](void * p, size_t size, int node) {
+            if (p && size) {
+                std::fprintf(stderr, "NUMA-MAP-REGION %p %p %s %d\n", p, static_cast<char *>(p) + size, cls, node);
+            }
+        };
+        const auto size = ggml_backend_buft_get_alloc_size(buft, t);
+        if (buft == ggml_backend_cpu_numa_shard_buffer_type()) {
+            for (int k = 0; k < n; ++k) {
+                emit(ggml_backend_cpu_numa_shard_part(t, k, nullptr, nullptr, nullptr),
+                     ggml_backend_cpu_numa_shard_alloc_size(t, k), ggml_backend_cpu_numa_node_id(k));
+            }
+        } else if (buft == ggml_backend_cpu_numa_rows_buffer_type()) {
+            for (int k = 0; k < n; ++k) {
+                emit(ggml_backend_cpu_numa_rows_part(t, k, nullptr, nullptr),
+                     ggml_backend_cpu_numa_rows_alloc_size(t, k), ggml_backend_cpu_numa_node_id(k));
+            }
+        } else if (buft == ggml_backend_cpu_numa_repl_buffer_type() || buft == ggml_backend_cpu_numa_repl_packed_buffer_type()) {
+            for (int k = 0; k < n; ++k) {
+                emit(ggml_backend_cpu_numa_repl_replica_data(t, k), size, ggml_backend_cpu_numa_node_id(k));
+            }
+        } else {
+            // First-touch interleave permits every executor node, rather than one fixed destination.
+            emit(t->data, size, -1);
+        }
+    }
+}
+#endif
+
 static uint64_t numa_load_verify(const llama_model_loader & ml, const llama_model_params & params,
                                  const llama_hparams & hparams, llm_arch arch, int n,
                                  std::vector<uint64_t> & used, std::vector<uint64_t> & avail) {
@@ -1951,7 +1992,7 @@ static uint64_t numa_load_verify(const llama_model_loader & ml, const llama_mode
             llama_numa_load_item item{t->name, repl ? LLAMA_NUMA_PLACE_REPLICATE :
                          shard || rows ? LLAMA_NUMA_PLACE_SHARD_ROWS : LLAMA_NUMA_PLACE_INTERLEAVE,
                          std::vector<uint64_t>(n)};
-            item.cls = shard ? LLAMA_NUMA_LOAD_EXPERTS : llama_numa_load_class_of(t->name, t->ne);
+            item.cls = numa_load_class(buft, t);
             for (int i = 0; i < n; ++i) {
                 if (shard) {
                     item.node_bytes[i] = ggml_backend_cpu_numa_shard_alloc_size(t, i);
@@ -2399,6 +2440,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+#if defined(__linux__)
+    if (plan_numa && !ggml_backend_cpu_numa_is_fake()) {
+        if (const char * trace = std::getenv("GGML_NUMA_MAPS"); trace && std::strcmp(trace, "1") == 0) {
+            for (const auto & entry : ctx_bufs) {
+                numa_trace_weight_ranges(entry.first, numa_nodes);
+            }
+        }
+    }
+#endif
 
     return true;
 }
