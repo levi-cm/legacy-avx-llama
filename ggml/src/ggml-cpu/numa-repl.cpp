@@ -959,6 +959,12 @@ void ggml_cpu_numa_placement_check(void) {
         snprintf(where + strlen(where), sizeof(where) - strlen(where), ")");
     }
     const char * level = (n_wrong > 0 || g_mbind_failed > 0) ? "FAIL" : (n_ok == 0 ? "WARN" : "OK");
+    // a model load binds once; programs that allocate weights repeatedly (tests, adapters) would print a clean
+    // result per allocation: after two OK lines only problems are printed
+    static int n_ok_printed = 0;
+    if (strcmp(level, "OK") == 0 && n_ok_printed++ >= 2) {
+        return;
+    }
     fprintf(stderr, "NUMA-CHECK %s placement: %zu region(s) checked (%zu replica(s), %.2f GiB; %zu expert part(s), %.2f GiB), "
             "mbind failed %d; sampled %zu page(s): %d on their node, %d on another node%s, %d not resident, %d error(s)%s\n",
             level, n_regions, n_repl, bytes_repl / (1u << 30), n_part, bytes_part / (1u << 30), g_mbind_failed,
