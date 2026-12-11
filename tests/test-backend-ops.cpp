@@ -2425,6 +2425,9 @@ test_status_t test_case::eval_repack(ggml_backend_t backend,
         std::lock_guard<std::mutex> guard(g_test_repack_stats.mutex);
         for (int i = 0; i < n_core; i++) {
             const ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+                continue;
+            }
             const bool has_path = node->src[0] != nullptr && test_repack_type_has_path(dev, bufts, node->src[0]->type);
             if (has_path) {
                 g_test_repack_stats.types_with_repack_path.insert(ggml_type_name(node->src[0]->type));
