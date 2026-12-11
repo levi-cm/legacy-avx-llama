@@ -122,3 +122,33 @@ The loop body is extracted from compiler asm without `ret` (see `docs/toolchain/
 - **KLD** on tiny `qwen3moe` and `deepseek41` MXFP4-expert models (repack vs `--no-repack` at the same
   ubatch): mean KLD 7e-6 – 7e-5. Changing only the ubatch in unchanged code gives 0.025 – 0.056. See the
   PR for the numbers.
+
+## 7. Fused MoE gate+up+GLU (task 022)
+
+The DSV4.1 / qwen3moe / GLM graphs run `MUL_MAT_ID(gate)`, `MUL_MAT_ID(up)`, `GLU(swiglu | swiglu_clamp)` as three
+adjacent nodes. In SNB builds, `ggml_cpu_try_fuse_ops` (`ggml-cpu.c`) matches that triple (either matmul order,
+`ggml_can_fuse_subgraph`: gate and up have no other consumer and are not outputs), and
+`tensor_traits_mxfp4_r4_snb::compute_forward_mmid_glu` (`repack.cpp`) runs it as one op:
+
+- **One pack, one barrier.** The activation is packed once, and one barrier publishes it and the expert row map.
+- **Shared rows.** Each thread runs the same 4-row groups of the gate and up weights (the §3 kernel, unchanged)
+  into an L1 scratch tile (≤ 64 groups × 4 columns × 2 = 8 KiB).
+- **GLU in the epilogue.** It applies the GLU with the same element-wise functions as the GLU op
+  (`ggml_vec_swiglu_f32`, `ggml_vec_swiglu_clamp_f32`) and writes only the GLU output.
+- **Bit-identical.** gate/up come from the same kernel on the same packed columns, and the GLU is element-wise,
+  so the output is the same as unfused (0 ulp, `tests/test-mxfp4-moe-glu.cpp`).
+- **Fallback.** Unsupported cases (other GLU ops, biases/scales between, `use_ref`, plain weights) run the three
+  nodes unchanged.
+- **Opt-out.** `GGML_CPU_DISABLE_MOE_FUSION=1` (this fusion only), `GGML_CPU_DISABLE_FUSION=1` (all CPU fusions),
+  `--no-repack` (no repacked weights, so nothing to fuse).
+
+The weights stay two separate repacked tensors, with no load-time interleave of gate and up rows:
+- the bytes, the inner loop and the p0 budget are identical either way;
+- the only difference is two weight streams per thread instead of one;
+- a merged tensor would need loader changes (one GGML tensor fed from two GGUF tensors through a `set_tensor`
+  that requires offset 0) and graph changes (`build_moe_ffn` applies the clamp only `if (gate_exps)`, so the
+  merged path would drop the DSV4.1 swiglu limit).
+
+Per MoE layer and token, the fusion saves:
+- 2 executed nodes, 3 barriers (2 node + 1 pack) and 1 activation pack;
+- the F32 gate/up round trip, 2·n_ff·n_used·4 B written + read.

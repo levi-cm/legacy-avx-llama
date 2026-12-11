@@ -5,6 +5,7 @@
 #include "traits.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
+#include "arch/x86/snb-q8_0.h"
 
 #include <cctype>
 #include <string>
@@ -67,6 +68,13 @@ std::vector<ggml_backend_buffer_type_t> & ggml_backend_cpu_get_extra_buffer_type
         }
 #endif
 
+        // SNB (AVX1-only) Q8_0 repack + GEMV path; returns null when disabled or not applicable
+#if defined(__AVX__) && !defined(__AVX2__)
+        if (ggml_backend_cpu_snb_q8_0_buffer_type()) {
+            bufts.push_back(ggml_backend_cpu_snb_q8_0_buffer_type());
+        }
+#endif
+
         return bufts;
     }();
 
@@ -74,11 +82,10 @@ std::vector<ggml_backend_buffer_type_t> & ggml_backend_cpu_get_extra_buffer_type
 }
 
 static ggml_backend_buffer_type_t * ggml_backend_cpu_device_get_extra_buffers_type(ggml_backend_dev_t device) {
-    static std::vector<ggml_backend_buffer_type_t> extra_bufts = [] {
-        std::vector<ggml_backend_buffer_type_t> bufts = ggml_backend_cpu_get_extra_buffer_types();
-        bufts.push_back(nullptr);
-        return bufts;
-    }();
+    // rebuilt on each call: ggml_numa_init(GGML_NUMA_STRATEGY_REPLICATE) adds CPU_NUMA_REPL at runtime
+    static std::vector<ggml_backend_buffer_type_t> extra_bufts;
+    extra_bufts = ggml_backend_cpu_get_extra_buffer_types();
+    extra_bufts.push_back(nullptr);
 
     return extra_bufts.data();
 
@@ -436,6 +443,19 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         if (op->src[i] && op->src[i]->buffer &&
             ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
             auto * buf_extra = (ggml::cpu::extra_buffer_type *) op->src[i]->buffer->buft->context;
+            if (ggml_cpu_is_numa_buft(op->src[i]->buffer->buft)) {
+                // NUMA replicas / node-sharded experts (tasks 015/032/040) / row-sharded tables (task 055): apply the placement policy; a standard
+                // layout (no repack traits in the base tensor's extra) then gets the normal checks, a repacked one
+                // runs its traits' kernel (supports_op asked the traits)
+                if (!buf_extra->supports_op(dev, op)) {
+                    return false;
+                }
+                const ggml_tensor * base = op->src[i]->view_src ? op->src[i]->view_src : op->src[i];
+                if (base->extra != nullptr) {
+                    return true;
+                }
+                continue;
+            }
             return buf_extra->supports_op(dev, op);
         }
     }
@@ -580,7 +600,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
 }
 
 static bool ggml_backend_cpu_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    return ggml_backend_buft_is_host(buft) || ggml_backend_cpu_is_extra_buffer_type(buft);
+    // task 055: KV replicas (CPU_NUMA_KV) are not an extra buffer type (the weight probe must never see them)
+    return ggml_backend_buft_is_host(buft) || ggml_backend_cpu_is_extra_buffer_type(buft) ||
+           (buft != nullptr && buft == ggml_backend_cpu_numa_kv_buffer_type());
     GGML_UNUSED(dev);
 }
 
@@ -765,6 +787,12 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_numa_init") == 0) {
         return (void *)ggml_numa_init;
+    }
+    if (strcmp(name, "ggml_backend_cpu_numa_kv_buffer_type") == 0) {
+        return (void *)ggml_backend_cpu_numa_kv_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_cpu_numa_rows_buffer_type") == 0) {
+        return (void *)ggml_backend_cpu_numa_rows_buffer_type;
     }
     if (strcmp(name, "ggml_backend_cpu_is_numa") == 0) {
         return (void *)ggml_is_numa;

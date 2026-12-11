@@ -6,6 +6,7 @@
 
 #include "platform.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -114,10 +115,84 @@ std::string kernel_version(void) {
 #endif
 }
 
+// The affinity the process started with, captured before the first pin so unpin can restore it
+// (a taskset/numactl restriction of the caller must survive a first-touch pin).
+#if defined(_WIN32)
+static GROUP_AFFINITY g_saved_group_affinity;
+#else
+static cpu_set_t g_saved_affinity;
+#endif
+static bool g_saved_affinity_valid = false;
+
+static void save_affinity_once(void) {
+    if (g_saved_affinity_valid) {
+        return;
+    }
+#if defined(_WIN32)
+    GROUP_AFFINITY ga;
+    std::memset(&ga, 0, sizeof(ga));
+    if (GetThreadGroupAffinity(GetCurrentThread(), &ga)) {
+        g_saved_group_affinity = ga;
+        g_saved_affinity_valid  = true;
+    }
+#else
+    if (pthread_getaffinity_np(pthread_self(), sizeof(g_saved_affinity), &g_saved_affinity) == 0) {
+        g_saved_affinity_valid = true;
+    }
+#endif
+}
+
+bool unpin_current_thread(void) {
+    if (!g_saved_affinity_valid) {
+        return false;
+    }
+#if defined(_WIN32)
+    return SetThreadGroupAffinity(GetCurrentThread(), &g_saved_group_affinity, nullptr) != 0;
+#else
+    return pthread_setaffinity_np(pthread_self(), sizeof(g_saved_affinity), &g_saved_affinity) == 0;
+#endif
+}
+
+static std::atomic<int> g_pin_failures{0};
+
+int pin_failures(void) {
+    return g_pin_failures.load();
+}
+
+std::vector<int> cpus_outside_affinity(const std::vector<int> & cpus) {
+    std::vector<int> out;
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0 || CPU_COUNT(&set) == 0) {
+        return out;
+    }
+    for (const int c : cpus) {
+        if (c >= 0 && c < CPU_SETSIZE && !CPU_ISSET(c, &set)) {
+            out.push_back(c);
+        }
+    }
+#else
+    (void) cpus;
+#endif
+    return out;
+}
+
+static bool pin_current_thread_impl(int cpu);
+
 bool pin_current_thread(int cpu) {
+    const bool ok = pin_current_thread_impl(cpu);
+    if (!ok) {
+        g_pin_failures.fetch_add(1);
+    }
+    return ok;
+}
+
+static bool pin_current_thread_impl(int cpu) {
     if (cpu < 0) {
         return false;
     }
+    save_affinity_once();
 #if defined(_WIN32)
     // One processor group = 64 logical CPUs; target has 64, dev host 12.
     GROUP_AFFINITY ga;

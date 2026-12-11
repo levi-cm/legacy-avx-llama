@@ -77,6 +77,9 @@ capfile cpufreq.txt 'for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_gover
 capfile cpufreq-driver.txt 'cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null || echo na'
 capfile cstates.txt 'for f in /sys/module/intel_idle/parameters/max_cstate /sys/module/acpi_idle/parameters/max_cstate; do [ -e "$f" ] && printf "%s=%s\n" "$f" "$(cat "$f")"; done; for d in /sys/devices/system/cpu/cpu0/cpuidle/state*; do [ -d "$d" ] && printf "%s name=%s latency=%s disable=%s\n" "$(basename "$d")" "$(cat "$d/name" 2>/dev/null)" "$(cat "$d/latency" 2>/dev/null)" "$(cat "$d/disable" 2>/dev/null)"; done'
 capfile zone-reclaim.txt 'cat /proc/sys/vm/zone_reclaim_mode 2>/dev/null || echo na'
+# task 056: what this shell may use (taskset / numactl / cgroup cpuset) and the mapping limit (mbind per node part)
+capfile self-allowed.txt "grep -E '^(Cpus|Mems)_allowed_list' /proc/self/status 2>/dev/null || echo na"
+capfile max-map-count.txt 'cat /proc/sys/vm/max_map_count 2>/dev/null || echo na'
 capfile meminfo.txt 'head -40 /proc/meminfo'
 capfile free-g.txt 'free -g 2>/dev/null'
 capfile swap.txt 'swapon --show 2>/dev/null || cat /proc/swaps 2>/dev/null'

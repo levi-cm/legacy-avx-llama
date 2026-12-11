@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <clocale>
+#include <cstdio>
 #include <exception>
 #include <mutex>
 #include <signal.h>
@@ -127,10 +128,17 @@ static server_role_type server_role_detect(const common_params & params, server_
     return has_model ? SERVER_ROLE_INSTANCE : SERVER_ROLE_ROUTER;
 }
 
+// a dotted IPv4 literal in 127.0.0.0/8; a host *name* such as "127.example.com" resolves anywhere (task 078)
+static bool server_ipv4_literal_loopback(const std::string & h) {
+    unsigned a, b, c, d;
+    char tail;
+    return std::sscanf(h.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 && a == 127 && b < 256 && c < 256 && d < 256;
+}
+
 // a bind address a client on this machine can reach; a .sock path is a UNIX socket, also local only
 static bool server_hostnames_loopback_only(const std::vector<std::string> & hostnames) {
     return std::all_of(hostnames.begin(), hostnames.end(), [](const std::string & h) {
-        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
+        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || server_ipv4_literal_loopback(h);
     });
 }
 

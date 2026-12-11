@@ -8,7 +8,24 @@
 KIT_VERSION="0.1.0"
 KIT_STAGES="probe deps build scan tests tune bench server report"
 
+# Test-only exec prefix: a command prefix such as
+#   KIT_EXEC_PREFIX="qemu-x86_64 -cpu SandyBridge"
+# that is put in front of every *built* binary the kit executes. The default (empty array)
+# runs the binaries directly, which is exactly what the target box does. kit/run.sh fills the
+# array from --exec-prefix / $KIT_EXEC_PREFIX; nothing else may set it.
+KIT_EXEC_PREFIX_ARGS=()
+
 is_dry() { [ "${KIT_DRY_RUN:-0}" = "1" ]; }
+
+is_exec_prefixed() { [ ${#KIT_EXEC_PREFIX_ARGS[@]} -gt 0 ]; }
+
+# on_linux — true on the target (Linux). The kit itself must also run on PCAlina for tests.
+on_linux() {
+    case $(uname -s 2>/dev/null) in
+        Linux*) return 0 ;;
+    esac
+    return 1
+}
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -114,6 +131,33 @@ tmocap() {
     else
         cap "$file" "$@"
     fi
+}
+
+# runx / tmox — run/tmo with ${KIT_EXEC_PREFIX_ARGS[@]} in front of the command. With an empty
+# prefix array they are identical to run/tmo.
+runx() { run ${KIT_EXEC_PREFIX_ARGS[@]+"${KIT_EXEC_PREFIX_ARGS[@]}"} "$@"; }
+tmox() {
+    local secs=$1; shift
+    tmo "$secs" ${KIT_EXEC_PREFIX_ARGS[@]+"${KIT_EXEC_PREFIX_ARGS[@]}"} "$@"
+}
+
+# exec_wrapper DIR NAME REAL — write DIR/NAME, a tiny script that execs the exec prefix plus
+# REAL. For tools that run a built binary themselves (scripts/tbo.sh --bin); the wrapper keeps
+# the emulator invocation out of those tools. Prints the wrapper path, or nothing on failure.
+exec_wrapper() {
+    local dir=$1 name=$2 real=$3
+    local path=$dir/$name
+    mkdir -p "$dir" || return 1
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '# kit/run.sh --exec-prefix wrapper (test mode); generated, not committed.\n'
+        printf 'exec'
+        local a
+        for a in "${KIT_EXEC_PREFIX_ARGS[@]}"; do printf ' %q' "$a"; done
+        printf ' %q "$@"\n' "$real"
+    } >"$path" || return 1
+    chmod +x "$path" || return 1
+    printf '%s' "$path"
 }
 
 # st STATUS DETAIL — how a stage reports its outcome (consumed by run_stage).

@@ -1,4 +1,6 @@
 #include "llama-model-loader.h"
+#include "llama-numa-plan.h"
+#include "ggml-cpu.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -10,6 +12,7 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
@@ -1017,7 +1020,8 @@ void llama_model_loader::validate_engram_table(const std::string & name) const {
                 __func__, name.c_str(), ggml_type_name(t->type), nbytes, ggml_nrows(t), t->ne[0], w->size));
     }
 
-    if (ggml_get_type_traits(t->type)->to_float == nullptr) {
+    // F32 needs no conversion (its type traits have no to_float); every other type must dequantize for the row gather
+    if (t->type != GGML_TYPE_F32 && ggml_get_type_traits(t->type)->to_float == nullptr) {
         throw std::runtime_error(format("%s: tensor '%s' has type %s, which cannot be dequantized for the row gather",
                 __func__, name.c_str(), ggml_type_name(t->type)));
     }
@@ -1224,7 +1228,41 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 // find the first buffer type in the list that can use the tensor
 static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
+    const bool numa = ggml_backend_cpu_numa_repl_n_replicas() > 0;
+    const bool override_cap = std::getenv("GGML_NUMA_REPL_MAX_MIB") != nullptr;
+    const bool override_experts = std::getenv("GGML_NUMA_REPL_EXPERTS") != nullptr ||
+                                  std::getenv("GGML_NUMA_SHARD_EXPERTS") != nullptr;
+    const auto preferred = op == GGML_OP_MUL_MAT_ID ? LLAMA_NUMA_PLACE_SHARD_ROWS :
+                           llama_numa_load_preference(tensor->name, tensor->ne);
+    // Task 076: the plan row-splits the Engram/PLE table by node (CPU_NUMA_ROWS). Try that buffer type
+    // before the x1 layout buffer types (e.g. CPU_SNB_Q8_0 for a q8_0 table): the table is only read by
+    // GET_ROWS, which dequantizes the same values from either layout (logits byte-identical, checked by
+    // scripts/numa-load-check.sh), and a repacked layout gains a lookup table nothing.
+    if (numa && !override_cap && op == GGML_OP_GET_ROWS && preferred == LLAMA_NUMA_PLACE_SHARD_ROWS) {
+        if (ggml_backend_buffer_type_t rows = ggml_backend_cpu_numa_rows_buffer_type()) {
+            for (const auto & cur : *buft_list) {
+                if (cur.second == rows && weight_buft_supported(hparams, tensor, scale_meta, op, cur.second, cur.first)) {
+                    return rows;
+                }
+            }
+        }
+    }
     for (const auto & cur : *buft_list) {
+        if (numa && !override_cap && !(op == GGML_OP_MUL_MAT_ID && override_experts)) {
+            const bool repl = cur.second == ggml_backend_cpu_numa_repl_buffer_type() ||
+                              cur.second == ggml_backend_cpu_numa_repl_packed_buffer_type();
+            const bool shard = cur.second == ggml_backend_cpu_numa_shard_buffer_type();
+            const bool rows = cur.second == ggml_backend_cpu_numa_rows_buffer_type();
+            // x1 layout buffers remain a valid fallback when the selected layout is not
+            // NUMA-aware (task 040). Never replace that layout by a different kernel.
+            // Task 076: CPU_NUMA_ROWS only for the GET_ROWS tables the plan row-splits (Engram/PLE);
+            // with GGML_NUMA_ROWS=0 such a table falls through to the interleaved x1 buffer.
+            if ((repl && preferred != LLAMA_NUMA_PLACE_REPLICATE) ||
+                (shard && (op != GGML_OP_MUL_MAT_ID || preferred != LLAMA_NUMA_PLACE_SHARD_ROWS)) ||
+                (rows && (op != GGML_OP_GET_ROWS || preferred != LLAMA_NUMA_PLACE_SHARD_ROWS))) {
+                continue;
+            }
+        }
         ggml_backend_dev_t cur_dev = cur.first;
         ggml_backend_buffer_type_t cur_buft = cur.second;
         if (weight_buft_supported(hparams, tensor, scale_meta, op, cur_buft, cur_dev)) {

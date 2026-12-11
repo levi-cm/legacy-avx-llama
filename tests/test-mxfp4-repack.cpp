@@ -67,6 +67,40 @@ static std::vector<float> random_f32(size_t n) {
     return v;
 }
 
+// "exact" inputs: every block scale is a power of two and every integer dot product is small enough to be represented
+// exactly in fp32, so all three paths must agree bit for bit. Any mismatch is a real arithmetic difference, not
+// summation order.
+//   weights: all E8M0 exponents equal (e = 130 -> dx = 4), random nibbles
+//   src1   : per 32-value block q in [-127, 127] with q[0] = 127 -> q8_0 d = 0.9921875/127 = 2^-7 exactly
+static std::vector<uint8_t> exact_mxfp4(int64_t k, int64_t nrows) {
+    const int64_t nb = k / 32;
+    std::vector<uint8_t> q((size_t) ggml_row_size(GGML_TYPE_MXFP4, k) * nrows);
+    std::uniform_int_distribution<int> u(0, 255);
+    for (int64_t r = 0; r < nrows; ++r) {
+        uint8_t * row = q.data() + r * ggml_row_size(GGML_TYPE_MXFP4, k);
+        for (int64_t b = 0; b < nb; ++b) {
+            uint8_t * blk = row + b * 17;  // block_mxfp4: 1 byte E8M0 + 16 bytes of nibbles
+            blk[0] = 130;
+            for (int j = 0; j < 16; ++j) {
+                blk[1 + j] = (uint8_t) u(rng);
+            }
+        }
+    }
+    return q;
+}
+
+static std::vector<float> exact_f32(size_t n) {
+    std::uniform_int_distribution<int> u(-127, 127);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; i += 32) {
+        for (size_t j = 0; j < 32 && i + j < n; ++j) {
+            const int q = j == 0 ? 127 : u(rng);  // q[0] fixes amax -> d = 2^-7
+            v[i + j] = (float) q * 0x1p-7f;
+        }
+    }
+    return v;
+}
+
 struct cmp_result {
     double nmse;
     double max_abs;
@@ -95,7 +129,8 @@ struct test_ctx {
 
 // is_id = false: MUL_MAT  w[k, n], x[k, m, b2]
 // is_id = true : MUL_MAT_ID w[k, n, n_exp], x[k, n11, n_tok], ids[n_used, n_tok]; n11 = 1 (broadcast) or n_used
-static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m, int64_t b2, int64_t n_exp, int n_used, int64_t n11) {
+static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m, int64_t b2, int64_t n_exp, int n_used, int64_t n11,
+                     bool exact = false) {
     char name[256];
     if (is_id) {
         snprintf(name, sizeof(name), "MUL_MAT_ID k=%lld n=%lld n_exp=%lld n_used=%d n11=%lld n_tok=%lld", (long long) k, (long long) n,
@@ -138,11 +173,11 @@ static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m,
     }
 
     if (ok) {
-        const std::vector<uint8_t> wq = random_mxfp4(k, n * ne2);
+        const std::vector<uint8_t> wq = exact ? exact_mxfp4(k, n * ne2) : random_mxfp4(k, n * ne2);
         ggml_backend_tensor_set(wp, wq.data(), 0, wq.size());
         ggml_backend_tensor_set(wr, wq.data(), 0, wq.size());  // repack happens here
 
-        const std::vector<float> xv = random_f32(ggml_nelements(x));
+        const std::vector<float> xv = exact ? exact_f32(ggml_nelements(x)) : random_f32(ggml_nelements(x));
         ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
 
         if (is_id) {
@@ -177,7 +212,7 @@ static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m,
         const std::vector<float> o_rep_ref = compute(op_r, true);
 
         // the integer dot products are identical on all paths, only the fp32 summation order differs
-        const double max_nmse = 1e-10;
+        const double max_nmse = exact ? 0.0 : 1e-10;
         const cmp_result r1 = compare(o_plain, o_rep);
         const cmp_result r2 = compare(o_plain, o_rep_ref);
         const cmp_result r3 = compare(o_rep_ref, o_rep);
@@ -191,6 +226,95 @@ static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m,
     ggml_free(ctx);
     ggml_free(ctx_wr);
     ggml_free(ctx_wp);
+    return ok;
+}
+
+// Task 036 (D1: 1-3 parallel streams): the R4 kernel decodes the weights once and dots them with up to 4
+// packed activation columns (kernel-mxfp4-tg.md §3). A column of a batched MUL_MAT / MUL_MAT_ID must
+// therefore be *bit-identical* to the same column computed on its own - that is what makes
+// `llama-server -np 2..3` free of loss on the kernel side (the server puts one token of every slot in
+// one ubatch). Compares the columns of an m = 4 batch against four m = 1 runs, bitwise.
+static bool run_columns_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t n_exp) {
+    char name[256];
+    if (is_id) {
+        snprintf(name, sizeof(name), "MUL_MAT_ID k=%lld n=%lld n_exp=%lld n_used=1: 4 columns == 1 column bitwise",
+                 (long long) k, (long long) n, (long long) n_exp);
+    } else {
+        snprintf(name, sizeof(name), "MUL_MAT    k=%lld n=%lld: 4 columns == 1 column bitwise",
+                 (long long) k, (long long) n);
+    }
+
+    ggml_init_params ip = { 32 * ggml_tensor_overhead() + 8 * ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx   = ggml_init(ip);
+
+    const int64_t m = 4;
+    ggml_tensor * w   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_MXFP4, k, n, is_id ? n_exp : 1);
+    ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, m);       // one column per stream
+    ggml_tensor * ids = is_id ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, m) : nullptr;
+    ggml_tensor * op_m = is_id ? ggml_mul_mat_id(ctx, w, x, ids) : ggml_mul_mat(ctx, w, x);
+
+    ggml_tensor * op_1[4];
+    for (int64_t c = 0; c < m; ++c) {
+        ggml_tensor * xc = ggml_view_2d(ctx, x, k, 1, x->nb[1], c * x->nb[2]);
+        if (is_id) {
+            ggml_tensor * ic = ggml_view_2d(ctx, ids, 1, 1, ids->nb[1], c * ids->nb[1]);
+            op_1[c] = ggml_mul_mat_id(ctx, w, xc, ic);
+        } else {
+            op_1[c] = ggml_mul_mat(ctx, w, xc);
+        }
+    }
+
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, tc.repack_buft);
+    ggml_backend_buffer_t buf   = ggml_backend_alloc_ctx_tensors(ctx, tc.backend);
+
+    bool ok = true;
+    int  n_bad = 0;
+    if (!ggml_backend_dev_supports_op(tc.dev, op_m) || w->extra == nullptr) {
+        printf("  %-72s FAIL (not repacked)\n", name);
+        ok = false;
+    }
+
+    if (ok) {
+        const std::vector<uint8_t> wq = random_mxfp4(k, n * (is_id ? n_exp : 1));
+        ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
+
+        const std::vector<float> xv = random_f32((size_t) k * m);
+        ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+        if (is_id) {
+            const std::vector<int32_t> iv(m, 0);   // every column on expert 0 -> one kernel call, 4 columns
+            ggml_backend_tensor_set(ids, iv.data(), 0, iv.size() * sizeof(int32_t));
+        }
+
+        auto compute = [&](ggml_tensor * op) {
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, op);
+            const ggml_status st = ggml_backend_graph_compute(tc.backend, gf);
+            GGML_ASSERT(st == GGML_STATUS_SUCCESS);
+            std::vector<float> out(ggml_nelements(op));
+            ggml_backend_tensor_get(op, out.data(), 0, out.size() * sizeof(float));
+            return out;
+        };
+
+        // both dst layouts are [n, 1, m] (MUL_MAT_ID: [n, n_ids = 1, m]), so column c starts at c*n
+        const std::vector<float> o_m = compute(op_m);
+        for (int64_t c = 0; c < m; ++c) {
+            const std::vector<float> o_1 = compute(op_1[c]);
+            for (int64_t i = 0; i < n; ++i) {
+                if (memcmp(&o_1[i], &o_m[c * n + i], sizeof(float)) != 0) {
+                    n_bad++;
+                    break;
+                }
+            }
+        }
+        ok = n_bad == 0;
+        printf("  %-72s %s\n", name, ok ? "OK" : ("FAIL (" + std::to_string(n_bad) + " of 4 columns differ)").c_str());
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx);
+    ggml_free(ctx_w);
     return ok;
 }
 
@@ -258,6 +382,41 @@ int main(int argc, char ** argv) {
         tally(run_case(tc, true, 96, 20, t, 1, 6, 3, 3));
     }
     tally(run_case(tc, true, 512, 128, 33, 1, 16, 4, 1));
+
+    // task 030: prompt-processing GEMM. Column counts that exercise the 8-column GEMM tile and its odd tail
+    // (4-column GEMV columns are the old path); n = rows, m = src1 columns.
+    const int64_t mpp[] = { 5, 6, 7, 8, 9, 16, 17, 64, 512 };
+    for (int64_t m : mpp) {
+        tally(run_case(tc, false, 256, 64, m, 1, 0, 0, 0));
+    }
+    tally(run_case(tc, false, 1024, 132, 16, 1, 0, 0, 0));  // row tiles x 2 GEMM column chunks, odd group count
+    tally(run_case(tc, false, 2880, 68, 512, 1, 0, 0, 0));  // gpt-oss k, many columns
+
+    // MUL_MAT_ID with uneven per-expert row counts: 8 experts, 2 used per token, 64 and 512 tokens
+    for (int64_t t : { 64, 512 }) {
+        tally(run_case(tc, true, 512, 64, t, 1, 8, 2, 1));
+        tally(run_case(tc, true, 256, 128, t, 1, 8, 2, 2));
+    }
+    tally(run_case(tc, true, 96, 20, 5, 1, 4, 1, 1));  // 1 expert per token, 5 rows -> odd column tail
+    tally(run_case(tc, true, 256, 64, 3, 1, 8, 3, 1));  // 3 experts per token, 3 tokens -> uneven groups
+
+    // exact mode: power-of-two scales and exactly representable integer sums -> all paths bit-identical
+    tally(run_case(tc, false, 64, 64, 8, 1, 0, 0, 0, true));
+    tally(run_case(tc, false, 256, 64, 16, 1, 0, 0, 0, true));
+    tally(run_case(tc, false, 1024, 64, 5, 1, 0, 0, 0, true));
+    tally(run_case(tc, false, 1024, 64, 512, 1, 0, 0, 0, true));
+    tally(run_case(tc, true, 256, 64, 64, 1, 8, 2, 1, true));
+
+    // task 036: bitwise column invariance of the shared-weight kernel (what makes -np 2..3 lossless)
+    for (int64_t k : ks) {
+        for (int64_t n : ns) {
+            tally(run_columns_case(tc, false, k, n, 0));
+        }
+    }
+    tally(run_columns_case(tc, false, 1024, 1028, 0));
+    tally(run_columns_case(tc, true, 256, 64, 8));
+    tally(run_columns_case(tc, true, 96, 20, 6));
+    tally(run_columns_case(tc, true, 512, 128, 16));
 
     tally(check_unsupported(tc, 256, 6));
     tally(check_unsupported(tc, 64, 2));

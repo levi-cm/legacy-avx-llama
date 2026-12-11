@@ -19,6 +19,24 @@ struct llama_logger_state {
 
 static llama_logger_state g_logger_state;
 
+static void * llama_cpu_proc(const char * name) {
+    auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!dev) {
+        return nullptr;
+    }
+    return ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), name);
+}
+
+ggml_backend_buffer_type_t llama_numa_kv_buft(ggml_backend_buffer_type_t buft) {
+    using fn_t = ggml_backend_buffer_type_t (*)(void);
+    if (buft != ggml_backend_cpu_buffer_type()) {
+        return buft;
+    }
+    auto * fn = (fn_t) llama_cpu_proc("ggml_backend_cpu_numa_kv_buffer_type");
+    ggml_backend_buffer_type_t kv = fn ? fn() : nullptr;
+    return kv ? kv : buft;
+}
+
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
         return;

@@ -170,12 +170,56 @@ class Rendering(unittest.TestCase):
     def test_unknown_out_dir_is_usage_error(self):
         self.assertEqual(report.main(["--out", "/nonexistent/report-xyz"]), 2)
 
+    def test_numa_checks_collected(self):
+        # task 056: NUMA-CHECK lines from any log under report/ end up in one deduplicated table
+        with tempfile.TemporaryDirectory() as tmp:
+            out = make_tree(tmp)
+            with open(os.path.join(out, "numa-check.log"), "w") as f:
+                f.write("load ...\n"
+                        "NUMA-CHECK OK threads: --numa replicate, 32 thread(s) on node(s) 0,1,2,3 of 4\n"
+                        "NUMA-CHECK FAIL placement: 3 region(s) checked, mbind failed 1; sampled 24 page(s)\n")
+            os.makedirs(os.path.join(out, "op-profile"))
+            with open(os.path.join(out, "op-profile", "tiny-replicate-hier.log"), "w") as f:
+                f.write("NUMA-CHECK FAIL placement: 5 region(s) checked, mbind failed 2; sampled 40 page(s)\n")
+            run_report(out, os.path.join(out, "server.env"))
+            text = read(os.path.join(out, "REPORT.md"))
+            self.assertIn("### NUMA self-checks", text)
+            self.assertIn("1 FAIL, 1 OK", text)  # the two FAIL placement lines differ only in numbers
+            self.assertIn("op-profile/tiny-replicate-hier.log", text)
+            self.assertLess(text.index("| **FAIL** | placement"), text.index("| OK | threads"))
+
+    def test_no_numa_checks_is_stated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = make_tree(tmp)
+            run_report(out, os.path.join(out, "server.env"))
+            self.assertIn("No `NUMA-CHECK` lines", read(os.path.join(out, "REPORT.md")))
+
     def test_tune_absent_is_stated(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = make_tree(tmp)
             run_report(out, os.path.join(out, "server.env"))
             self.assertIn("did not produce a profile",
                           read(os.path.join(out, "REPORT.md")))
+
+    def test_exec_prefix_is_marked_as_test_mode(self):
+        """--exec-prefix runs: REPORT.md must say the numbers are emulated, and the
+        prefix itself is kept (it contains no host name)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = make_tree(tmp)
+            with open(os.path.join(out, "kit-run.txt"), "w") as f:
+                f.write("kit_version=0.1.0\nstarted_epoch=%d\n"
+                        "exec_prefix=qemu-x86_64 -cpu SandyBridge\n" % 1765000000)
+            self.assertEqual(run_report(out, os.path.join(out, "server.env")), 0)
+            text = read(os.path.join(out, "REPORT.md"))
+            self.assertIn("TEST MODE", text)
+            self.assertIn("qemu-x86_64 -cpu SandyBridge", text)
+            self.assertIn("not from this machine's CPU", text)
+
+    def test_no_exec_prefix_has_no_test_mode_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = make_tree(tmp)
+            run_report(out, os.path.join(out, "server.env"))
+            self.assertNotIn("TEST MODE", read(os.path.join(out, "REPORT.md")))
 
 
 if __name__ == "__main__":

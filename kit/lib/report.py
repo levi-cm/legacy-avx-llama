@@ -320,12 +320,135 @@ def profile_section(out):
     return lines
 
 
-def kit_started(out):
+def kit_value(out, key):
     for line in read_text(os.path.join(out, "kit-run.txt")).splitlines():
-        if line.startswith("started_epoch="):
-            value = line.split("=", 1)[1].strip()
-            if value.isdigit():
-                return int(value)
+        if line.startswith(key + "="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+NUMA_CHECK_RE = re.compile(r"NUMA-CHECK (OK|WARN|FAIL) ([a-z ]+?):\s*(.*)")
+
+
+def numa_check_lines(out):
+    """task 056: the engine's / llama-snb-tune's 'NUMA-CHECK <level> <topic>: ...' self-check lines from
+    every log under report/, deduplicated (number fields folded so repeated runs collapse)."""
+    seen = {}
+    for path in walk_files(out):
+        if not path.endswith((".log", ".md", ".txt")):
+            continue
+        rel = os.path.relpath(path, out).replace(os.sep, "/")
+        for line in (read_text(path) or "").splitlines():
+            m = NUMA_CHECK_RE.search(line)
+            if not m:
+                continue
+            level, topic, msg = m.group(1), m.group(2).strip(), m.group(3).strip()
+            key = (level, topic, re.sub(r"\d+(\.\d+)?", "#", msg))
+            if key not in seen:
+                seen[key] = {"level": level, "topic": topic, "msg": msg, "files": []}
+            if rel not in seen[key]["files"]:
+                seen[key]["files"].append(rel)
+    order = {"FAIL": 0, "WARN": 1, "OK": 2}
+    return sorted(seen.values(), key=lambda e: (order.get(e["level"], 3), e["topic"]))
+
+
+def numa_check_section(out):
+    entries = numa_check_lines(out)
+    if not entries:
+        return ["No `NUMA-CHECK` lines in the logs (single-node box, or no NUMA run happened: "
+                "see `report/numa-check.log`)."]
+    counts = {}
+    for e in entries:
+        counts[e["level"]] = counts.get(e["level"], 0) + 1
+    lines = ["Engine self-checks (pinning, thread->node split, mbind placement verified with "
+             "`move_pages`): %s." % ", ".join("%d %s" % (counts[k], k) for k in ("FAIL", "WARN", "OK")
+                                             if counts.get(k)), ""]
+    rows = []
+    for e in entries[:40]:
+        files = ", ".join("`%s`" % f for f in e["files"][:3]) + (" ..." if len(e["files"]) > 3 else "")
+        rows.append(("**%s**" % e["level"] if e["level"] != "OK" else "OK", e["topic"], e["msg"][:400], files))
+    lines += md_table(["level", "check", "message", "seen in"], rows)
+    if len(entries) > 40:
+        lines.append("")
+        lines.append("(%d more, see the logs)" % (len(entries) - 40))
+    return lines
+
+
+
+
+def human_bytes(n):
+    n = float(n or 0)
+    if n >= 1e9:
+        return "%.2f GB" % (n / 1e9)
+    return "%.1f MB" % (n / 1e6)
+
+
+def op_profile_section(out):
+    files = sorted(glob.glob(os.path.join(out, "op-profile", "*.json")))
+    if not files:
+        return []
+    lines = []
+    for path in files:
+        name = os.path.splitext(os.path.basename(path))[0]
+        data = load_json(path)
+        if not data:
+            lines.append("- `report/op-profile/%s.json` is not valid JSON (see the stage log)." % name)
+            continue
+        build = data.get("build") or {}
+        graphs = data.get("graphs") or {}
+        totals = data.get("totals") or {}
+        barrier = build.get("barrier") or {}
+        numa = build.get("numa") or {}
+        layouts = ", ".join("%s %s" % (l.get("name"), human_bytes(l.get("bytes")))
+                            for l in (build.get("layouts") or []))
+        repack = ", ".join("%s %s" % (r.get("type"), human_bytes(r.get("bytes")))
+                           for r in (build.get("repack_types") or []))
+        lines += ["### `%s`" % name, ""]
+        lines.append("- %s decode graphs (batch %s), %s threads, barrier %s/%s groups, %s NUMA "
+                     "node(s), %s replica(s)%s" % (
+                         graphs.get("recorded"), graphs.get("batch"), build.get("threads"),
+                         barrier.get("mode"), barrier.get("groups"), numa.get("nodes"),
+                         numa.get("replicas"), " (fake nodes)" if numa.get("replicas_fake") else ""))
+        if layouts:
+            lines.append("- weight layouts: %s" % layouts)
+        if repack:
+            lines.append("- repacked weight types: %s" % repack)
+        lines.append("- per token: **%.3f ms** wall = %.3f ms node spans + %.3f ms barrier/idle "
+                     "(%.1f %%), %.1f nodes, %s weights read" % (
+                         float(totals.get("wall_ms_per_token") or 0),
+                         float(totals.get("node_ms_per_token") or 0),
+                         float(totals.get("sync_ms_per_token") or 0),
+                         100.0 * float(totals.get("sync_share") or 0),
+                         float(totals.get("nodes_per_token") or 0),
+                         human_bytes(1e9 * float(totals.get("weight_gb_per_token") or 0))))
+        rows = (data.get("by_op") or [])[:8]
+        if rows:
+            lines.append("")
+            lines += md_table(
+                ["op", "nodes/token", "ms/token", "sync ms", "MB read", "GB/s"],
+                [("`%s`" % r.get("op"), "%.1f" % float(r.get("nodes_per_token") or 0),
+                  "%.3f" % float(r.get("wall_ms_per_token") or 0),
+                  "%.3f" % float(r.get("sync_ms_per_token") or 0),
+                  "%.1f" % (1000.0 * float(r.get("weight_gb_per_token") or 0)),
+                  "%.1f" % float(r.get("achieved_gbps") or 0)) for r in rows])
+        lines.append("")
+    if lines:
+        lines.append("Full tables: `report/op-profile/<tag>-<numa>-<barrier>.md`; JSON schema in "
+                     "`docs/research/op-profile.md`. `sync` is the barrier/idle gap per node.")
+        lines.append("")
+    return lines
+
+
+    for line in read_text(os.path.join(out, "kit-run.txt")).splitlines():
+        if line.startswith(key + "="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def kit_started(out):
+    value = kit_value(out, "started_epoch")
+    if value.isdigit():
+        return int(value)
     return None
 
 
@@ -401,10 +524,20 @@ def build_report(args):
     L.append("Build flags: `-DCMAKE_BUILD_TYPE=Release`, `-march=sandybridge "
              "-mtune=sandybridge`, `GGML_NATIVE=OFF`, `GGML_AVX=ON`, `GGML_SSE42=ON`, "
              "`GGML_AVX2/FMA/F16C/BMI2/AVX512=OFF`.")
+    exec_prefix = kit_value(out, "exec_prefix")
+    if exec_prefix:
+        L.append("")
+        L.append("> **TEST MODE**: this run executed the built binaries through `%s`. The "
+                 "numbers below come from that emulated run, not from this machine's CPU; do "
+                 "not use them as target budgets." % exec_prefix)
     L.append("")
 
     L += ["## 5. Autotune profile", ""]
     L += profile_section(out)
+    L.append("")
+
+    L += ["### NUMA self-checks", ""]
+    L += numa_check_section(out)
     L.append("")
 
     L += ["## 6. Benchmarks", ""]
@@ -417,6 +550,7 @@ def build_report(args):
                  "`--model /path/to/model.gguf` to add TG/PP tables.")
         L.append("")
     L += bench_sections(out)
+    L += op_profile_section(out)
     L.append("")
 
     L += ["## 7. Server configuration (D27)", ""]
