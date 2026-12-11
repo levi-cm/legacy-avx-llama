@@ -508,6 +508,12 @@ int main(int argc, char ** argv) {
     }
     printf("test-numa-repack: %d node(s), %d thread(s), GGML_NUMA_REPACK=%d, extra buffer types: %s\n", E.n, E.nth,
            E.numa_repack ? 1 : 0, order.c_str());
+    if (!ggml_cpu_has_avx() || ggml_cpu_has_avx2()) {
+        // the SNB layouts (MXFP4 R4, Q8_0 R4) exist only in AVX1 builds; the real-mode check above runs anywhere
+        printf("test-numa-repack: SKIP (not an AVX1/Sandy Bridge build: no SNB repack layouts)\n");
+        ggml_backend_free(E.be);
+        return 0;
+    }
     if (E.n < 2 || !E.packed || !E.repl || !E.shard || !E.repack || !E.snb_q8) {
         fprintf(stderr, "FAIL: needs >= 2 (fake) nodes, the NUMA buffer types, CPU_REPACK and CPU_SNB_Q8_0 (SNB build)\n");
         return 1;
