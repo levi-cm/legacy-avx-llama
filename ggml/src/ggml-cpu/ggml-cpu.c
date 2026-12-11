@@ -3788,7 +3788,16 @@ struct ggml_cplan ggml_graph_plan(
                         // task 039: SNB prefill path for shared q8_0 K/V rows (fa-prefill-snb.h)
                         const size_t pf_snb = sizeof(float)*ggml_fa_pf_wsize(DK, DV)*n_tasks;
 
-                        cur += MAX(MAX(prefill, decode), pf_snb);
+                        // Q8_0 K/V decode with heads as columns (task 026): per-thread Q pack,
+                        // VKQ accumulators for n_q*GGML_FA_HC_MAX_HEADS heads, block scales
+                        size_t hc = 0;
+                        if (node->src[1]->type == GGML_TYPE_Q8_0 && node->src[2]->type == GGML_TYPE_Q8_0 &&
+                            DK % QK8_0 == 0 && DV % QK8_0 == 0) {
+                            hc = ggml_fa_q8_0_hc_thread_size(DK/QK8_0, DV/QK8_0,
+                                    MIN(node->src[0]->ne[1], GGML_FA_HC_MAX_Q), GGML_FA_HC_MAX_HEADS)*n_tasks;
+                        }
+
+                        cur += MAX(MAX(prefill, decode), MAX(pf_snb, hc));
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {

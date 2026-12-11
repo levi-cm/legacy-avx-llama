@@ -9,6 +9,27 @@
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
 
+// Flash-attention decode on a Q8_0 K/V cache with heads as columns (task 026): at most this many
+// query heads that share a K/V row, and this many query rows (decode streams), are processed
+// together. See ggml_compute_forward_flash_attn_ext_q8_0_hc in ops.cpp.
+#define GGML_FA_HC_MAX_Q     4
+#define GGML_FA_HC_MAX_HEADS 8
+// heads per KQ pass: the KQ dot keeps one float accumulator per head, and 5+ of them spill the
+// SNB register file (4: 5.8 MAC/cycle, 8: 4.4 MAC/cycle by uiCA/llvm-mca, see the task 026 PR)
+#define GGML_FA_HC_KQ_HEADS  4
+
+// Per-thread work buffer of that path, in bytes: n_q*n_h VKQ accumulators of DV floats, the same
+// number of quantized Q rows and their fp32 block scales, the K/V row block scales and the softmax
+// weights. ggml_compute_forward_flash_attn_ext_q8_0_hc in ops.cpp lays its scratch out the same way.
+static inline size_t ggml_fa_q8_0_hc_thread_size(int64_t nb_k, int64_t nb_v, int64_t n_q, int64_t n_h) {
+    const int64_t n_state  = n_q*n_h;
+    const int64_t n_floats = n_state*(nb_v*32) + n_state*nb_k + nb_k + nb_v + n_state + 4;
+    const int64_t q_bytes  = n_state*nb_k*ggml_type_size(GGML_TYPE_Q8_0);
+    // + 2*32: the VKQ accumulators are 32-byte aligned (one load instead of a 128-bit load plus an
+    // insert per accumulator), the Q pack follows at a 16-byte boundary
+    return sizeof(float)*n_floats + q_bytes + 2*32;
+}
+
 #ifdef __cplusplus
 
 #include <cstdlib>
