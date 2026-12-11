@@ -1357,21 +1357,32 @@ static void test_load_budget() {
     CHECK(llama_numa_load_preference("blk.0.ffn_up_exps.weight", expert_ne) ==
           LLAMA_NUMA_PLACE_SHARD_ROWS);
     CHECK(llama_numa_load_preference("token_embd.weight", nullptr) == LLAMA_NUMA_PLACE_INTERLEAVE);
-    CHECK(llama_numa_load_preference("per_layer_token_embd.weight", nullptr) == LLAMA_NUMA_PLACE_INTERLEAVE);
+    // task 076: the Engram/PLE table is row-split by node (CPU_NUMA_ROWS), not interleaved
+    CHECK(llama_numa_load_preference("per_layer_token_embd.weight", nullptr) == LLAMA_NUMA_PLACE_SHARD_ROWS);
+    CHECK(llama_numa_load_class_of("per_layer_token_embd.weight", nullptr) == LLAMA_NUMA_LOAD_ENGRAM);
+    CHECK(llama_numa_load_class_of("blk.0.ffn_up_exps.weight", expert_ne) == LLAMA_NUMA_LOAD_EXPERTS);
+    CHECK(llama_numa_load_class_of("token_embd.weight", nullptr) == LLAMA_NUMA_LOAD_LOOKUP);
+    CHECK(llama_numa_load_class_of("output.weight", nullptr) == LLAMA_NUMA_LOAD_LOOKUP);
+    CHECK(llama_numa_load_class_of("blk.0.attn_q.weight", nullptr) == LLAMA_NUMA_LOAD_DENSE);
     CHECK(llama_numa_load_preference("output.weight", nullptr) == LLAMA_NUMA_PLACE_INTERLEAVE);
     CHECK(llama_numa_load_preference("blk.0.attn_q.weight", nullptr) == LLAMA_NUMA_PLACE_REPLICATE);
     const std::vector<llama_numa_profile_node> nodes = {{0, 100000}, {1, 200000}};
     const std::vector<llama_numa_load_item> items = {
         {"blk.0.attn_q.weight", LLAMA_NUMA_PLACE_REPLICATE, {10000, 10000}},
-        {"blk.0.ffn_up_exps.weight", LLAMA_NUMA_PLACE_SHARD_ROWS, {4096, 8192}, LLAMA_NUMA_PLACE_SHARD_ROWS},
-        {"token_embd.weight", LLAMA_NUMA_PLACE_INTERLEAVE, {1000, 1000}, LLAMA_NUMA_PLACE_INTERLEAVE},
+        {"blk.0.ffn_up_exps.weight", LLAMA_NUMA_PLACE_SHARD_ROWS, {4096, 8192}, LLAMA_NUMA_LOAD_EXPERTS},
+        {"token_embd.weight", LLAMA_NUMA_PLACE_INTERLEAVE, {1000, 1000}, LLAMA_NUMA_LOAD_LOOKUP},
+        {"per_layer_token_embd.weight", LLAMA_NUMA_PLACE_SHARD_ROWS, {4096, 0}, LLAMA_NUMA_LOAD_ENGRAM},
     };
     const auto pass = llama_numa_load_check(nodes, items, 10000);
     CHECK(pass.feasible);
     CHECK(pass.budget[0] == 85000 && pass.budget[1] == 180000);
-    CHECK(pass.used[0] == 15096 && pass.used[1] == 19192);
-    CHECK(pass.by_placement[LLAMA_NUMA_PLACE_SHARD_ROWS][1] == 8192);
-    CHECK(pass.by_class[LLAMA_NUMA_PLACE_INTERLEAVE][0] == 1000);
+    CHECK(pass.used[0] == 19192 && pass.used[1] == 19192);
+    CHECK(pass.by_placement[LLAMA_NUMA_PLACE_SHARD_ROWS][0] == 8192 && pass.by_placement[LLAMA_NUMA_PLACE_SHARD_ROWS][1] == 8192);
+    CHECK(pass.by_class[LLAMA_NUMA_LOAD_LOOKUP][0] == 1000);
+    CHECK(pass.by_class[LLAMA_NUMA_LOAD_EXPERTS][1] == 8192 && pass.by_class[LLAMA_NUMA_LOAD_ENGRAM][0] == 4096 &&
+          pass.by_class[LLAMA_NUMA_LOAD_ENGRAM][1] == 0);
+    CHECK(pass.kv_per_node == 10000);
+    CHECK(llama_numa_load_summary(nodes, pass).find("engram-rows=4096") != std::string::npos);
     CHECK(!llama_numa_load_check({{0, 12000}, {1, 200000}}, items, 0).feasible);
     CHECK(!llama_numa_load_check(nodes, items, 200000).feasible);
     CHECK(!llama_numa_load_check({}, items, 0).feasible);
@@ -1380,7 +1391,7 @@ static void test_load_budget() {
         {"a", LLAMA_NUMA_PLACE_REPLICATE, {UINT64_MAX, UINT64_MAX}},
         {"b", LLAMA_NUMA_PLACE_REPLICATE, {1, 1}}}, 0);
     CHECK(!overflow.feasible && overflow.used[0] == UINT64_MAX);
-    std::printf("load plan: placement, padded unequal shards, per-node refusal, KV reservation OK\n");
+    std::printf("load plan: placement, padded unequal shards, Engram row split, per-node refusal, KV reservation OK\n");
 }
 
 static void test_load_target_shapes(const char * label, const std::vector<llama_numa_tensor> & tensors,
@@ -1389,7 +1400,8 @@ static void test_load_target_shapes(const char * label, const std::vector<llama_
     std::vector<llama_numa_load_item> items;
     for (const auto & t : tensors) {
         const auto placement = llama_numa_load_preference(t.name.c_str(), t.ne);
-        llama_numa_load_item item{t.name, placement, std::vector<uint64_t>(4), placement};
+        llama_numa_load_item item{t.name, placement, std::vector<uint64_t>(4),
+                                  llama_numa_load_class_of(t.name.c_str(), t.ne)};
         for (int i = 0; i < 4; ++i) {
             if (placement == LLAMA_NUMA_PLACE_REPLICATE) {
                 item.node_bytes[i] = t.bytes;
@@ -1406,9 +1418,17 @@ static void test_load_target_shapes(const char * label, const std::vector<llama_
         }
         items.push_back(std::move(item));
     }
-    // Same conservative x1 KV reservation as load: full estimated cache capacity per node.
+    // Same KV reservation as load: one full cache copy per node (CPU_NUMA_KV replicas, task 076).
     const auto result = llama_numa_load_check(nodes, items, kv_bytes_per_token * 131072);
     CHECK(result.feasible);
+    // task 076: no node holds more than ~1/4 of the Engram table (+ one row-granule / page of slop)
+    uint64_t engram_total = 0;
+    for (int i = 0; i < 4; ++i) {
+        engram_total += result.by_class[LLAMA_NUMA_LOAD_ENGRAM][i];
+    }
+    for (int i = 0; i < 4; ++i) {
+        CHECK(result.by_class[LLAMA_NUMA_LOAD_ENGRAM][i] <= engram_total / 4 + engram_total / 1000 + 4096);
+    }
     std::printf("\n%s (128K, synthetic tensor shapes, no model data):\n%s",
         label, llama_numa_load_summary(nodes, result).c_str());
 }
