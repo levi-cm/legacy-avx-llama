@@ -4062,6 +4062,13 @@ static int ggml_cpu_try_norm_pack(struct ggml_compute_params * params,
         if (r4) {
             pack.stride = pack.r4.stride;
         } else {
+            // The plain dense PP path may use tiled/llamafile directly from F32.
+            // Only prepack where the consumer is guaranteed to need vec_dot_type.
+            if (consumer->op == GGML_OP_MUL_MAT &&
+                (src1->ne[1] > GGML_CPU_BATCH_INVARIANT_N ||
+                 ggml_get_op_params_i32(consumer, 1) == GGML_HINT_SRC0_IS_HADAMARD)) {
+                continue;
+            }
             size_t ignored;
             if (ggml_cpu_extra_work_size(params->nth, consumer, &ignored)) {
                 continue; // other repack layouts are not row-local

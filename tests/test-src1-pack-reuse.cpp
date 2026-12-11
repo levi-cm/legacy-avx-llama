@@ -560,8 +560,11 @@ int main(int argc, char ** argv) {
     for (int t = 1; t <= n_threads; ++t) {
         for (int64_t rows : {1, 2, 7, 64}) {
             for (bool mul : {false, true}) {
-                test_norm_pack(t, rows, GGML_TYPE_Q8_0, replica, false, mul, true);
-                test_norm_pack(t, rows, GGML_TYPE_Q4_K, replica, false, mul, false);
+                if (rows <= 16) {
+                    test_norm_pack(t, rows, GGML_TYPE_Q8_0, replica, false, mul, true);
+                    test_norm_pack(t, rows, GGML_TYPE_Q4_K, replica, false, mul, false);
+                }
+                test_norm_pack(t, rows, GGML_TYPE_Q8_0, nullptr, false, mul, true, true);
                 test_norm_pack(t, rows, GGML_TYPE_Q4_K, nullptr, false, mul, false, true);
                 if (repack) {
                     for (auto type : { GGML_TYPE_MXFP4, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL,
