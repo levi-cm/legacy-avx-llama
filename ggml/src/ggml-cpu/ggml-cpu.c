@@ -3220,6 +3220,7 @@ struct ggml_cplan ggml_graph_plan(
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+static bool ggml_cpu_disable_moe_fusion = false;  // GGML_CPU_DISABLE_MOE_FUSION=1: only the MoE gate+up+GLU fusion (task 022)
 
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
@@ -3232,6 +3233,23 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (node->op == GGML_OP_MUL_MAT_ID && !ggml_cpu_disable_moe_fusion && node_n + 2 < cgraph->n_nodes) {
+        // MoE gate+up+GLU (task 022): MUL_MAT_ID(w_gate, x, ids), MUL_MAT_ID(w_up, x, ids), GLU(gate, up) in either
+        // matmul order -> one pass that writes only the GLU output. The extra buffer type decides whether it can
+        // (same traits for both weights, same x and ids, supported GLU op); otherwise the three nodes run as usual.
+        struct ggml_tensor * next = cgraph->nodes[node_n + 1];
+        struct ggml_tensor * glu  = cgraph->nodes[node_n + 2];
+        if (next->op == GGML_OP_MUL_MAT_ID && glu->op == GGML_OP_GLU && glu->src[1] != NULL &&
+            ((glu->src[0] == node && glu->src[1] == next) || (glu->src[0] == next && glu->src[1] == node))) {
+            const enum ggml_op ops[]     = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+            const int          outputs[] = { node_n + 2 };
+            if (ggml_can_fuse_subgraph(cgraph, node_n, 3, ops, outputs, 1) &&
+                ggml_cpu_extra_compute_forward_mmid_glu(params, glu->src[0], glu->src[1], glu)) {
+                return 2;
+            }
+        }
+    }
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
@@ -4125,6 +4143,10 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+        }
+        {
+            const char * env = getenv("GGML_CPU_DISABLE_MOE_FUSION");
+            ggml_cpu_disable_moe_fusion = (env != NULL && atoi(env) == 1);
         }
 
         is_first_call = false;
