@@ -366,6 +366,40 @@ static void test_mul_mat_id_tiled(int n_threads) {
     ggml_free(ctx);
 }
 
+// Two routed matmuls share src1 but not the row map. The second map includes
+// duplicates and skipped slots, so stale row counts or mappings cannot pass.
+static void test_two_mmid(int n_threads, ggml_type type) {
+    const int64_t K = 256, M = 64, E = 4, T = 17, U = 2;
+    std::mt19937 rng(750);
+    ggml_context * ctx = new_ctx();
+    ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, U, T);
+    fill_random((float *) x->data, ggml_nelements(x), rng, 0.5f);
+    ggml_tensor * outs[2];
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 128, false);
+    for (int j = 0; j < 2; ++j) {
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, type, K, M, E);
+        std::vector<float> tmp(K * M * E);
+        fill_random(tmp.data(), tmp.size(), rng, 1.0f);
+        ggml_quantize_chunk(type, tmp.data(), w->data, 0, M * E, K, nullptr);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, U, T);
+        for (int64_t i = 0; i < U * T; ++i) {
+            ((int32_t *) ids->data)[i] = j == 0 ? (int32_t) (i % E) : (i % 3 == 0 ? -1 : 3);
+        }
+        outs[j] = ggml_mul_mat_id(ctx, w, x, ids);
+        ggml_build_forward_expand(gf, outs[j]);
+    }
+    compute(gf, n_threads, false);
+    ggml_tensor * refs[] = {copy_tensor(ctx, outs[0]), copy_tensor(ctx, outs[1])};
+    for (auto * out : outs) {
+        memset(out->data, 0xFF, ggml_nbytes(out));
+    }
+    compute(gf, n_threads, true);
+    printf("two MUL_MAT_IDs sharing src1, type=%s, threads=%d\n", ggml_type_name(type), n_threads);
+    compare("first MMID (pack)", outs[0], refs[0]);
+    compare("second MMID (reuse, different map)", outs[1], refs[1]);
+    ggml_free(ctx);
+}
+
 int main(int argc, char ** argv) {
     int n_threads = 2;
     for (int i = 1; i < argc; i++) {
@@ -391,6 +425,8 @@ int main(int argc, char ** argv) {
         test_read_only_between(t);
         test_mul_mat_id(t);
         test_mul_mat_id_tiled(t);
+        test_two_mmid(t, GGML_TYPE_Q8_0);
+        test_two_mmid(t, GGML_TYPE_Q4_K);
     }
     test_shared_src1(n_threads, true);
 

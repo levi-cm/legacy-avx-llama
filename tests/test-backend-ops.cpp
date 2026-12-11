@@ -13557,6 +13557,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snb_gate<test_mul_mat_id_dup>(type, GGML_TYPE_F32, 4, 4, true, 20, 9, k));
         test_cases.emplace_back(new test_snb_gate<test_mul_mat_id_dup>(type, GGML_TYPE_F32, 4, 4, false, 20, 17, k, 0, true));
         test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 4, 2, false, 21, 17, k));
+        // Target-like expert cardinality with only a few active slots; keep the weight rows small.
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 256, 8, true, 4, 1, k));
+        // Highly skewed, repeated IDs over a long PP batch (far beyond n_tokens entries in one map).
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id_dup>(type, GGML_TYPE_F32, 2, 2, false, 4, 512, k));
     }
 
     // unary ops
