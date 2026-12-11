@@ -5,6 +5,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **071 merged (#60)**: gate test `numa-spec-invariance` — speculative verify batches n = 1..16 bit-identical to n = 1 on 2 and
+  4 fake NUMA nodes for every SNB R4 format (MXFP4, Q8_0, Q4_K, Q4_0, IQ4_NL, IQ4_XS, Q6_K; mixed fixture generated in the gate), plus
+  a real 2-node SandyBridge QEMU run. Gate on #60 + main (incl. #58) PASS.
+- 2026-12-11 · **070 merged (#55)** after re-gating: decode lightning-indexer 6-row × 2-head tiling, bit-identical (180/180), 1.20–1.27×
+  per row (GCC model) ≈ 1.4 % GLM-5.3 TG @128K per #56. `GGML_INDEXER_TG_TILE=0` restores #16's loop. Gate on #55 + main PASS.
 - 2026-12-11 · **068 merged (#58)**: Q4_K R4 8-column PP GEMM (AVX1), dispatch only above n = 16 (MUL_MAT and, with the orchestrator's
   8bde286, MUL_MAT_ID by token batch per the 075 rule). GCC-modelled PP 1.28× vs #25's 4-column path (#56: ≈ +14 % GLM PP). Truth
   check vs F32: ratio 1.000 (tiny glm-dsa) / 0.998 (tiny llama). Gate on #58 + main PASS (597/597).
@@ -399,8 +404,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
 | 055 kv-placement (Opus) | claude | #57 | done; conflicts with #53 → task 076 reconciles |
 | 076 numa-plan-kv-engram (Opus) | claude | – | running |
-| 077 graph-reference-review (Opus) | claude | – | starting |
-| 078 server-lan-review (Opus) | claude | – | starting |
+| 077 graph-reference-review (Opus) | claude | – | running (retry after start failure) |
+| 078 server-lan-review (Opus) | claude | – | running (retry after start failure) |
 | 056 numa-review (Opus) | – | – | starting |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
@@ -414,8 +419,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 067 numa-plan-at-load (Sol) | codex | #53 | **merged** |
 | 068 q4k-pp-gemm (Sol) | codex | #58 | **merged** |
 | 069 q6k-numa-opt-in (Sol) | codex | #54 | **merged** |
-| 070 indexer-tg-tiling (Sol) | codex | #55 | reopened (1.4 % after #56), gating |
-| 071 numa-spec-invariance (Sol) | codex | #60 | gating |
+| 070 indexer-tg-tiling (Sol) | codex | #55 | **merged** |
+| 071 numa-spec-invariance (Sol) | codex | #60 | **merged** |
 | 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | #52 | **merged** |
 | 073 perf-budget-v2 (Sol) | codex | #56 | **merged** |
 | 074 fa-edge-review (Sol) | codex | – | starting |
