@@ -28,6 +28,13 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **027 merged (#70)**: merge-gate item 2 enforced on Windows — `snb_scan.py --objs BUILD_DIR` scans the project's own
+  objects with per-function attribution (dumpbin COMDAT symbols); new gate stage `scan-objects` FAILs on any hit not in the reviewed
+  `docs/toolchain/scan-allow.txt` (`object:function:mnemonic # reason`); the binary scan stays WARN and says why (CRT/STL only).
+  `/arch:AVX` now on every MSVC target. Finding: `/arch:AVX` does not remove the hits — MSVC vectorizes AVX2 bodies behind
+  `__isa_available` checks and embeds `wmemcmp/wmemchr` helpers; all 98 sites disassembled, runtime-guarded, allow-listed (vpsravd
+  in iq2/iq3 init, dr_flac lzcnt, STL tzcnt, wmem*). Classifier fix: `zmm` inside mangled `@ZMMM@` gave 52 bogus AVX-512 hits.
+  Planted AVX2 object → gate FAIL with attribution. Gate on #70 + main PASS; post-merge main gate running (checks #73's new objects).
 - 2026-12-11 · **081 merged (#73)** (Opus; Sol lane started without tools): DSV4.1's grouped 3-D `wo_a` on Q8_0 R4 (TG, 5–16 verify,
   PP GEMM; `CPU_NUMA_REPL_PACKED` under NUMA), byte-neutral (slices keep their GGUF offsets), per-slice bit-identical to the 2-D R4
   path, broadcast like mainline, permuted src1 read by stride in the pack. `numa-repl.cpp`: a layout that cannot run the op at all no
@@ -470,7 +477,7 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 | 024 numa-planner-v2 | pi | #22 | **merged** |
 | 025 q4_K-tg-kernel | pi (+025b rework) | #25 | **merged** |
 | 026 fa-q8_0-decode | pi | #28 | **merged** |
-| 027 scan-object-attribution | – | – | starting |
+| 027 scan-object-attribution | pi | #70 | **merged** |
 | 028 tiny-ops-round2 | pi | #20 | **merged** |
 | 029 kit-e2e-qemu | pi | #65 | **merged** (M1) |
 | 030 mxfp4-pp-gemm | pi | #21 | **merged** |
