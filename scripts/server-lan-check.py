@@ -369,6 +369,8 @@ def main():
 
     if not os.path.isfile(args.bin) and os.path.isfile(args.bin + ".exe"):
         args.bin += ".exe"
+    # absolute native paths: SDE cannot launch a relative forward-slash path on Windows
+    args.bin, args.model = os.path.abspath(args.bin), os.path.abspath(args.model)
     for p in (args.bin, args.model, args.server_src):
         if not os.path.isfile(p):
             print("server-lan-check: not found: %s" % p, file=sys.stderr)
