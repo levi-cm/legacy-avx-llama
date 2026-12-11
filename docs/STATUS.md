@@ -13,6 +13,10 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **038 merged (#36)**: opt-in per-node profiler (`ggml-profile.{h,cpp}`, `GGML_CPU_PROFILE`): time, thread-0 work,
+  straggler, barrier/idle gap, weight bytes actually read (MUL_MAT_ID: deduped active experts) → per (op,type,role) JSON + md with the
+  build config; kit stage 7 runs it for {distribute, replicate} × {flat, hier}; `tools/costmodel/calibrate.py` compares a real profile
+  with the model. Logits byte-identical off/on. Full gate + kit tests on #36 + main PASS.
 - 2026-12-11 · **003 merged (#37)** (finished by the orchestrator): `scripts/tiny-models/gen_tiny.py` (5 archs, random weights,
   peaked logits; models in `.dev/models/tiny/`, used by every lane) + `scripts/kld.sh` (KLD/top-1 harness, numerics / bitexact /
   cross-isa modes, optional SDE). The lane hung ~6 h in an interactive `git rebase --continue` (editor) → cancelled, vim killed,
@@ -243,12 +247,16 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
 | 036 multi-stream-serving | pi | #30 | **merged** |
 | 037 glm-dsa-long-context | – | – | starting |
-| 038 op-profile-for-kit | – | – | starting |
+| 038 op-profile-for-kit | pi | #36 | **merged** |
 | 039 long-prefill (Opus) | claude | #34 | **merged** |
 | 040 numa-aware-repack (Opus) | – | – | starting |
 | 041 fa-decode-kv-split | – | – | starting |
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
+| 045 iq4-q4_0-pp-gemm | – | – | starting |
+| 046 fa-prefill-residual | – | – | starting |
+| 048 indexer-prefill-gemm | – | – | starting |
+| 049 prefix-cache | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
