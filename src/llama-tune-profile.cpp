@@ -422,6 +422,7 @@ void parse_tuning(const JValue & root, llama_tune_profile & p) {
     p.threads_per_node = j_int(tuning->find("threads_per_node"), 0);
     p.ht_tg            = j_int(tuning->find("ht_tg"), -1);
     p.ht_pp            = j_int(tuning->find("ht_pp"), -1);
+    p.pp_threads_per_node = j_int(tuning->find("pp_threads_per_node"), 0);
     j_string(tuning->find("numa_mode"), p.numa_mode);
     j_string(tuning->find("barrier"),   p.barrier);
     {
@@ -601,11 +602,15 @@ llama_tune_plan llama_tune_plan_compute(const llama_tune_profile & profile, cons
     if (user.n_threads_batch > 0) {
         plan.notes.push_back(format("-tb %d kept (explicit flag wins over the profile)",
                                     static_cast<int>(user.n_threads_batch)));
-    } else if (profile.has_tuning && profile.ht_pp >= 0 && (tpn > 0 || cores_per_node > 0)) {
-        // PP threads follow the measured TG threads per node (the tool measured the 4-column proxy at
-        // the same thread counts); HT doubles that count when the 4-column sweep preferred it.
-        const int32_t base     = tpn > 0 ? tpn : cores_per_node;
-        const int32_t per_node = profile.ht_pp > 0 ? 2 * base : base;
+    } else if (profile.has_tuning && (profile.pp_threads_per_node > 0 ||
+                                      (profile.ht_pp >= 0 && (tpn > 0 || cores_per_node > 0)))) {
+        // the measured 4-column winner when the profile has it (that is the comparison the ht_pp
+        // decision was made from); otherwise HT doubles the TG count per node
+        int32_t per_node = profile.pp_threads_per_node;
+        if (per_node <= 0) {
+            const int32_t base = tpn > 0 ? tpn : cores_per_node;
+            per_node = profile.ht_pp > 0 ? 2 * base : base;
+        }
         plan.n_threads_batch = clamp_threads(per_node * profile.n_nodes, user.logical_cpus, plan.notes);
         plan.notes.push_back(format("batch threads %d = %d per node x %d node(s), hyperthreading %s (PP measurement)",
                                     static_cast<int>(plan.n_threads_batch), static_cast<int>(per_node),
@@ -617,6 +622,11 @@ llama_tune_plan llama_tune_plan_compute(const llama_tune_profile & profile, cons
         plan.notes.push_back("single NUMA node: no NUMA strategy applied");
     } else if (user.numa_set) {
         plan.notes.push_back("--numa kept (explicit flag wins over the profile)");
+    } else if (user.cpumask_set) {
+        // the engine's NUMA strategies pin each thread to a whole node, which would replace the
+        // user's -C/-Cr mask: an explicit affinity request wins over profile-driven pinning
+        plan.notes.push_back("NUMA strategy not applied: the explicit CPU mask wins (profile pinning "
+                             "would replace it); pass --numa yourself to combine both");
     } else {
         std::string mode = profile.numa_mode;
         if (mode.empty()) {

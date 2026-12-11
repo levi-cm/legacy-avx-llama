@@ -137,6 +137,7 @@
     "threads_per_node": 8,
     "ht_tg": 0,
     "ht_pp": 1,
+    "pp_threads_per_node": 16,
     "numa_mode": "replicate",
     "barrier": "hier",
     "prefetch_bytes": 1024,
@@ -171,7 +172,7 @@
     },
     "why": [
       "TG: 8 thread(s)/node, one thread per core (measured over 10 point(s), 64 MB of synthetic MXFP4 R4 weights per node)",
-      "PP: hyperthreading on for prompt processing (4-column GEMV proxy)",
+      "PP: 16 thread(s)/node for prompt processing, hyperthreading on (4-column GEMV proxy)",
       "NUMA: replicate, remote/local read bandwidth 0.17 (4.4 vs 29.8 GB/s)",
       "barrier: hier at 32 threads (flat 4.30 us, hier 1.30 us)",
       "MXFP4 GEMV prefetch: 1024 B ahead (swept over 5 distance(s))"

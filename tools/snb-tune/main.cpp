@@ -236,6 +236,9 @@ void write_tuning_section(snbtune::JsonWriter & w, const snbtune::TuningDecision
     w.member_int("threads_per_node", tuning.threads_per_node);
     w.member_int("ht_tg", tuning.ht_tg);
     w.member_int("ht_pp", tuning.ht_pp);
+    if (tuning.pp_threads_per_node > 0) {
+        w.member_int("pp_threads_per_node", tuning.pp_threads_per_node);
+    }
     if (tuning.numa_mode.empty()) {
         w.member_null("numa_mode");
     } else {

@@ -24,6 +24,7 @@ struct TuningDecision {
     int           threads_per_node = 0;   // 0 = not measured
     int           ht_tg            = -1;  // 1 on, 0 off, -1 unknown
     int           ht_pp            = -1;
+    int           pp_threads_per_node = 0; // the measured 4-column winner per node (0 = unknown)
     std::string   numa_mode;              // "" for a single node
     std::string   barrier;                // "" when no barrier point was measured
     int           prefetch_bytes   = -1;  // -1 not swept, 0 off, > 0 bytes ahead
