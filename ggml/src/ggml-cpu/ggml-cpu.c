@@ -1810,7 +1810,8 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    if (!params->use_ref && src1_cont) {
+    // small batches (speculative verification) stay on the batch-invariant vec_dot path, see GGML_CPU_BATCH_INVARIANT_N
+    if (!params->use_ref && src1_cont && ne11 > GGML_CPU_BATCH_INVARIANT_N) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -1941,7 +1942,7 @@ UseGgmlGemm1:;
     }
 
 #if GGML_USE_LLAMAFILE
-    if (!params->use_ref && src1->type != vec_dot_type) {
+    if (!params->use_ref && src1->type != vec_dot_type && ne11 > GGML_CPU_BATCH_INVARIANT_N) {
         const void* wdata = wdata_packed;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 

@@ -132,7 +132,12 @@ TESTS=(test-quantize-fns test-tiled-mulmat test-backend-ops test-moe-cache-ops
        test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-snb-tiny-ops test-numa-plan test-numa-repl test-barrier-hier test-src1-pack-reuse test-numa-shard)
 SMOKE=(llama-cli llama-bench llama-server)   # tools that accept --version
 
-TARGETS=("${TOOLS[@]}" "${TESTS[@]}")
+# model-backed tests (need a tiny same-arch GGUF, D29): speculative verification batch == n = 1 decode (task 031)
+MODEL_TESTS=(test-spec-batch-invariance)
+TINY_DIR=${LAVX_TINY_DIR:-C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/models/tiny}
+SPEC_MODEL="$TINY_DIR/tiny-deepseek41-f32-mxfp4-moe.gguf"
+
+TARGETS=("${TOOLS[@]}" "${TESTS[@]}" "${MODEL_TESTS[@]}")
 if [ "$QUICK" = 1 ]; then
     TARGETS=(test-quantize-fns)
     TESTS=(test-quantize-fns)
@@ -313,6 +318,12 @@ for t in "${TESTS[@]}"; do
 done
 
 if [ "$QUICK" = 0 ]; then
+    if [ -f "$SPEC_MODEL" ]; then
+        run_test test-spec-batch-invariance -m "$SPEC_MODEL" -t 1 --n-max 5 --steps 16
+    else
+        record "test:test-spec-batch-invariance" SKIP 0 "no tiny model ($SPEC_MODEL)"
+        say "test:test-spec-batch-invariance ${C_DIM}SKIP (no tiny model, set LAVX_TINY_DIR)${C_OFF}"
+    fi
     for t in "${SMOKE[@]}"; do
         run_test "$t" --version
     done
