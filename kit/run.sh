@@ -51,7 +51,7 @@ usage: bash kit/run.sh [options]
   --test-jobs N         test-backend-ops workers on this box (default: 4)
   --build-timeout SEC   hard limit for configure+build (default: 3600)
   --test-timeout SEC    hard limit for the quantize/ops test suites (default: 1800)
-  --bench-timeout SEC   hard limit per llama-bench run with --model (default: 900)
+  --bench-timeout SEC   hard limit per real-model bench and NUMA snapshot load (default: 900)
   --bench-threads LIST  thread counts for llama-bench (default: nproc/8,nproc/4,nproc/2,nproc)
   --bench-preset P      quick (pp512/tg32) or full (pp4096/tg128), default: quick
   --profile-tokens N    decode tokens per per-op profile run (default: 32)
@@ -919,6 +919,33 @@ stage_bench() {
         notes+=("no --model: real-model bench skipped")
     fi
 
+    # Read a native server's NUMA residency after loading the real model (or the tiny fallback).
+    # qemu-user's host VMAs do not describe the guest NUMA policy.
+    local maps_model=${MODEL:-$tiny} maps_threads
+    local -a maps_context=(-c 512)
+    if [ -n "$MODEL" ]; then
+        maps_context=(-c "$((KIT_SLOTS * KIT_CTX_PER_SLOT))" -np "$KIT_SLOTS")
+    fi
+    if [ -n "$maps_model" ] || is_dry; then
+        if [ ${#KIT_EXEC_PREFIX_ARGS[@]} -gt 0 ]; then
+            notes+=("NUMA page snapshot skipped under --exec-prefix")
+            saylog "NUMA page snapshot skipped under --exec-prefix (use a full-system Linux guest)"
+        elif [ -n "$PY" ]; then
+            maps_threads=$(profile_threads)
+            [ -z "$maps_threads" ] && maps_threads=${bench_threads##*,}
+            local -a maps_cmd=("$BIN/llama-server" -m "${maps_model:-$OUT/tiny/<generated>.gguf}"
+                               "${maps_context[@]}" -t "$maps_threads" --threads-batch "$maps_threads"
+                               --numa replicate --fit off --no-warmup -ctk q8_0 -ctv q8_0
+                               --host 127.0.0.1 --port 0 --threads-http 1 --no-ui)
+            if run "$PY" "$KIT_DIR/lib/numa_maps.py" --out "$OUT/numa-maps" --timeout "$BENCH_TIMEOUT" -- "${maps_cmd[@]}"; then
+                notes+=("NUMA page snapshot captured (see report/numa-maps/)")
+            else
+                warn=1
+                notes+=("NUMA page snapshot has findings or could not complete (see report/numa-maps/)")
+            fi
+        fi
+    fi
+
     if is_dry; then
         st DRYRUN "dry run: bench commands printed"
         return 0
@@ -1125,7 +1152,7 @@ PYEOF
             printf -- '  - %s\n' "$note"
         done
         printf -- '- Threads: `LLAMA_THREADS` (batch: `LLAMA_THREADS_BATCH`).\n'
-        printf -- '- Start (the kit never starts it): `bash kit/serve.sh /path/to/model.gguf`\n'
+        printf -- '- Start the configured server: `bash kit/serve.sh /path/to/model.gguf`\n'
         printf -- '- Clients: `curl -H "Authorization: Bearer <key from kit/server.env>" http://%s:8080/v1/models`\n' \
             "$([ "$ip_fallback" = 1 ] && printf '127.0.0.1' || printf '<lan-ip>')"
         if [ "$ip_fallback" = 1 ]; then

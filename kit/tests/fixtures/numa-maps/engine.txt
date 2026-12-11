@@ -1,0 +1,11 @@
+NUMA load plan (bytes; budget after 5% margin and the KV copy on each node)
+  node 0: free=9000000 budget=7000000 planned=8192 dense=4096 experts=0 engram-rows=4096 lookup/head=0 kv=2097152
+  node 2: free=9000000 budget=7000000 planned=24576 dense=8192 experts=8192 engram-rows=0 lookup/head=8192 kv=2097152
+  fits
+NUMA-MAP-REGION 0x200000 0x400000 kv 0
+NUMA-MAP-RESERVATION 0x1000000 0x1004000
+NUMA-MAP-REGION 0x1000000 0x1002200 dense 2
+NUMA-MAP-REGION 0x400000 0x402000 lookup/head -1
+NUMA-MAP-REGION 0x402000 0x403000 dense -1
+NUMA-MAP-REGION 0x500000 0x502000 experts 2
+NUMA-MAP-REGION 0x600000 0x601000 engram-rows 0
