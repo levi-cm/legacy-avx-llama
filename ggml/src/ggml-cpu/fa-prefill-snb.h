@@ -288,6 +288,7 @@ struct ggml_fa_pf_unit {
     ggml_fa_pf_vec_dot_t      q8_dot  = nullptr; // main's q8_0 x q8_0 vec_dot
     int                       kq_mode = GGML_FA_PF_KQ_F32; // enum ggml_fa_pf_kq_mode
     float                     kq_pert = 0.0f;    // relative score perturbation (sensitivity control)
+    float                     out_pert = 0.0f;   // zero-mean per-element output perturbation (noise floor)
 };
 
 // one q8_0 value of a quantized row (debug: main's Q after quantize_row_q8_0)
@@ -499,6 +500,16 @@ static inline void ggml_fa_pf_run(const ggml_fa_pf_unit & u, float * wbuf) {
         const __m256 vinv = _mm256_set1_ps(inv);
         for (int64_t i = 0; i < dv; i += 8) {
             _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_load_ps(o + i), vinv));
+        }
+        if (u.out_pert != 0.0f) {
+            // debug (task 046): zero-mean relative perturbation of the same magnitude as the fp32
+            // ordering noise between two equivalent kernels - measures what the model makes of it
+            uint32_t hsh = (uint32_t) (((uintptr_t) u.out >> 5) + (uint32_t) h*(uint32_t) 2654435761u);
+            for (int64_t i = 0; i < dv; ++i) {
+                hsh = hsh*1664525u + 1013904223u;
+                const float r = (float) (hsh >> 8)*(1.0f/8388608.0f) - 1.0f; // [-1, 1)
+                dst[i] *= 1.0f + u.out_pert*r;
+            }
         }
     }
 }

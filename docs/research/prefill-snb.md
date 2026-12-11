@@ -154,9 +154,12 @@ Debug switches for the numerics below (task 046), all off by default and all mea
 `GGML_FA_PREFILL_SNB_Q8Q=1` puts Q on main's q8_0 grid (fp32 dot kept), `GGML_FA_PREFILL_SNB_MAIN_KQ=1`
 takes the score from main's own `ggml_vec_dot_q8_0_q8_0` (bit-exact scores), `GGML_FA_PREFILL_SNB_CHECK=1`
 re-runs each node the path takes on the per-row path into a scratch buffer and prints the diff plus both
-paths' error against exact attention in double (§8.1), and `GGML_FA_PREFILL_SNB_SCORE_PERT=X` multiplies
-every score by 1+X (sensitivity control only, it perturbs the result on purpose). With none of them set the
-path is bit-identical to #34 (same PPL to the last digit).
+paths' error against exact attention in double (§8.1), `GGML_FA_PREFILL_SNB_KVQ=1` does the same triple
+check on an f16/f32-cache node (§8.2), `GGML_FA_PREFILL_SNB_SCORE_PERT=X` multiplies every score by 1+X and
+`GGML_FA_PREFILL_SNB_OUT_PERT=X` multiplies every output element by a zero-mean pseudo-random 1±X
+(perturbation controls only, they change the result on purpose), and `GGML_FA_PREFILL_SNB_Q8Q_NODE=n`
+applies Q8Q/MAIN_KQ/OUT_PERT to the n-th FA node of the process only. With none of them set the path is
+bit-identical to #34 (same PPL to the last digit).
 
 Work unit = (query row, K/V head, block of ≤ 32 heads sharing it); 64 MLA heads → 2 units per row,
 cyclic over the threads (neighbouring query rows, which have similar causal lengths, go to different
@@ -262,12 +265,63 @@ drops by four orders of magnitude from the production path (1e-2) to bit-exact s
 whose value does not move when the node-level error falls by 10⁴ cannot be used to judge a kernel; on
 these models only the per-node comparison (1) and the error against exact attention mean anything.
 
-**3. What this means for D8.** The residual is not a DSV4.1-specific bug: no FA node differs beyond fp32
-noise, both paths are equally far from exact attention once Q is emulated, and the model-level KLD is the
-tiny models' chaos floor. Do not read "KLD vs main" as a regression indicator for this path (the useful
-comparison is against exact attention / an f16 KV cache). The prefill path stays as it is: closer to exact
-than main by four orders of magnitude, and the numbers in #34's table are unaffected (the production path
-is bit-identical).
+**3. The residual is not a DSV4.1-specific bug.** No FA node differs beyond fp32 noise and both paths are
+equally far from exact attention once Q is emulated. It is still not a *quality* statement: §8.2 shows what
+a KLD between two cache precisions can and cannot measure, and that on a real model this path is the closer
+one.
+
+### 8.2 End-to-end vs an unquantized cache: a real model ranks the paths, random tiny models do not (046)
+
+A run of the same build with `-ctk f32 -ctv f32` is the closest thing to a "no cache quantization"
+reference we can produce (note: `build_attn_mha` casts an f32 cache to f16 before FA, and the per-row path
+then rounds Q to f16, so this reference still quantizes both operands at 11 bits). KLD of the q8_0-cache
+run against that reference, `-c 128 --chunks 4 -t 2 --threads-batch 2`, q8_0 tiny models / SmolLM2-135M:
+
+| variant (q8_0 K/V cache) | deepseek41 | glm-dsa | qwen3moe | **SmolLM2-135M** (PPL 20) |
+|---|---|---|---|---|
+| per-row path (main, Q q8_0) | 0.2305 | 1.0541 | 0.2442 | 0.00326 |
+| **this path (Q f32)** | 0.3605 | 1.0722 | 0.3727 | **0.00305** |
+| Q8Q emulation (Q q8_0, fp32 dot) | 0.2078 | 1.0541 | 0.2497 | 0.00315 |
+| MAIN_KQ (scores bit-exact = main) | 0.2173 | 1.0537 | 0.2369 | 0.00312 |
+| this path + *random* ±5e-4 on the output of FA node 0 only | 0.2083 | 1.0651 | 0.3178 | 0.00316 |
+
+On the real model the ranking matches the node-level measurement: this path is closer to the unquantized
+cache than the per-row path in KLD (0.00305 vs 0.00326), TVD (0.02701 vs 0.02786) and top-1 agreement
+(96.1 % vs 94.3 %). On the random-weight tiny models the same test says the opposite — and the last row
+shows why that means nothing there: **a zero-mean pseudo-random ±5e-4 perturbation of this path's output at
+the first FA node alone — pure noise, ~10x smaller than main's Q-rounding error — already "beats" main on
+deepseek41 (0.2083 vs 0.2305) and moves qwen3moe half way (0.3178 vs 0.2442).** The metric rewards injected
+noise, so it cannot be used to rank the two paths.
+
+Two more measurements show the same thing directly on deepseek41 (`GGML_FA_PREFILL_SNB_Q8Q_NODE=n` applies
+Q8Q to one node, OUT_PERT to one node's output):
+
+| perturbation | KLD vs the f16-cache reference | TVD |
+|---|---|---|
+| none (this path, Q f32) | 0.3605 | 0.1272 |
+| Q on main's grid at FA node 0 only (1 of 16 node executions) | 0.2056 | 0.0948 |
+| Q on main's grid at node 1 only / 2 only / 3 only | 0.329 / 0.306 / 0.323 | 0.111 / 0.117 / 0.120 |
+| Q on main's grid at every node (= Q8Q) | 0.2078 | 0.0895 |
+| random ±5e-4 output noise, node 0 only | 0.2083 | 0.1039 |
+| random ±5e-3 output noise, node 0 only | 0.1991 | 0.0977 |
+| random ±1e-2 output noise, node 0 only | 0.1699 | 0.0944 |
+
+* Perturbing *one* of 16 FA node executions reproduces the whole effect, and rounding at nodes 1/2/3 only
+  does much less: the metric is not additive in the number of perturbed nodes, it is a bistable function of
+  the first layer's perturbation, i.e. which trajectory a chaotic model takes.
+* *More* noise is "better" (0.2083 → 0.1991 → 0.1699 as the random perturbation grows 5e-4 → 5e-3 → 1e-2).
+  No accuracy claim survives that.
+* A pure fp32 reordering (MAIN_KQ, 3.5e-8 mean node diff) also lands at 0.2173, i.e. inside the same band
+  as main's 1e-2 Q-rounding error: on these models the metric's resolution at the 1e-7 level equals its
+  resolution at the 1e-2 level.
+
+**Consequences.** (1) Nothing to fix in the path: judged per node (§8.1) and on the only non-chaotic model
+we have, it is the more accurate of the two. (2) "KLD of a q8_0-cache run against an f16/f32-cache run" is
+not an acceptance test on random-weight tiny models — it can be satisfied by adding noise; use
+`GGML_FA_PREFILL_SNB_CHECK=1`, a real model, or `scripts/kld.sh` against the per-row path on a real model
+instead. (3) If bit-compatibility with the per-row path is preferred over accuracy, `Q8Q` is the switch to
+build in (it reproduces main's Q rounding; per-node difference then drops from 3.8e-3 to 3.8e-7 relative),
+at a few percent of the kernel, and it also lands at or below main in the table above on all four models.
 
 ## 9. Levers, ranked (modelled whole-prefill gain; on top of this PR unless noted)
 
