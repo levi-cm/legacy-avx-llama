@@ -9213,12 +9213,51 @@ void ggml_compute_forward_top_k(
     }
 }
 
+// Sparse K/V set (ggml_flash_attn_ext_set_n_kv_max): only the columns of a mask row whose value is not
+// -inf can contribute to that row's output. The row is therefore scanned once per thread into a column
+// list that every query row sharing it (all heads of a decode step) then iterates, instead of every head
+// walking the whole - mostly masked - cache. The list keeps the ascending column order of a full scan, so
+// the online-softmax accumulation order and the result are unchanged.
+struct ggml_fa_cols {
+    int32_t *    idx  = nullptr; // column list in the per-thread scratch, nullptr = scan the full range
+    int32_t      cap  = 0;       // capacity of idx
+    int32_t      n    = 0;       // entries in idx
+    const char * row  = nullptr; // mask row idx was built from
+    bool         full = false;   // row has more than cap visible columns: iterate the full range
+};
+
+// one pass over [ic_start, ic_end): collect the columns the mask keeps (same test the attention loops
+// make for a row without a bias, i.e. mask value scaled by the head slope)
+static void ggml_flash_attn_ext_cols_scan(
+        const ggml_fp16_t * mp, int64_t ic_start, int64_t ic_end, float slope, ggml_fa_cols * cols) {
+    cols->n    = 0;
+    cols->full = false;
+
+    for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        if (GGML_CPU_FP16_TO_FP32(mp[ic])*slope == -INFINITY) {
+            continue;
+        }
+        if (cols->n == cols->cap) {
+            // more visible columns than the caller promised: fall back to the full range for this row
+            cols->n    = 0;
+            cols->full = true;
+            return;
+        }
+        cols->idx[cols->n++] = (int32_t) ic;
+    }
+}
+
+// upper bound on the column list length: 4 B per entry per thread, 65536 entries = 256 KB per thread.
+// Real sparse hints are one to two thousand entries (GLM-5.3 top-2048, DSV4.1 k_sel + window).
+static constexpr int32_t GGML_FA_COLS_MAX = 65536;
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
         int ir0, int ir1,
         int64_t ic_start, int64_t ic_end,
-        float * partials, int64_t partial_stride) {
+        float * partials, int64_t partial_stride,
+        ggml_fa_cols * cols) {
 
     const bool write_partials = (partials != nullptr);
     const ggml_tensor * q     = dst->src[0];
@@ -9339,11 +9378,26 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
         const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
 
+        // sparse K/V set: collect this mask row's columns once and reuse the list for every row that has
+        // the same mask row (a decode step has one row for all heads, so this is one scan per thread)
+        bool cols_ok = false;
+        if (cols && cols->cap > 0 && mp && !bias_row && slope != 0.0f) {
+            if (cols->row != (const char *) mp) {
+                ggml_flash_attn_ext_cols_scan(mp, ic_start, ic_end, slope, cols);
+                cols->row = (const char *) mp;
+            }
+            cols_ok = !cols->full;
+        }
+
         // online softmax / attention
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-        for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        const int64_t n_iter = cols_ok ? cols->n : (ic_end - ic_start);
+
+        for (int64_t ic_ = 0; ic_ < n_iter; ++ic_) {
+            const int64_t ic = cols_ok ? cols->idx[ic_] : (ic_start + ic_);
+
             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
@@ -9486,7 +9540,7 @@ static int ggml_fa_q8_0_hc_heads(int64_t rk2, int64_t n_groups, int n_q, int nth
 static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
         const ggml_compute_params * params,
         ggml_tensor * dst,
-        int h_blk) {
+        int h_blk, int32_t col_cap) {
 
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
@@ -9583,6 +9637,15 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
     float        * wsc = dv  + nb_v;                           // [n_state] per head softmax weight
     block_q8_0   * qp  = (block_q8_0 *) (base + f_size);       // [n_state][nb_k] quantized Q rows
 
+    // sparse K/V set (task 037): per-thread int32 list of the visible mask columns, placed after this
+    // kernel's per-thread scratch (GGML_OP_FLASH_ATTN_EXT in ggml-cpu.c sizes both), see
+    // ggml_flash_attn_ext_cols_scan()
+    ggml_fa_cols cols;
+    if (col_cap > 0) {
+        cols.idx = (int32_t *) (void *) ((char *) params->wdata + ((nth*thread_size + 3) & ~(size_t) 3)) + ith*col_cap;
+        cols.cap = col_cap;
+    }
+
     for (int64_t iu = ith; iu < n_units; iu += nth) {
         const int64_t i_hb  = iu % n_hb;
         const int64_t i_rest = iu / n_hb;
@@ -9639,9 +9702,24 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
             S[t] = 0.0f;
         }
 
+        // sparse K/V set: collect this mask row's columns once per unit and iterate the list instead of
+        // the whole (mostly masked) cache; decode has one mask row for every head of the unit
+        bool cols_ok = false;
+        if (cols.cap > 0 && mp[0][0] && !bias && max_bias == 0.0f) {
+            if (cols.row != (const char *) mp[0][0]) {
+                ggml_flash_attn_ext_cols_scan(mp[0][0], 0, n_kv_cols, slope[0], &cols);
+                cols.row = (const char *) mp[0][0];
+            }
+            cols_ok = !cols.full;
+        }
+
         // online softmax / attention
         // ref: https://arxiv.org/pdf/2112.05682.pdf
-        for (int64_t ic = 0; ic < n_kv_cols; ++ic) {
+        const int64_t n_iter = cols_ok ? cols.n : n_kv_cols;
+
+        for (int64_t ic_ = 0; ic_ < n_iter; ++ic_) {
+            const int64_t ic = cols_ok ? cols.idx[ic_] : ic_;
+
             const int64_t ik1 = rows ? rows[ic] : ic;
             if (ik1 < 0) {
                 continue;
@@ -10368,6 +10446,17 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
+    // Sparse K/V set: n_kv_max (op param 4, see ggml_flash_attn_ext_set_n_kv_max) bounds the number of
+    // finite mask entries per row. The decode path then collects a mask row's columns once per thread
+    // instead of walking the whole, mostly masked, cache for every query head. Alibi slopes scale a row
+    // per head, so the list is only used without alibi (op param 1).
+    const int32_t n_kv_max  = ggml_get_op_params_i32(dst, 4);
+    const float   alibi     = ggml_get_op_params_f32(dst, 1);
+    const bool    sparse_kv = !use_ref && neq1 == 1 && n_kv_max > 0 && n_kv_max <= GGML_FA_COLS_MAX &&
+                              n_kv_max < n_kv_cols && dst->src[3] != nullptr &&
+                              dst->src[3]->ne[2] == 1 && alibi == 0.0f &&
+                              !ggml_flash_attn_ext_has_bias(dst);
+
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
 
@@ -10385,7 +10474,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     params, dst, q_head, q_head + 1, ic_start, ic_end,
-                    chunk_partials, partial_stride);
+                    chunk_partials, partial_stride, nullptr);
             }
         } else {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
@@ -10443,7 +10532,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                                 (long long) DK, (long long) DV, (long long) neq1, (long long) neq2,
                                 (long long) nek2*neq3, h_blk, nth, (long long) n_kv_cols);
                     }
-                    ggml_compute_forward_flash_attn_ext_q8_0_hc(params, dst, h_blk);
+                    ggml_compute_forward_flash_attn_ext_q8_0_hc(params, dst, h_blk, sparse_kv ? n_kv_max : 0);
                     return;
                 }
             }
@@ -10466,6 +10555,15 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 #endif
         int current_chunk = ith;
 
+        // sparse K/V set: one int32 column list per thread, placed after the partials and the per-thread
+        // scratch (GGML_OP_FLASH_ATTN_EXT in ggml-cpu.c sizes it). Kept across chunks so that a thread
+        // scans a mask row once, not once per chunk.
+        ggml_fa_cols cols;
+        if (sparse_kv && !use_tiled) {
+            cols.idx = (int32_t *) ((float *) params->wdata + nth*(DK + 2*DV + CACHE_LINE_SIZE_F32) + neq2*nth*(2 + DV)) + ith*n_kv_max;
+            cols.cap = n_kv_max;
+        }
+
         while (current_chunk < nchunk) {
             const int64_t ir0 = dr * current_chunk;
             const int64_t ir1 = MIN(ir0 + dr, nr);
@@ -10473,7 +10571,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
             } else {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
+                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0,
+                    cols.idx ? &cols : nullptr);
             }
 
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
