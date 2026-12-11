@@ -94,7 +94,9 @@ fi
 # ---------------------------------------------------------------------------------------------
 # The SDE subset: ops x types that matter for M1 (DeepSeek V4.1 Flash / GLM-5.3 on SNB).
 #
-# Entry format: <label>;<test-backend-ops -o filter>;<optional -p params regex>
+# Entry format: <label>;<test-backend-ops -o filter>;<optional -p params regex>[;<extra args>]
+# extra args (space-separated), e.g. `--repack`: weights go into the CPU repack buffer types (#24),
+# so the SNB repacked kernels are compared against the reference path.
 #
 # -o takes exact op names (as printed by ggml_op_desc()), full test-case strings, or regexes.
 # -p is a single std::regex_search() against the case's vars() string (e.g. "type=f32,ne=[...]")
@@ -120,6 +122,9 @@ SUBSET=(
     "mul_mat_id_moe;MUL_MAT_ID;^type_a=($TYPES),type_b=bf16,n_mats=8,n_used=2,.*,k=1024,"
     "mul_mat_id_pp;MUL_MAT_ID;^type_a=(q8_0|iq4_nl|q6_K|f8_e4m3),type_b=(f32|bf16),n_mats=(4|16|37),n_used=(2|4),.*,n=(3|13|17|24),"
     "mul_mat_id_tg;MUL_MAT_ID;^type_a=(q4_0|q4_K|f16|iq4_nl),type_b=f32,n_mats=(4|8|512|1024),n_used=(4|10),.*,n=1,"
+    # repacked SNB kernels (#8 MXFP4 R4 GEMV, #21 GEMM, later Q8_0/Q4_K/Q6_K/IQ4): weights in the repack buffer (#24)
+    "mul_mat_repack;MUL_MAT;^type_a=mxfp4,;--repack"
+    "mul_mat_id_repack;MUL_MAT_ID;^type_a=mxfp4,;--repack"
     # FLASH_ATTN_EXT: decode (nb=1) and prompt (nb=32/64) with f16 / q8_0 KV, plus bf16 KV
     "flash_attn_kv;FLASH_ATTN_EXT;^hsk=256,hsv=256,nh=2,nr23=\[16,1\],kv=(113|1024|1025),nb=(1|64),mask=1,sinks=0,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=(f16|q8_0),type_V=(f16|q8_0),"
     "flash_attn_prefill;FLASH_ATTN_EXT;^hsk=64,hsv=64,nh=8,nr23=\[4,1\],kv=1024,nb=32,mask=1,sinks=0,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=(f16|q8_0),type_V=(f16|q8_0),"
@@ -318,7 +323,8 @@ case $MODE in
         start=$(date +%s)
         n=0
         for entry in "${SUBSET[@]}"; do
-            IFS=';' read -r label ops params <<< "$entry"
+            IFS=';' read -r label ops params extra <<< "$entry"
+            read -r -a xargs_ <<< "${extra:-}"
             n=$((n + 1))
             if [ $(( $(date +%s) - start )) -ge "$SDE_BUDGET" ]; then
                 echo "tbo: SDE budget ${SDE_BUDGET}s exhausted, not running group '$label'" >&2
@@ -326,7 +332,7 @@ case $MODE in
                 budget_hit=1
                 continue
             fi
-            run_group "$label" "$LOG_DIR/$(printf '%02d' "$n")_$label.log" -o "$ops" -p "$params" -j 1
+            run_group "$label" "$LOG_DIR/$(printf '%02d' "$n")_$label.log" -o "$ops" -p "$params" -j 1 "${xargs_[@]}"
         done
         ;;
     native-subset)
@@ -334,9 +340,10 @@ case $MODE in
         echo "tbo: log dir $LOG_DIR (1 worker, device threads $THREADS)"
         n=0
         for entry in "${SUBSET[@]}"; do
-            IFS=';' read -r label ops params <<< "$entry"
+            IFS=';' read -r label ops params extra <<< "$entry"
+            read -r -a xargs_ <<< "${extra:-}"
             n=$((n + 1))
-            run_group "$label" "$LOG_DIR/$(printf '%02d' "$n")_$label.log" -o "$ops" -p "$params" -j 1
+            run_group "$label" "$LOG_DIR/$(printf '%02d' "$n")_$label.log" -o "$ops" -p "$params" -j 1 "${xargs_[@]}"
         done
         ;;
     native-full)
