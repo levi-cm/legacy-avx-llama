@@ -62,10 +62,27 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 |---|---|
 | SDE | `.dev/sde-external-10.13.1-2026-07-28-win/sde.exe` (main checkout) |
 | baseline SNB build (main @ M0) | `.dev/build-snb-msvc/bin` (main checkout; read-only for lanes) |
-| shared tiny models | `.dev/models/` (main checkout; created by task 003) |
+| shared tiny models (random weights, 5 archs × f32/q8_0/q4_0/iq4_nl/q4_k/mxfp4-moe) | `C:\Users\alina\levi-cm-projects\legacy-avx-llama\.dev\models\tiny\` + `MANIFEST.json` (sha256, params, seed, generator commit). Regenerate: `scripts/tiny-models/gen_tiny.py --probe-bin .dev/build-snb/bin --quantize-bin .dev/build-snb/bin` |
+| shared real model (SmolLM2-135M-Instruct, Q8_0 + F16) | `.dev/models/real/` (URL + sha256 in `scripts/tiny-models/real-models.json`) |
+| KLD harness (ref build vs test build) | `scripts/kld.sh`; fixed corpus `scripts/tiny-models/kld-text.txt`; details + noise floor in `scripts/tiny-models/README.md` |
 | build slots | `.dev/build-slots/` (managed by `scripts/snb-build.sh`) |
 | run slots | `.dev/run-slots/` (managed by `scripts/oracle-run.sh`, 4 slots) |
 | Athlon ssh helpers | `.dev/ssh/athlon.sh`, `.dev/ssh/athlon-cp.sh` |
+
+Quick checks that need no big download (all `-t 1`, seconds each):
+
+```bash
+# bit-exactness of a build against itself (expect mean KLD 0, top-1 100 %)
+scripts/kld.sh --ref-bin .dev/build-ref/bin --test-bin .dev/build-ref/bin \
+    --model ../.dev/models/tiny/tiny-llama-f32-q8_0.gguf --mode bitexact
+# numerics of the SNB build vs the scalar reference build (float path: expect ~0)
+scripts/kld.sh --ref-bin .dev/build-ref/bin --test-bin .dev/build-snb/bin \
+    --model ../.dev/models/tiny/tiny-deepseek41-f32.gguf --mode numerics
+```
+
+The model dir is shared, so lanes must not write there except through the generator
+(`C:\Users\alina\levi-cm-projects\legacy-avx-llama\.dev\models\` is the one path outside a lane's
+worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 
 ## Task index
 
