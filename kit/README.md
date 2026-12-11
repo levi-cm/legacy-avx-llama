@@ -9,6 +9,8 @@ and writes a report you can paste into a GitHub issue.
 You need: Debian 12/13 or Ubuntu 22.04/24.04 (x86-64), an account that can `sudo`, ~3 GB
 free disk, and 30–60 minutes. No prior shell knowledge is required for the default run.
 
+For the first run on the four-socket box, follow the [owner's first-run guide](../docs/OWNER-RUN.md).
+
 ## Quick start
 
 ```bash
