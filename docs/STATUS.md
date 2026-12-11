@@ -28,6 +28,10 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **Planning-thread defaults after M1**: (1) server limits secure by default → task 079; (2) GLM latent-norm eps from the
+  publisher (config.json, else their modeling code → 1e-6) → task 080; (3) disk: `snb-build.sh` refuses below 30 GB free, `scripts/
+  lane-cleanup.sh` deletes build dirs of merged/closed lanes (run after merges) — cd06607; (4) continue post-M1 work, callbacks only for
+  owner decisions, blockers or M2.
 - 2026-12-11 · **029 merged (#65)**, M1's last blocker: field kit end to end on Linux under `qemu-x86_64 -cpu SandyBridge` on the Athlon —
   9/9 stages ran (`--exec-prefix`/`KIT_EXEC_PREFIX`, TEST MODE marking; tbo native subset 941/941; tune, bench, server, report with 0
   redaction leaks). Fixed in the kit: test timeouts, duplicated gate scan, `-no-cnv` → `-st`, non-executable scripts on fresh clones,
