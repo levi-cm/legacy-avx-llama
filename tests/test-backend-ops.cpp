@@ -11721,6 +11721,32 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+struct test_flash_attn_ext_sparse_decode : public test_flash_attn_ext {
+    test_flash_attn_ext_sparse_decode(int64_t kv, int64_t hint)
+        : test_flash_attn_ext(64, 32, 2, {9, 2}, kv, 1, true, true, 0, 0, GGML_PREC_F32,
+                             GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, true, hint, 32) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",sparse_decode=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
+        // Distinct masks per stream, including disjoint spans and an empty middle chunk on
+        // the 512-row grid. Several kept offsets in one chunk exercise an underreported hint.
+        for (int64_t b = 0; b < m->ne[3]; ++b) {
+            for (int64_t col : {3 + b, 7 + b, 8 + b, 510 + b, 511 + b, 512 + b, 1024 + b, 1026 + b}) {
+                if (col < kv && !(b == 1 && col >= 512 && col < 1024)) {
+                    data[b*kv + col] = ggml_fp32_to_fp16(0.125f*(col % 7 - 3));
+                }
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 struct test_flash_attn_ext_sparse_prefill : public test_flash_attn_ext {
     const bool overflow;
 
@@ -16922,6 +16948,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 17, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
+
+    // Task 102: sparse Q8 decode, including a partial head block per KV head.
+    for (int64_t kv : {511, 512, 513, 1536}) {
+        test_cases.emplace_back(new test_flash_attn_ext_sparse_decode(kv, 13));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_sparse_decode(1536, 2));
 
     // task 039: prompt-processing FA on shared q8_0 K/V rows (CPU fa-prefill-snb.h, >= 17 query rows):
     // GLM-5.3 MLA 576/512 with V a view of K, DSV4.1 512/512 with K = V, sparse top-k masks, GQA with
