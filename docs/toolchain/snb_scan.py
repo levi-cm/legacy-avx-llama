@@ -18,16 +18,32 @@ Disassembler backends (auto-detected, or ``--disasm=``):
   dumpbin        ``dumpbin -nologo -disasm:nobytes``                (Windows/MSVC;
                  located through vswhere / known VS paths, no vcvars shell needed)
 
-Hit attribution: objdump and llvm-objdump emit ``<symbol>:`` labels, so hits carry
-the enclosing function name. The MSVC linker drops the COFF symbol table from
-release binaries, so on Windows (dumpbin) hits carry the address in the image.
+Hit attribution: objdump and llvm-objdump emit ``<symbol>:`` labels, so hits carry the
+enclosing function name. The MSVC linker drops the COFF symbol table from release binaries,
+so on Windows (dumpbin) *image* hits carry only the address in the image. COFF *object*
+files keep their sections, and dumpbin prints each code section as its own block together
+with its ``COMDAT; sym= <function>`` name, so object hits are attributed to the function.
+
+Project objects vs runtime: on MSVC builds every translation unit can be scanned on its own
+(``--objs <build-dir>`` or by passing ``*.obj``), which separates our code from MSVC's own
+runtime and STL libraries (``msvcprt.lib`` and friends only appear in the linked image).
+``scripts/gate.sh`` fails on hits in project objects (minus the reviewed allow-list
+``docs/toolchain/scan-allow.txt``) and treats image-only hits as WARN on Windows.
+
+Allow-list: ``--allow-file`` (default ``docs/toolchain/scan-allow.txt``) holds reviewed
+``object:function:mnemonic`` exceptions, one per line, each followed by ``# reason``. Every
+field is a shell-style glob (``*``); file names are compared case-insensitively. Allow-listed
+hits are still reported (and counted), but they do not fail the scan.
 
 Usage:
     snb_scan.py [options] BINARY [BINARY ...]
 Options:
+    --objs=DIR                                   scan the project objects under a build dir
     --disasm=auto|objdump|llvm-objdump|dumpbin   disassembler backend
     --self-test                                  check the denylist on probe sources
     --cc=auto|msvc|zig|gcc|clang                 compiler for --self-test probes
+    --allow-file=PATH                            reviewed exceptions (default scan-allow.txt)
+    --no-allow-list                              ignore the allow-list
     --limit=N                                    hits printed per binary (default 20)
     -q, --quiet                                  one line per binary
     -v, --verbose                                also print backend and insn counts
@@ -35,6 +51,7 @@ Options:
 Exit codes: 0 clean, 1 forbidden/hit or failed self-test, 2 usage/setup error.
 """
 import argparse
+import fnmatch
 import os
 import re
 import shutil
@@ -132,6 +149,12 @@ PREFIX_TOKENS = frozenset((
 # {k1}/{k7} masking or a bare k register operand => AVX-512 EVEX encoding.
 K_MASK_RE = re.compile(r"\{k[0-7]\}|(?:^|[ ,{])k[0-7](?![0-9])")
 
+# Vector registers must be matched as registers, never as substrings of an operand: dumpbin
+# prints branch targets as mangled names, and a symbol like ``...@ZMMM@@...`` (three float
+# parameters) lowercases to ``@zmmm@``, which used to be read as "zmm" (false avx512 hit).
+ZMM_RE = re.compile(r"\bzmm\d+\b")
+YMM_RE = re.compile(r"\bymm\d+\b")
+
 
 # --------------------------------------------------------------------------- parsing
 @dataclass
@@ -148,8 +171,138 @@ class ScanResult:
     path: str
     instructions: int = 0
     hits: List[Hit] = field(default_factory=list)
+    allowed: List[Tuple[Hit, str]] = field(default_factory=list)
     mnemonics: set = field(default_factory=set)
     error: str = ""
+    note: str = ""
+
+
+# --------------------------------------------------------------------------- allow-list
+@dataclass
+class AllowEntry:
+    object: str
+    function: str
+    mnemonic: str
+    reason: str
+    line: int = 0
+    used: int = 0
+
+
+class AllowList:
+    """Reviewed exceptions to the object scan, ``docs/toolchain/scan-allow.txt``.
+
+    One entry per line::
+
+        object.obj:function:mnemonic   # why this is legal on Sandy Bridge
+
+    All three fields are shell-style globs (``*`` matches anything); the object name is
+    compared case-insensitively against the file name only, the function is the symbol the
+    disassembler reported (empty when it could not attribute), the mnemonic is the raw one.
+    A ``#`` starts the mandatory reason. Malformed files are a setup error (exit 2): the
+    allow-list is only as good as its review, so an unexplained entry is not accepted.
+    """
+
+    def __init__(self, path: Optional[str] = None):
+        self.path = path or ""
+        self.entries: List[AllowEntry] = []
+        self.error = ""
+        if path:
+            self._load(path)
+
+    def _load(self, path: str) -> None:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                lines = fh.readlines()
+        except OSError as exc:
+            self.error = "cannot read allow-list %s: %s" % (path, exc)
+            return
+        for number, raw in enumerate(lines, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            spec, sep, reason = line.partition("#")
+            spec, reason = spec.strip(), reason.strip()
+            if not sep or not reason:
+                self.error = "%s:%d: allow-list entry needs a '# reason': %s" % (path, number, line)
+                return
+            # object:function:mnemonic -- split the function field from the right, because a
+            # demangled symbol may itself contain ':' (std::_Countr_zero<unsigned int,0>).
+            obj_name, sep1, rest = spec.partition(":")
+            function, sep2, mnemonic = rest.rpartition(":")
+            fields = [obj_name.strip(), function.strip(), mnemonic.strip()]
+            if not sep1 or not sep2 or not all(fields):
+                self.error = "%s:%d: expected object:function:mnemonic # reason: %s" % (path, number, spec)
+                return
+            self.entries.append(AllowEntry(fields[0], fields[1], fields[2], reason, number))
+
+    def match(self, path: str, hit: Hit) -> Optional[str]:
+        """Return the reason of the first entry covering this hit, or None."""
+        name = os.path.basename(path).lower()
+        for entry in self.entries:
+            if not fnmatch.fnmatchcase(name, entry.object.lower()):
+                continue
+            if not fnmatch.fnmatchcase(hit.symbol, entry.function):
+                continue
+            if not fnmatch.fnmatchcase(hit.mnemonic.lower(), entry.mnemonic.lower()):
+                continue
+            entry.used += 1
+            return entry.reason
+        return None
+
+    def unused(self) -> List[AllowEntry]:
+        return [e for e in self.entries if e.used == 0]
+
+
+# --------------------------------------------------------------------------- object files
+_COFF_MACHINES = frozenset((0x014C, 0x8664, 0x01C0, 0x01C2, 0x01C4, 0xAA64))
+
+
+def is_object_file(path: str) -> bool:
+    """True for a relocatable object (COFF ``.obj`` or ELF ``.o``), false for an image.
+
+    Object files are scanned section by section and keep their symbols; images do not.
+    MSVC also emits the "extended COFF" (anonymous object) header for big objects, where the
+    machine word sits behind a 0x0000/0xFFFF/version signature, so both layouts are checked.
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(20)
+    except OSError:
+        return False
+    if len(head) >= 2:
+        machine = int.from_bytes(head[0:2], "little")
+        if machine in _COFF_MACHINES:
+            return True
+        if head[0:2] == b"\x00\x00" and head[2:4] == b"\xff\xff" and len(head) >= 8:
+            return int.from_bytes(head[6:8], "little") in _COFF_MACHINES
+    # ELF: 0x7f ELF <class> <data>; e_type at offset 16, 1 = ET_REL
+    if len(head) >= 18 and head[:4] == b"\x7fELF":
+        order = "little" if head[5] == 1 else "big"
+        return int.from_bytes(head[16:18], order) == 1
+    return False
+
+
+# Directories under a build tree that hold CMake's compiler probes, not project TUs.
+_OBJECT_SKIP_DIRS = frozenset((
+    "CMakeScratch", "CMakeTmp", "TryCompile", "CompilerIdC", "CompilerIdCXX",
+    "CompilerIdCXX_ASM", "ShowIncludes",
+))
+
+
+def find_project_objects(build_dir: str) -> List[str]:
+    """All ``*.obj``/``*.o`` compiled for the project under ``build_dir``, sorted.
+
+    Everything the build compiles (ggml, ggml-base, ggml-cpu, llama, common, tools, tests,
+    vendored code) is a project object. CMake's own compiler/feature probing objects are
+    not part of any target and are skipped; so are the probe objects of ``--self-test``.
+    """
+    found = []
+    for root, dirs, files in os.walk(build_dir):
+        dirs[:] = sorted(d for d in dirs if d not in _OBJECT_SKIP_DIRS)
+        for name in files:
+            if name.endswith((".obj", ".o")):
+                found.append(os.path.join(root, name))
+    return sorted(found)
 
 
 def classify(mnemonic: str, operands: str) -> Optional[str]:
@@ -166,13 +319,13 @@ def classify(mnemonic: str, operands: str) -> Optional[str]:
         return None
 
     # 1. 512-bit vectors / opmask registers only exist with AVX-512.
-    if "zmm" in low or K_MASK_RE.search(low):
+    if ZMM_RE.search(low) or K_MASK_RE.search(low):
         return "avx512"
     # 2. Families with no legal SNB encoding at all.
     if mnem in DENY_EXACT or DENY_PREFIX_RE.match(mnem):
         return "denylist"
     # 3. 256-bit integer SIMD is AVX2 (the 128-bit VEX form is AVX1).
-    if mnem in YMM_ONLY_AVX2 and ("ymm" in low or "zmm" in low):
+    if mnem in YMM_ONLY_AVX2 and (YMM_RE.search(low) or ZMM_RE.search(low)):
         return "avx2-256-int"
     # 4. VBROADCASTSS/SD from a register in the 128-bit form is AVX2, from memory
     #    it is AVX1 (verified under SDE -snb: xmm+mem and ymm+mem are legal,
@@ -189,11 +342,12 @@ class Disassembler:
     def available(self) -> bool:
         return False
 
-    def run(self, path: str) -> Tuple[int, str, str]:
+    def run(self, path: str, headers: bool = False) -> Tuple[int, str, str]:
+        """Disassemble one file. ``headers`` also asks for COFF section headers (objects)."""
         raise NotImplementedError
 
-    def parse(self, text: str) -> Iterator[Tuple[str, str, str, str]]:
-        """Yield (symbol, address, mnemonic, operands)."""
+    def parse(self, text: str, object_file: bool = False) -> Tuple[Iterator[Tuple[str, str, str, str]], str]:
+        """Return ((symbol, address, mnemonic, operands) iterator, attribution note)."""
         raise NotImplementedError
 
 
@@ -213,7 +367,7 @@ class ObjdumpBackend(Disassembler):
     def available(self) -> bool:
         return bool(self.exe)
 
-    def run(self, path: str) -> Tuple[int, str, str]:
+    def run(self, path: str, headers: bool = False) -> Tuple[int, str, str]:
         if self.llvm:
             cmd = [self.exe, "-d", "--no-show-raw-insn", "--x86-asm-syntax=intel", path]
         else:
@@ -223,7 +377,11 @@ class ObjdumpBackend(Disassembler):
                 proc.stdout.decode("utf-8", "replace"),
                 proc.stderr.decode("utf-8", "replace"))
 
-    def parse(self, text: str) -> Iterator[Tuple[str, str, str, str]]:
+    def parse(self, text: str, object_file: bool = False) -> Tuple[Iterator[Tuple[str, str, str, str]], str]:
+        # objdump labels every function in the disassembly, images and objects alike.
+        return self._parse(text), ""
+
+    def _parse(self, text: str) -> Iterator[Tuple[str, str, str, str]]:
         symbol = ""
         for line in text.splitlines():
             m = _OBJDUMP_SYM_RE.match(line)
@@ -240,7 +398,16 @@ class ObjdumpBackend(Disassembler):
             yield symbol, addr, mnem, ops
 
 
+def _decode(data: bytes) -> str:
+    # dumpbin writes CRLF; the parsers below are line based, so normalise once.
+    return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
 _DUMPBIN_INSN_RE = re.compile(r"^[ \t]*([0-9A-Fa-f]+):[ \t]+([A-Za-z][A-Za-z0-9_.]*)[ \t]*(.*?)[ \t]*$", re.M)
+_DUMPBIN_SECTION_RE = re.compile(r"^SECTION HEADER #([0-9A-Fa-f]+)[ \t]*$", re.M)
+_DUMPBIN_COMDAT_RE = re.compile(r"^[ \t]*COMDAT; sym= (.+?)[ \t]*$", re.M)
+_DUMPBIN_CODE_RE = re.compile(r"^[ \t]*Code[ \t]*$", re.M)
+_DUMPBIN_SECTION_NAME_RE = re.compile(r"^([^\s]+) name$", re.M)
 
 
 class DumpbinBackend(Disassembler):
@@ -254,11 +421,11 @@ class DumpbinBackend(Disassembler):
     def available(self) -> bool:
         return bool(self.exe)
 
-    def run(self, path: str) -> Tuple[int, str, str]:
-        args = ["-nologo", "-disasm:nobytes", path]
+    def run(self, path: str, headers: bool = False) -> Tuple[int, str, str]:
+        args = ["-nologo"] + (["-headers"] if headers else []) + ["-disasm:nobytes", path]
         if not self._via_vcvars:
             proc = subprocess.run([self.exe] + args, capture_output=True)
-            rc, out, err = proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+            rc, out, err = proc.returncode, _decode(proc.stdout), _decode(proc.stderr)
             # A directly launched dumpbin only fails like this when its runtime DLLs
             # are not on PATH; retry once through vcvars64.bat.
             if rc == 0 or not self.vcvars or ("fatal error" not in err and "not recognized" not in err and rc not in (9009, -1073741515)):
@@ -267,13 +434,66 @@ class DumpbinBackend(Disassembler):
         comspec = os.environ.get("COMSPEC", "cmd.exe")
         cmdline = 'call "%s" >nul && "%s" %s' % (self.vcvars, self.exe, " ".join(args))
         proc = subprocess.run([comspec, "/c", cmdline], capture_output=True)
-        return (proc.returncode,
-                proc.stdout.decode("utf-8", "replace"),
-                proc.stderr.decode("utf-8", "replace"))
+        return proc.returncode, _decode(proc.stdout), _decode(proc.stderr)
 
-    def parse(self, text: str) -> Iterator[Tuple[str, str, str, str]]:
-        for m in _DUMPBIN_INSN_RE.finditer(text):
-            yield "", m.group(1), m.group(2), m.group(3)
+    def parse(self, text: str, object_file: bool = False) -> Tuple[Iterator[Tuple[str, str, str, str]], str]:
+        if not object_file or "SECTION HEADER" not in text:
+            return _dumpbin_images(text), ""
+        sections = [s for s in _dumpbin_sections(text) if s["code"]]
+        blocks = _dumpbin_blocks(text)
+        if len(sections) != len(blocks):
+            # Attribution relies on dumpbin printing one block per code section, in section
+            # order. If that does not hold, report the hits without a function rather than
+            # guessing the wrong symbol (the gate fails on the hit either way).
+            note = "%d code sections vs %d disassembly blocks: no function attribution" % (
+                len(sections), len(blocks))
+            return _dumpbin_images(text), note
+
+        def attributed():
+            for section, insns in zip(sections, blocks):
+                for addr, mnem, ops in insns:
+                    yield section["symbol"], addr, mnem, ops
+        return attributed(), ""
+
+
+def _dumpbin_images(text: str) -> Iterator[Tuple[str, str, str, str]]:
+    """Instructions of a linked image (or of an object whose sections do not map)."""
+    for m in _DUMPBIN_INSN_RE.finditer(text):
+        yield "", m.group(1), m.group(2), m.group(3)
+
+
+def _dumpbin_sections(text: str) -> List[dict]:
+    """COFF section headers from ``dumpbin -headers``, in section-table order."""
+    starts = [(m.start(), int(m.group(1), 16)) for m in _DUMPBIN_SECTION_RE.finditer(text)]
+    sections = []
+    for pos, (start, index) in enumerate(starts):
+        end = starts[pos + 1][0] if pos + 1 < len(starts) else len(text)
+        body = text[start:end]
+        name = _DUMPBIN_SECTION_NAME_RE.search(body)
+        comdat = _DUMPBIN_COMDAT_RE.search(body)
+        sections.append({
+            "index": index,
+            "name": name.group(1) if name else "?",
+            "code": bool(_DUMPBIN_CODE_RE.search(body)),
+            "symbol": comdat.group(1).strip() if comdat else "",
+        })
+    return sections
+
+
+def _dumpbin_blocks(text: str) -> List[List[Tuple[str, str, str]]]:
+    """dumpbin prints one blank-line separated block per code section: split them."""
+    blocks: List[List[Tuple[str, str, str]]] = []
+    current: List[Tuple[str, str, str]] = []
+    for line in text.splitlines():
+        m = _DUMPBIN_INSN_RE.match(line)
+        if m:
+            current.append((m.group(1), m.group(2), m.group(3)))
+        elif not line.strip() and current:
+            blocks.append(current)
+            current = []
+    if current:
+        blocks.append(current)
+    return blocks
 
 
 def find_dumpbin() -> Tuple[Optional[str], Optional[str]]:
@@ -368,20 +588,49 @@ class SystemExit2(Exception):
 
 
 # --------------------------------------------------------------------------- scan
-def scan_file(path: str, backend: Disassembler) -> ScanResult:
+def _collect(instructions: Iterable[Tuple[str, str, str, str]]) -> Tuple[int, set, List[Hit]]:
+    count, mnemonics, hits = 0, set(), []
+    for symbol, addr, mnem, ops in instructions:
+        count += 1
+        mnemonics.add(mnem)
+        rule = classify(mnem, ops)
+        if rule:
+            hits.append(Hit(mnem, ops, rule, symbol, addr))
+    return count, mnemonics, hits
+
+
+def scan_file(path: str, backend: Disassembler, allow: Optional[AllowList] = None) -> ScanResult:
     res = ScanResult(path)
+    object_file = is_object_file(path)
+    # Plain disassembly first. Asking dumpbin for section headers is several times more
+    # expensive on objects with thousands of COMDATs, and only hits need the attribution.
     rc, out, err = backend.run(path)
     if rc != 0:
         res.error = (err or out).strip().splitlines()[-1] if (err or out).strip() else "exit %d" % rc
         return res
-    for symbol, addr, mnem, ops in backend.parse(out):
-        res.instructions += 1
-        res.mnemonics.add(mnem)
-        rule = classify(mnem, ops)
-        if rule:
-            res.hits.append(Hit(mnem, ops, rule, symbol, addr))
-    if res.instructions == 0 and not res.hits:
-        res.error = "no instructions found (wrong file type or empty image?)"
+    instructions, note = backend.parse(out, object_file=False)
+    res.instructions, res.mnemonics, hits = _collect(instructions)
+    res.note = note
+    if hits and object_file:
+        rc2, out2, err2 = backend.run(path, headers=True)
+        if rc2 == 0:
+            instructions, note = backend.parse(out2, object_file=True)
+            res.instructions, res.mnemonics, hits = _collect(instructions)
+            res.note = note
+        else:
+            res.note = "section headers unavailable: %s" % (
+                (err2 or out2).strip().splitlines()[-1] if (err2 or out2).strip() else "exit %d" % rc2)
+    for hit in hits:
+        reason = allow.match(path, hit) if allow else None
+        if reason is not None:
+            res.allowed.append((hit, reason))
+        else:
+            res.hits.append(hit)
+    if res.instructions == 0 and not res.hits and not res.allowed:
+        if object_file:
+            res.note = "empty object (no code)"   # e.g. a TU compiled out by #ifdef
+        else:
+            res.error = "no instructions found (wrong file type or empty image?)"
     return res
 
 
@@ -394,22 +643,30 @@ def format_hit(hit: Hit) -> str:
     return "%-12s %s" % (hit.rule, text)
 
 
-def report(res: ScanResult, limit: int, quiet: bool) -> None:
+def report(res: ScanResult, limit: int, quiet: bool, verbose: bool = False) -> None:
     if res.error:
         print("%s: cannot disassemble: %s" % (res.path, res.error))
         return
+    allowed = ""
+    if res.allowed:
+        allowed = " (%d allow-listed)" % len(res.allowed)
     if not res.hits:
         if quiet:
-            print("%s: clean" % res.path)
+            print("%s: clean%s" % (res.path, allowed))
         else:
-            print("%s: no known Sandy-Bridge-unsupported instruction found (%d instructions)"
-                  % (res.path, res.instructions))
-        return
-    print("%s: %d potentially unsupported instruction(s)" % (res.path, len(res.hits)))
-    for hit in res.hits[:limit]:
-        print("   ", format_hit(hit))
-    if len(res.hits) > limit:
-        print("    ... %d more" % (len(res.hits) - limit))
+            note = " -- %s" % res.note if res.note else ""
+            print("%s: no known Sandy-Bridge-unsupported instruction found (%d instructions)%s%s"
+                  % (res.path, res.instructions, allowed, note))
+    else:
+        print("%s: %d potentially unsupported instruction(s)%s" % (res.path, len(res.hits), allowed))
+        for hit in res.hits[:limit]:
+            print("   ", format_hit(hit))
+        if len(res.hits) > limit:
+            print("    ... %d more" % (len(res.hits) - limit))
+    if verbose:
+        for hit, reason in res.allowed:
+            print("    allowed", format_hit(hit))
+            print("            %s" % reason)
 
 
 # --------------------------------------------------------------------------- self-test
@@ -494,6 +751,7 @@ CLASSIFIER_CASES = (
     ("vpternlogd", "zmm0,zmm1,zmm2,0", "avx512"),
     ("kmovw", "k1,eax", "avx512"),
     ("call", "?_Change_array@?$vector@MV?$allocator@M@std@@@std@@AEAAXQEAM_K1@Z", None),
+    ("jmp", "??$apply_binary_op@$1?op_add@@YAMMM@ZMMM@@YAXPEBUggml_compute_params@@PEAUggml_tensor@@@Z", None),  # '@ZMMM@' is not a zmm register
     ("vaddps", "zmm0,zmm1,zmm2", "avx512"),
 )
 
@@ -602,7 +860,38 @@ def self_test(backend: Disassembler, compiler: Optional[Compiler], probe_dir: st
     else:
         print("  classifier: %d/%d cases as expected" % (len(CLASSIFIER_CASES), len(CLASSIFIER_CASES)))
 
-    # ---- 2. compiled probes
+    # ---- 2. allow-list parser (no toolchain needed)
+    os.makedirs(work_dir, exist_ok=True)
+    allow_path = os.path.join(work_dir, "allow-selftest.txt")
+    with open(allow_path, "w", encoding="utf-8") as fh:
+        fh.write("# comments and blank lines are ignored\n\n")
+        fh.write("ggml-quants.c.obj:*:vpsravd   # guarded __isa_available block in our TU\n")
+        fh.write("*.obj:my_func:lzcnt          # CPUs without ABM execute this as BSR\n")
+    allow = AllowList(allow_path)
+    allow_cases = [
+        ("entries", len(allow.entries) == 2),
+        ("object+mnemonic", allow.match(os.path.join("build", "ggml-quants.c.obj"),
+                                        Hit("vpsravd", "xmm0,xmm1,xmm10", "denylist", "iq2xs_init_impl$omp$1", "173")) is not None),
+        ("object mismatch", allow.match("ggml.c.obj",
+                                        Hit("vpsravd", "xmm0,xmm1,xmm10", "denylist", "f", "0")) is None),
+        ("mnemonic mismatch", allow.match("ggml-quants.c.obj",
+                                          Hit("vpmulld", "ymm0,ymm1,ymm2", "avx2-256-int", "f", "0")) is None),
+        ("function glob", allow.match("mtmd-helper.cpp.obj",
+                                      Hit("lzcnt", "rax,rcx", "denylist", "my_func", "0")) is not None),
+    ]
+    bad_path = os.path.join(work_dir, "allow-selftest-bad.txt")
+    with open(bad_path, "w", encoding="utf-8") as fh:
+        fh.write("foo.obj:*:lzcnt\n")   # no '# reason'
+    allow_cases.append(("reason required", bool(AllowList(bad_path).error)))
+    failed_allow = [name for name, ok in allow_cases if not ok]
+    if failed_allow:
+        failures += 1
+        print("  allow-list: %d/%d cases FAILED: %s" % (len(failed_allow), len(allow_cases),
+                                                       ", ".join(failed_allow)))
+    else:
+        print("  allow-list: %d/%d cases as expected" % (len(allow_cases), len(allow_cases)))
+
+    # ---- 3. compiled probes
     if compiler is None:
         print("  probes: SKIPPED (no compiler found; use --cc=msvc|zig|gcc|clang)")
         return 1 if failures else 0
@@ -670,9 +959,14 @@ def _run(cmd: Sequence[str]) -> Tuple[int, str]:
 
 
 # --------------------------------------------------------------------------- main
+DEFAULT_ALLOW_FILE = os.path.join("docs", "toolchain", "scan-allow.txt")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(add_help=True, description="static SNB instruction scan")
-    ap.add_argument("paths", nargs="*", help="binaries to scan")
+    ap.add_argument("paths", nargs="*", help="binaries or object files to scan")
+    ap.add_argument("--objs", metavar="BUILD_DIR", default="",
+                    help="also scan every project object (*.obj/*.o) under BUILD_DIR")
     ap.add_argument("--disasm", default="auto",
                     choices=("auto", "objdump", "llvm-objdump", "dumpbin"))
     ap.add_argument("--self-test", action="store_true", help="verify the denylist on probe sources")
@@ -680,7 +974,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="compiler for --self-test probes")
     ap.add_argument("--probe-dir", default=os.path.join("docs", "toolchain", "probes"))
     ap.add_argument("--work-dir", default=os.path.join("tmp", "snb-selftest"))
-    ap.add_argument("--limit", type=int, default=20, help="hits printed per binary")
+    ap.add_argument("--allow-file", default=DEFAULT_ALLOW_FILE,
+                    help="reviewed object:function:mnemonic exceptions (default: %s)" % DEFAULT_ALLOW_FILE)
+    ap.add_argument("--no-allow-list", action="store_true", help="ignore the allow-list")
+    ap.add_argument("--limit", type=int, default=20, help="hits printed per file")
     ap.add_argument("--jobs", type=int, default=0,
                     help="parallel disassembler processes (default: min(4, cpu count))")
     ap.add_argument("-q", "--quiet", action="store_true")
@@ -700,34 +997,70 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         compiler = find_compiler(args.cc)
         return self_test(backend, compiler, args.probe_dir, args.work_dir, args.verbose)
 
-    if not args.paths:
-        ap.print_help()
-        return 2
+    allow = None
+    if not args.no_allow_list:
+        if os.path.isfile(args.allow_file):
+            allow = AllowList(args.allow_file)
+            if allow.error:
+                sys.stderr.write("snb_scan: %s\n" % allow.error)
+                return 2
+            if args.verbose:
+                print("allow-list: %d entr%s from %s" % (
+                    len(allow.entries), "y" if len(allow.entries) == 1 else "ies", args.allow_file))
+        elif args.allow_file != DEFAULT_ALLOW_FILE:
+            sys.stderr.write("snb_scan: allow-list not found: %s\n" % args.allow_file)
+            return 2
 
-    rc = 0
-    scanned = 0
     paths = []
+    if args.objs:
+        if not os.path.isdir(args.objs):
+            sys.stderr.write("snb_scan: %s: not a directory\n" % args.objs)
+            return 2
+        paths.extend(find_project_objects(args.objs))
+        if not paths:
+            sys.stderr.write("snb_scan: no project objects under %s\n" % args.objs)
+            return 2
     for path in args.paths:
         if not os.path.isfile(path):
             sys.stderr.write("snb_scan: %s: no such file\n" % path)
-            rc = 2
-            continue
+            return 2
         paths.append(path)
+
+    if not paths:
+        ap.print_help()
+        return 2
+
+    def scan_one(path: str) -> ScanResult:
+        return scan_file(path, backend, allow)
+
     jobs = args.jobs or min(4, os.cpu_count() or 1)
     if jobs > 1 and len(paths) > 1:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            results = list(pool.map(lambda p: scan_file(p, backend), paths))
+            results = list(pool.map(scan_one, paths))
     else:
-        results = [scan_file(p, backend) for p in paths]
+        results = [scan_one(p) for p in paths]
+
+    rc = 0
+    with_hits = 0
+    allowed_hits = 0
     for res in results:
-        scanned += 1
-        report(res, args.limit, args.quiet)
+        report(res, args.limit, args.quiet, args.verbose)
+        allowed_hits += len(res.allowed)
+        if res.hits:
+            with_hits += 1
+            if rc == 0:
+                rc = 1
         if res.error:
             rc = 2
-        elif res.hits and rc == 0:
-            rc = 1
-    if args.verbose and scanned:
-        print("scanned %d file(s)" % scanned)
+    if len(results) > 1:
+        print("snb_scan: %d file(s) scanned, %d with hits, %d allow-listed hit(s)"
+              % (len(results), with_hits, allowed_hits))
+    if allow is not None and args.verbose:
+        unused = allow.unused()
+        if unused:
+            print("allow-list: %d unused entr%s: %s" % (
+                len(unused), "y" if len(unused) == 1 else "ies",
+                ", ".join("%s:%s:%s" % (e.object, e.function, e.mnemonic) for e in unused)))
     return rc
 
 

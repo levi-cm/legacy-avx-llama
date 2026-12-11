@@ -1,0 +1,50 @@
+# Reviewed exceptions to the object scan (`docs/toolchain/snb_scan.py --objs`, run by
+# `scripts/gate.sh`). One entry per line:
+#
+#     object:function:mnemonic        # why this is legal on Sandy Bridge
+#
+# object   file name only (case-insensitive), function  disassembler symbol (empty when the
+#          scan could not attribute), mnemonic  as printed. All three are shell globs (`*`),
+#          so one entry can cover a family of compiler-emitted helper functions.
+# The `# reason` is mandatory: the scan refuses an allow-list entry without one.
+#
+# Policy (AGENTS.md merge gate 2): a hit in a project object fails the gate unless it is
+# listed here and the reason holds. An entry that no longer matches anything is harmless
+# (the scan reports it as unused in verbose mode) but should be deleted when its cause is
+# gone. Hits that only appear in the linked DLL/EXE are not listed here -- they come from
+# msvcprt.lib / the CRT and are reported as WARN by the gate.
+#
+# Two legitimate patterns below, both *runtime-guarded*: the AVX2/BMI block is only reached
+# when a CPU-feature check passes, and on Sandy Bridge (no AVX2, no BMI1) it never does.
+#
+# 1. MSVC auto-vectorizer dispatch. MSVC emits an AVX2 variant of a vectorized loop together
+#    with a scalar/AVX1 variant and selects between them with `cmp __isa_available,5 / jl`;
+#    __isa_available is 2-3 on SNB, so the AVX2 body is dead code there. This survives
+#    /arch:AVX (the whole tree is now compiled with it, see task 027), it is not our source.
+#    ggml-quants.c: iq2xs/iq3xs_init_impl OpenMP loops, `l = (i >> 2*k) & 0x3` needs a
+#    variable shift, which the vectorizer can only do with AVX2 (vpsravd).
+ggml-quants.c.obj:iq2xs_init_impl$omp$1:vpsravd      # __isa_available < 5 -> scalar path
+ggml-quants.c.obj:iq2xs_init_impl$omp$2:vpsravd      # __isa_available < 5 -> scalar path
+ggml-quants.c.obj:iq3xs_init_impl$omp$1:vpsravd      # __isa_available < 5 -> scalar path
+ggml-quants.c.obj:iq3xs_init_impl$omp$2:vpsravd      # __isa_available < 5 -> scalar path
+#
+# 2. Compiler-emitted CRT helpers. /O2 puts local copies of the wide-char helpers into every
+#    C++ TU that calls them; the AVX2 body is entered only after
+#    `cmp _Avx2WmemEnabled,0 / je <scalar path>` (the CRT enables that flag only when
+#    __isa_available >= AVX2, i.e. never on SNB).
+*.obj:wmemcmp:vpcmpeqw                               # _Avx2WmemEnabled == 0 -> scalar path
+*.obj:wmemcmp:vpmovmskb                              # _Avx2WmemEnabled == 0 -> scalar path
+*.obj:wmemchr:vpbroadcastw                           # _Avx2WmemEnabled == 0 -> scalar path
+*.obj:wmemchr:vpcmpeqw                               # _Avx2WmemEnabled == 0 -> scalar path
+*.obj:wmemchr:vpmovmskb                              # _Avx2WmemEnabled == 0 -> scalar path
+#
+# 3. MSVC STL std::countr_zero (inlined through std::vector<bool>/_Vb_iterator in the llama
+#    unity TU): `cmp __isa_available,5 / jl <bsf path>`, and the bsf path is exact for all
+#    inputs. Same shape as the STL's own countl_zero guard.
+unity_1_cxx.cxx.obj:*std::*:tzcnt                    # __isa_available < 5 -> bsf path
+#
+# 4. dr_flac (vendored miniaudio, compiled into mtmd-helper.cpp): its CLZ picks lzcnt only
+#    when CPUID 0x80000001 ECX bit 5 (ABM) is set (ma_dr_flac__gIsLZCNTSupported); SNB takes
+#    the _BitScanReverse/software path. This is the same, already documented false positive
+#    as the 48 `lzcnt` in libmtmd.so on Linux (docs/research/build-baseline.md section 7).
+mtmd-helper.cpp.obj:*ma_dr_flac__*:lzcnt             # CPUID-guarded, BSR fallback on SNB
