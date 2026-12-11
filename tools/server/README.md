@@ -52,6 +52,26 @@ Things to know:
   a model that violates it fails to load with an explicit error — pass `-ctk f16` for that model.
 - `-ctkd/-ctvd` (draft/speculative cache) are separate and still default to f16.
 
+### Prompt-prefix reuse is on by default (`cache_prompt`)
+
+`cache_prompt` defaults to true, so a client that resends a growing conversation only pays for the
+new tokens. Verified end-to-end for the DSV4 and GLM-DSA caches (task 049,
+`docs/research/prefix-cache.md`): in-place append, context checkpoints (after generation),
+`--cache-ram` state moves between slots and `--slot-save-path` save/restore all reuse the prefix and
+leave the numbers bit-identical to a from-scratch prefill of the same prompt with the same batching
+(`scripts/prefix-cache-check.py`).
+
+Two things to know:
+
+- On these models the whole prefix is reused and only the tail is re-prefilled: without generation in
+  between, `timings.cache_n` equals the shared prefix; after generation the server restores the newest
+  context checkpoint and re-prefills at most `n_batch + 4` tokens. `-ctxcp 0` disables the checkpoints,
+  which also disables that path (the prompt is then re-prefilled in full).
+- `--cache-reuse N` (K-shift on a prompt chunk that *moved*) is refused with a warning for the DSV4 and
+  GLM-DSA caches: the shift re-rotates cached MLA rows and produced wrong continuations there, so
+  `llama_kv_cache_dsv4::get_can_shift()` / `llama_kv_cache_dsa::get_can_shift()` return false and the
+  request is answered from a full re-prefill. `ctx_shift` is off by default for the same family.
+
 ### Threads
 
 The thread defaults are unchanged (physical cores). They are *not* tuned for the target: the field
