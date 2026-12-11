@@ -161,12 +161,12 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 067 | numa-plan-at-load | M2 | (010, 024, 040 #42) — Codex | PR #53 (gating) |
 | 068 | q4k-pp-gemm | M3 | (025, 045) — Codex | open |
 | 069 | q6k-numa-opt-in | M2 | (034, 060) — Codex | merged #54 |
-| 070 | indexer-tg-tiling | M2 | (016, 065) — Codex | open |
+| 070 | indexer-tg-tiling | M2 | (016, 065) — Codex | closed #55 (< 1 %) |
 | 071 | numa-spec-invariance | M1/M2 | (031, 040, 060) — Codex | open |
 | 072 | engram-mxfp8-e2e | M1 | (005, 003) — Codex | merged #52 |
 | 073 | perf-budget-v2 | analysis | (064, all merged) — Codex | open |
 | 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | open |
-| 075 | mmid-edge-review | review | (008…060, 034) — Codex | open |
+| 075 | mmid-edge-review | review | (008…060, 034) — Codex | gating |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
