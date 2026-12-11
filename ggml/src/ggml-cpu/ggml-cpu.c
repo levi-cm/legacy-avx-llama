@@ -15,6 +15,7 @@
 #include "ggml.h"
 #include "common.h"
 #include "ggml-barrier.h"
+#include "ggml-profile.h"
 #include "tiled/tiled.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
@@ -3950,6 +3951,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     // the hierarchical barrier maps this thread to a NUMA node group by its pool index
     g_barrier_ith = state->ith;
 
+    // task 038: one predictable load per graph; the branch in the node loop is only taken when the
+    // profiler was enabled with GGML_CPU_PROFILE=1 / LLAMA_PROFILE_OUT=...
+    const bool prof = ggml_cpu_prof_enabled != 0;
+
     struct ggml_compute_params params = {
         /*.ith        =*/ state->ith,
         /*.nth        =*/ atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK,
@@ -3991,11 +3996,18 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
+        const int64_t prof_t0 = prof ? ggml_cpu_prof_stamp() : 0;
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         if (n_fused > 0) {
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
+        }
+
+        if (prof) {
+            // the time is attributed to the first node of a fused group, the record names the node
+            // whose op actually executed (the fused one)
+            ggml_cpu_prof_node(params.ith, node_start, cgraph->nodes[node_n], prof_t0);
         }
 
         // task 018: a node that wrote into the src1 of a cached pack drops that pack
@@ -4021,6 +4033,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     ggml_barrier(state->threadpool);
+
+    if (prof) {
+        // every thread published its end time before this barrier; thread 0 folds them in
+        ggml_cpu_prof_graph_finish(state->ith);
+    }
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
@@ -4261,6 +4278,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
+
+    // task 038: opt-in per-op profile of decode graphs (no-op unless enabled)
+    ggml_cpu_prof_graph_prepare(cgraph, n_threads, threadpool);
 
     bool disposable_threadpool = false;
 
@@ -4850,6 +4870,9 @@ void ggml_cpu_init(void) {
             g_src1_pack_stats.trace   = (env != NULL && atoi(env) == 1);
             g_src1_pack_stats.enabled = g_src1_pack_stats.enabled || g_src1_pack_stats.trace;
         }
+
+        // task 038: opt-in per-op profiler (off unless GGML_CPU_PROFILE / LLAMA_PROFILE_OUT is set)
+        ggml_cpu_prof_init();
 
         is_first_call = false;
     }
