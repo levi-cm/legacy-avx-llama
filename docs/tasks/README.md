@@ -168,7 +168,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | open |
 | 075 | mmid-edge-review | review | (008…060, 034) — Codex | merged #59 |
 | 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | merged #62 |
-| 077 | graph-reference-review | review | (all graph/fusion work) — Opus | PR #67 (gating) |
+| 077 | graph-reference-review | review | (all graph/fusion work) — Opus | merged #67 |
 | 078 | server-lan-review | review | (011, 013, 036, 042) — Opus | merged #64 |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
