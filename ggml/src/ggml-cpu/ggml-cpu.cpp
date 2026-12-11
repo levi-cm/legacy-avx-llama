@@ -443,10 +443,15 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         if (op->src[i] && op->src[i]->buffer &&
             ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
             auto * buf_extra = (ggml::cpu::extra_buffer_type *) op->src[i]->buffer->buft->context;
-            if (op->src[i]->buffer->buft == ggml_backend_cpu_numa_repl_buffer_type()) {
-                // NUMA replicas keep the plain CPU layout: apply the placement policy, then the normal checks
+            if (op->src[i]->buffer->buft == ggml_backend_cpu_numa_repl_buffer_type() ||
+                op->src[i]->buffer->buft == ggml_backend_cpu_numa_shard_buffer_type()) {
+                // NUMA replicas / node-sharded experts (task 032): apply the placement policy; a plain layout
+                // (no repack traits in extra) then gets the normal checks, a repacked one runs its traits' kernel
                 if (!buf_extra->supports_op(dev, op)) {
                     return false;
+                }
+                if (op->src[i]->extra != nullptr) {
+                    return true;
                 }
                 continue;
             }

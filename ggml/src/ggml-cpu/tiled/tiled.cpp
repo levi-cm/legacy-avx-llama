@@ -717,6 +717,7 @@ static void tiled_store_window(const float * buf, int n_src0, int n_src1, int bu
 
 // src0 rows per g group; finer than the TILED_TILE_K kernel tile so all threads stay busy at small ne01
 #define TILED_MMID_GROUP 64
+static_assert(GGML_NUMA_SHARD_ROW_ALIGN % TILED_MMID_GROUP == 0, "node-sharded experts: a row group must not straddle two nodes");
 
 // like tiled_store_window, but the dst columns are not contiguous: col_ptrs[j] points at the
 // start of dst column j, whose rows are contiguous (dim 0, nb0 == 4 bytes).
@@ -854,21 +855,28 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
     const enum ggml_type vec_dot_type = ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
 
     const size_t nbw1 = (src1->type == vec_dot_type) ? nb11 : ggml_row_size(vec_dot_type, ne10);
-    const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-
-    const char * src0_cur = (const char *) ggml_cpu_src_data(params, src0) + cur_a * nb02;
+    // task 018: the caller may have packed src1 into a dedicated region instead of wdata
+    // (ggml_compute_params.src1_packed); the bytes are the same, so the result does not change
+    const void * wdata = (src1->type == vec_dot_type) ? src1->data
+                       : (params->src1_packed != NULL ? params->src1_packed : params->wdata);
 
     // this thread's workspace
     tiled_ws * ws = (tiled_ws *) (scratch + (size_t) ith * ggml_tiled_ws_size());
 
-    // groups of TILED_MMID_GROUP rows; rounded up, the window tail is clamped in the gemm
-    const int64_t ngroups = (ne01 + TILED_MMID_GROUP - 1) / TILED_MMID_GROUP;
+    // groups of TILED_MMID_GROUP rows; rounded up, the window tail is clamped in the gemm. The static split of
+    // the groups over the threads comes from the MUL_MAT_ID hook: groups * ith / nth by default, the thread's
+    // node's rows when the experts are row-sharded by NUMA node (task 032; GGML_NUMA_SHARD_ROW_ALIGN is a
+    // multiple of TILED_MMID_GROUP, so a group never straddles two nodes)
+    struct ggml_cpu_mmid_work w;
+    ggml_cpu_mmid_work_init(params, src0, TILED_MMID_GROUP, &w);
+    GGML_UNUSED(nth);
 
-    const int64_t g0 = (ngroups * ith) / nth;
-    const int64_t g1 = (ngroups * (ith + 1)) / nth;
-
+    int64_t n_groups = 0;
+    for (int s = 0; s < w.n_seg; ++s) {
+        n_groups += w.u1[s] - w.u0[s];
+    }
     // no rows for this thread; nothing to do
-    if (g0 >= g1) {
+    if (n_groups <= 0) {
         return;
     }
 
@@ -884,10 +892,13 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
             rows[i] = (const block_q8_K *) ((const char *) wdata + (i11 + i12 * ne11) * nbw1);
         }
 
-        for (int64_t g = g0; g < g1; g++) {
-            const int64_t r = g * TILED_MMID_GROUP;
+        for (int s = 0; s < w.n_seg; ++s) {
+            const char * src0_cur = ggml_cpu_mmid_expert_data(params, src0, w.node[s], cur_a);
+            for (int64_t g = w.u0[s]; g < w.u1[s]; g++) {
+                const int64_t r = g * TILED_MMID_GROUP;
 
-            tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(dst, src0, src0_cur, r, k, nrows, expert_rows, rows, ws);
+                tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(dst, src0, src0_cur, r, k, nrows, expert_rows, rows, ws);
+            }
         }
     }
 }
@@ -1204,6 +1215,12 @@ static bool ggml_tiled_min_batch(int64_t rows) {
     return rows >= 8 || ggml_tiled_matmul_forced();
 }
 
+// speculative verification batches (<= GGML_CPU_BATCH_INVARIANT_N tokens) must match n = 1 decode bit for bit, so
+// they never take the tiled path (task 031); GGML_CPU_TILED_MM_FORCE still forces it for tests/benchmarks
+static bool ggml_tiled_batch_invariant(int64_t n_tokens) {
+    return n_tokens <= GGML_CPU_BATCH_INVARIANT_N && !ggml_tiled_matmul_forced();
+}
+
 // tiled K-quant matmul; returns true if the op was computed here,
 // false to fall through to the stock path
 bool ggml_compute_forward_mul_mat_tiled(
@@ -1216,7 +1233,7 @@ bool ggml_compute_forward_mul_mat_tiled(
     if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
         return false;
     }
-    if (!ggml_tiled_min_batch(dst->src[1]->ne[1])) {
+    if (!ggml_tiled_min_batch(dst->src[1]->ne[1]) || ggml_tiled_batch_invariant(dst->src[1]->ne[1])) {
         return false;
     }
     return ggml_tiled_matmul_type_dispatch(params, dst);
@@ -1237,8 +1254,8 @@ bool ggml_compute_forward_mul_mat_id_tiled(
     if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
         return false;
     }
-    // profitability is per expert: the rows routed to this expert
-    if (!ggml_tiled_min_batch(cne1)) {
+    // profitability is per expert: the rows routed to this expert; batch invariance is per batch (src1 ne[2] = tokens)
+    if (!ggml_tiled_min_batch(cne1) || ggml_tiled_batch_invariant(dst->src[1]->ne[2])) {
         return false;
     }
     return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);
