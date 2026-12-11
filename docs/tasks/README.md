@@ -164,7 +164,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 070 | indexer-tg-tiling | M2 | (016, 065) — Codex | closed #55 (< 1 %) |
 | 071 | numa-spec-invariance | M1/M2 | (031, 040, 060) — Codex | open |
 | 072 | engram-mxfp8-e2e | M1 | (005, 003) — Codex | merged #52 |
-| 073 | perf-budget-v2 | analysis | (064, all merged) — Codex | open |
+| 073 | perf-budget-v2 | analysis | (064, all merged) — Codex | merged #56 |
 | 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | open |
 | 075 | mmid-edge-review | review | (008…060, 034) — Codex | gating |
 
