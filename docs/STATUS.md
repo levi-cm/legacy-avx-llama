@@ -28,6 +28,22 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-12 · **Train C merged: 084 (#92), 085 (#76), 093 (#88), 098 (#79)** (Sol; 093/098/085 rebased by Sol lanes after #71/#84/#85).
+  Gate on main + all four PASS (after two fixes to the new serving-determinism step: it needs a numpy + pyyaml Python,
+  now `.dev/pyenv` on PCAlina, AGENTS.md; SDE limit 300 s). Every other step passed in all three runs.
+  - **084**: GLM MTP drafts use DSA top-k selection + sparse FA like the reference (`llama_set_mtp_draft_step` marks a draft
+    round; the first step's top-k is reused by later steps of the same round). Trunk logits byte-identical to main (4 096 values),
+    spec vs plain decode the same 96 tokens incl. a 2-accept/1-reject round, graph-ref incl. the MTP block. Model: KV read per
+    draft token at 256K 160.4 MB → 36.9 MB (fresh selection) / 1.25 MB (reused).
+  - **085**: reusable threadpool generation/completion fix; `test-threadpool-stress` (64 rounds × 4 barrier configs, bit-identical) in
+    the gate (`--short`), built/scanned on the Athlon.
+  - **093**: gate step `serving-determinism`: 3 slots, DSpark, checkpoint reuse, 2 fake NUMA nodes under SDE — every response
+    token-identical to its cold single-slot reference; shared `scripts/server_test_utils.py`.
+  - **098**: the field kit reads `/proc/PID/numa_maps` and reports page residency against the load plan (QEMU 4-node replay: 0
+    off-plan pages, all 512 injected redirects detected).
+- 2026-12-12 · **In the gate (train D)**: #94 (101, node-local output head: row-split by node, 0 extra RAM, +3.78 % DS / +2.01 % GLM
+  TG modelled) + #95 (102, shared sparse FA decode setup, +1.02 % GLM TG modelled). Running: 103 (Q8_0 R4 PP schedule), 1 Sol lane
+  (D36 pacing: Codex usage still a little ahead of the line).
 - 2026-12-11 · **Athlon GCC gate on main 6666475 PASS** (`scripts/gate-linux-remote.sh`, first real run after #84): GCC build 33 min
   (nice, -j2), 48 ELF binaries scan-clean, QEMU SandyBridge subset PASS (backend-ops CPU-ref MUL_MAT, fp16/bf16/mxfp8/mxfp4-glu, tiny
   ops, numa-plan/repl, tune-profile, llama-cli/bench/server smoke); model-backed suites are PCAlina-only by design.
