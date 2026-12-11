@@ -22,6 +22,7 @@
 //   scripts/oracle-run.sh --sde -- .dev/build-snb/bin/test-q8-0-tg-snb.exe
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "snb-q8_0-gemv.h"
 
 #include <algorithm>
@@ -206,6 +207,18 @@ static void run_case(int64_t k, int64_t nrows, int ncols) {
         }
     }
 
+    // ---- GET_ROWS dequantization (a tied token embedding is read by GET_ROWS and MUL_MAT)
+    for (int64_t r = 0; r < nrows; ++r) {
+        std::vector<float> row((size_t) k);
+        snb_q8_0_dequant_row(k, wpack.data(), r, row.data());
+        for (int64_t i = 0; i < k; ++i) {
+            const float want = wdeq[(size_t) r * (size_t) k + i];
+            if (row[i] != want) {
+                fail("dequant row", row[i], want);
+            }
+        }
+    }
+
     // ---- activations (F32) and their Q8_0_A4 packs
     std::vector<float> act((size_t) ncols * (size_t) k);
     for (int c = 0; c < ncols; ++c) {
@@ -234,10 +247,7 @@ static void run_case(int64_t k, int64_t nrows, int ncols) {
     std::vector<float> dst((size_t) ncols * (size_t) nrows, -4242.0f);
 
     if (ncols <= 4) {
-        const uint8_t * cols[4] = {
-            apack.data(), apack.data() + act_stride, apack.data() + 2 * act_stride, apack.data() + 3 * act_stride,
-        };
-        snb_q8_0_gemv(k, nrows, ncols, wpack.data(), cols, act_stride, dst.data(), (size_t) nrows,
+        snb_q8_0_gemv(k, nrows, ncols, wpack.data(), apack.data(), act_stride, dst.data(), (size_t) nrows,
                       0, (nrows + 3) / 4 * 4);
 
         // 2. vs exact double reference
@@ -275,7 +285,7 @@ static void run_case(int64_t k, int64_t nrows, int ncols) {
         std::vector<float> dst2((size_t) ncols * (size_t) nrows, -12345.0f);
         const int64_t      ng = (nrows + 3) / 4;
         for (int t = 0; t < 3; ++t) {
-            snb_q8_0_gemv(k, nrows, ncols, wpack.data(), cols, act_stride, dst2.data(), (size_t) nrows,
+            snb_q8_0_gemv(k, nrows, ncols, wpack.data(), apack.data(), act_stride, dst2.data(), (size_t) nrows,
                           4 * (ng * t / 3), 4 * (ng * (t + 1) / 3));
         }
         for (size_t i = 0; i < dst.size(); ++i) {
@@ -284,17 +294,199 @@ static void run_case(int64_t k, int64_t nrows, int ncols) {
             }
         }
     } else {
-        // 4. PP fallback: exact F32 activations
-        snb_q8_0_gemm_f32(k, nrows, ncols, wpack.data(), act.data(), (size_t) k * sizeof(float), dst.data(),
-                          (size_t) nrows, 0, (nrows + 3) / 4 * 4);
+        // 4. n > 4 (PP) column path: same int8 data and scales as the baseline
+        snb_q8_0_gemm_q8(k, nrows, ncols, wpack.data(), apack.data(), act_stride, dst.data(),
+                         (size_t) nrows, 0, (nrows + 3) / 4 * 4);
         for (int c = 0; c < ncols; ++c) {
             for (int64_t r = 0; r < nrows; ++r) {
                 double       mag  = 0.0;
-                const double want = dot_f64(&wdeq[(size_t) r * (size_t) k], &act[(size_t) c * (size_t) k], k, &mag);
-                check_close("pp fallback", dst[(size_t) c * (size_t) nrows + r], want, mag, 2e-6);
+                const double want = dot_f64(&wdeq[(size_t) r * (size_t) k], &adeq[(size_t) c * (size_t) k], k, &mag);
+                check_close("pp columns", dst[(size_t) c * (size_t) nrows + r], want, mag, 2e-6);
+            }
+        }
+
+        // and the first four columns must equal a 4-column GEMV run (bit for bit)
+        std::vector<float> dst4((size_t) 4 * (size_t) nrows, -777.0f);
+        snb_q8_0_gemv(k, nrows, 4, wpack.data(), apack.data(), act_stride, dst4.data(), (size_t) nrows,
+                      0, (nrows + 3) / 4 * 4);
+        for (int c = 0; c < 4; ++c) {
+            for (int64_t r = 0; r < nrows; ++r) {
+                if (dst4[(size_t) c * (size_t) nrows + r] != dst[(size_t) c * (size_t) nrows + r]) {
+                    fail("pp vs gemv columns", dst[(size_t) c * (size_t) nrows + r],
+                         dst4[(size_t) c * (size_t) nrows + r]);
+                }
             }
         }
     }
+}
+
+
+// --- op-level A/B through the real backend ---------------------------------------------------
+// Runs the same ggml_mul_mat twice in this process: weights in the plain CPU buffer (baseline
+// vec_dot path) vs weights in the CPU_SNB_Q8_0 buffer (this task's repack + GEMV). That is the
+// shipped code path, not the header copy, so it is the oracle for the end-to-end numerics.
+static bool find_snb_buft(ggml_backend_buffer_type_t * out) {
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (dev == nullptr) {
+        return false;
+    }
+    auto fn = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts");
+    if (fn == nullptr) {
+        return false;
+    }
+    for (ggml_backend_buffer_type_t * b = fn(dev); b && *b; ++b) {
+        if (strcmp(ggml_backend_buft_name(*b), "CPU_SNB_Q8_0") == 0) {
+            *out = *b;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct ab_result {
+    bool ok = false;
+    int64_t k = 0, nrows = 0, ncols = 0;
+    double max_rel = 0.0;
+};
+
+// one graph: weights (plain q8_0 bytes) in `buft`, activations F32, one MUL_MAT
+static bool run_matmul(ggml_backend_t backend, ggml_backend_buffer_type_t buft,
+                       int64_t k, int64_t nrows, int64_t ncols,
+                       const std::vector<uint8_t> & wplain, const std::vector<float> & act,
+                       std::vector<float> & out, bool use_view = false) {
+    ggml_init_params ip = {
+        /* .mem_size   = */ ggml_tensor_overhead() * 8 + ggml_graph_overhead(),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        return false;
+    }
+    // use_view: the matmul reads the weight through a view (a view carries no `extra` of its own,
+    // which is the case that silently fell through to the plain path once). Only offset 0 works for
+    // a group-major layout, so this is a view of the same rows.
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, nrows);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, ncols);
+    ggml_tensor * wv = w;
+    if (use_view) {
+        wv = ggml_view_2d(ctx, w, k, nrows, w->nb[1], 0);
+    }
+    ggml_tensor * y = ggml_mul_mat(ctx, wv, x);
+
+    // like the model loader: the weight in `buft`, the activations and the output in the host buffer
+    ggml_backend_buffer_t buf_w = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, w));
+    if (buf_w == nullptr) {
+        ggml_free(ctx);
+        return false;
+    }
+    ggml_backend_tensor_alloc(buf_w, w, ggml_backend_buffer_get_base(buf_w));
+    ggml_backend_buffer_t buf_rest = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
+    if (buf_rest == nullptr) {
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        return false;
+    }
+
+    ggml_backend_tensor_set(w, wplain.data(), 0, ggml_nbytes(w));
+    ggml_backend_tensor_set(x, act.data(), 0, ggml_nbytes(x));
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+    const bool ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+    out.resize((size_t) ncols * (size_t) nrows);
+    ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
+
+    ggml_backend_buffer_free(buf_rest);
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx);
+    return ok;
+}
+
+static ab_result op_level_ab(int64_t k, int64_t nrows, int ncols) {
+    ab_result res;
+    res.k = k;
+    res.nrows = nrows;
+    res.ncols = ncols;
+
+    ggml_backend_buffer_type_t snb = nullptr;
+    if (!find_snb_buft(&snb)) {
+        return res;
+    }
+    ggml_backend_t backend = ggml_backend_dev_init(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr);
+    if (backend == nullptr) {
+        return res;
+    }
+    auto set_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)),
+            "ggml_backend_set_n_threads");
+    if (set_threads) {
+        set_threads(backend, 1);
+    }
+
+    // source data
+    const int64_t        nb = k / 32;
+    std::vector<uint8_t> wplain((size_t) nrows * (size_t) nb * 34);
+    std::vector<float>   wdeq((size_t) nrows * (size_t) k);
+    for (int64_t r = 0; r < nrows; ++r) {
+        std::vector<float>   row((size_t) k);
+        std::vector<uint8_t> q;
+        std::vector<float>   d;
+        rnd(row, (uint32_t) (17 * r + 3), 2.0f);
+        quantize_q8_0(row.data(), k, q, d);
+        memcpy(&wplain[(size_t) r * (size_t) nb * 34], q.data(), (size_t) nb * 34);
+        memcpy(&wdeq[(size_t) r * (size_t) k], d.data(), (size_t) k * sizeof(float));
+    }
+    std::vector<float> act((size_t) ncols * (size_t) k);
+    for (int c = 0; c < ncols; ++c) {
+        std::vector<float> a((size_t) k);
+        rnd(a, (uint32_t) (991 * c + 7), 2.0f);
+        memcpy(&act[(size_t) c * (size_t) k], a.data(), (size_t) k * sizeof(float));
+    }
+
+    std::vector<float> out_base, out_snb, out_view;
+    const bool ok_base = run_matmul(backend, ggml_backend_cpu_buffer_type(), k, nrows, ncols, wplain, act, out_base);
+    const bool ok_snb  = run_matmul(backend, snb,                             k, nrows, ncols, wplain, act, out_snb);
+    const bool ok_view = run_matmul(backend, snb,                             k, nrows, ncols, wplain, act, out_view, true);
+    res.ok = ok_base && ok_snb;
+    if (ok_view) {
+        for (size_t i = 0; i < out_snb.size(); ++i) {
+            if (out_view[i] != out_snb[i]) {
+                fail("view vs direct", out_view[i], out_snb[i]);
+            }
+        }
+    } else {
+        fail("view path failed", 0.0, 1.0);
+    }
+    if (res.ok) {
+        // reference: the same q8_0 x q8_0 arithmetic with exact double accumulation, so the
+        // deviation is measured against the data, not against one of the two implementations
+        std::vector<float> adeq((size_t) ncols * (size_t) k);
+        {
+            std::vector<uint8_t> q;
+            std::vector<float>   d;
+            for (int c = 0; c < ncols; ++c) {
+                quantize_q8_0(&act[(size_t) c * (size_t) k], k, q, d);
+                memcpy(&adeq[(size_t) c * (size_t) k], d.data(), (size_t) k * sizeof(float));
+            }
+        }
+        for (int c = 0; c < ncols; ++c) {
+            for (int64_t r = 0; r < nrows; ++r) {
+                double       mag  = 0.0;
+                const double want = dot_f64(&wdeq[(size_t) r * (size_t) k], &adeq[(size_t) c * (size_t) k], k, &mag);
+                const double got  = out_snb[(size_t) c * (size_t) nrows + r];
+                const double base = out_base[(size_t) c * (size_t) nrows + r];
+                res.max_rel = std::max(res.max_rel, std::fabs(got - base) / std::max(mag, 1e-9));
+                check_close("op-level snb vs ref", got, want, mag, 2e-6);
+                check_close("op-level base vs ref", base, want, mag, 2e-6);
+            }
+        }
+    }
+
+    ggml_backend_free(backend);
+    return res;
 }
 
 int main() {
@@ -322,6 +514,30 @@ int main() {
 
     printf("  %ld value checks vs exact double reference: max rel %.3g, mean rel %.3g\n",
            g_rel_n, g_rel_max, g_rel_n ? g_rel_sum / (double) g_rel_n : 0.0);
+
+    // op level: the shipped path (ggml-cpu.dll + CPU_SNB_Q8_0 buffer) vs the plain CPU path
+    // SmolLM2-135M shapes + a few extremes
+    const struct { int64_t k, nrows; int ncols; } ab_cases[] = {
+        {  576,   576, 1 }, {  576,   192, 1 }, {  192,   576, 1 }, { 1536,   576, 1 },
+        {  576,  1536, 1 }, {  576,  1536, 2 }, {  576,  1536, 8 }, {  576, 49152, 1 },
+        { 1024,   256, 1 }, {   32,     8, 1 }, {   96,    12, 4 },
+    };
+    bool ab_seen = false;
+    for (const auto & c : ab_cases) {
+        const ab_result r = op_level_ab(c.k, c.nrows, c.ncols);
+        if (!r.ok) {
+            continue;
+        }
+        if (!ab_seen) {
+            printf("  op-level A/B (ggml-cpu.dll: CPU_SNB_Q8_0 vs plain CPU vec_dot):\n");
+            ab_seen = true;
+        }
+        printf("    k=%5lld rows=%6lld cols=%2d  max |snb-base| / sum|a*b| = %.3g\n",
+               (long long) r.k, (long long) r.nrows, (int) r.ncols, r.max_rel);
+    }
+    if (!ab_seen) {
+        printf("  op-level A/B skipped: CPU_SNB_Q8_0 not registered in the loaded CPU backend\n");
+    }
     if (g_old_n) {
         printf("  %ld rows: new kernel vs old vec_dot float rounding: max rel %.3g, mean rel %.3g\n",
                g_old_n, g_old_max, g_old_sum / (double) g_old_n);

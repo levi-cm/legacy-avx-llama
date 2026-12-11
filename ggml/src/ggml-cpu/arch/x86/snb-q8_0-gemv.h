@@ -185,7 +185,7 @@ static inline void snb_q8_0_pack_act(int64_t k, const float * x, void * dst, voi
 // ---------------------------------------------------------------------------------------------
 template <int NCOLS>
 static inline void snb_q8_0_gemv_impl(int64_t k, int64_t nrows,
-                                      const uint8_t * w, const uint8_t * const * act, size_t act_col,
+                                      const uint8_t * w, const uint8_t * act, size_t act_col,
                                       float * dst, size_t dst_col, int64_t g0, int64_t g1) {
     const int64_t nb     = snb_q8_0_nblocks(k);
     const size_t  gbytes = snb_q8_0_group_bytes(k);
@@ -212,8 +212,9 @@ static inline void snb_q8_0_gemv_impl(int64_t k, int64_t nrows,
             }
 
             for (int c = 0; c < NCOLS; ++c) {
-                const uint8_t * yq = act[c] + (size_t) b * SNB_Q8_0_QRUN;
-                const float   * yd = (const float *) (act[c] + (size_t) nb * SNB_Q8_0_QRUN) + b;
+                const uint8_t * ac = act + (size_t) c * act_col;
+                const uint8_t * yq = ac + (size_t) b * SNB_Q8_0_QRUN;
+                const float   * yd = (const float *) (ac + (size_t) nb * SNB_Q8_0_QRUN) + b;
                 const __m128    d  = _mm_mul_ps(dg, _mm_broadcast_ss(yd));
 
                 __m128i isum = _mm_setzero_si128();
@@ -246,7 +247,7 @@ static inline void snb_q8_0_gemv_impl(int64_t k, int64_t nrows,
 
 // ncols <= 4 entry point (the batch-1..3 TG case); ncols > 4 is the pp fallback below.
 static inline void snb_q8_0_gemv(int64_t k, int64_t nrows, int ncols,
-                                 const uint8_t * w, const uint8_t * const * act, size_t act_col,
+                                 const uint8_t * w, const uint8_t * act, size_t act_col,
                                  float * dst, size_t dst_col, int64_t g0, int64_t g1) {
     switch (ncols) {
         case 1: snb_q8_0_gemv_impl<1>(k, nrows, w, act, act_col, dst, dst_col, g0, g1); break;
@@ -258,66 +259,79 @@ static inline void snb_q8_0_gemv(int64_t k, int64_t nrows, int ncols,
 }
 
 // ---------------------------------------------------------------------------------------------
-// n > 4 fallback: dequantize 4 rows of a k-chunk to fp32, then a plain fp32 dot per column.
-// Reuses the fp32 tile for every column, so the dequant cost is amortized and PP does not
-// regress (it reads each weight byte once from DRAM, like the baseline path).
+// n > 4 (PP): the same int8 arithmetic, one column at a time, with the row group's weights staying
+// in L1 for the whole column sweep. The weights are read once from DRAM (first column) and
+// nb*144 B per group is reused from L1 for every further column, and the activations are the same
+// Q8_0_A4 pack as the GEMV -> PP numerics equal the baseline vec_dot path (int8 x int8 with the
+// same per-block scales), it just accumulates the block sum in one int32 instead of four.
 // ---------------------------------------------------------------------------------------------
-static inline float snb_q8_0_hsum_f32(__m256 v) {
-    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
-    return _mm_cvtss_f32(s);
-}
-
-#define SNB_Q8_0_PP_CHUNK 512   // k values per fp32 tile chunk (4 rows * 512 * 4 B = 8 KB)
-
-static inline void snb_q8_0_gemm_f32(int64_t k, int64_t nrows, int64_t ncols,
-                                     const uint8_t * w, const float * x, size_t x_col,
-                                     float * dst, size_t dst_col, int64_t g0, int64_t g1) {
+static inline void snb_q8_0_gemm_q8(int64_t k, int64_t nrows, int64_t ncols,
+                                    const uint8_t * w, const uint8_t * act, size_t act_col,
+                                    float * dst, size_t dst_col, int64_t g0, int64_t g1) {
     const int64_t nb     = snb_q8_0_nblocks(k);
     const size_t  gbytes = snb_q8_0_group_bytes(k);
-    alignas(32) float tile[SNB_Q8_0_ROWS][SNB_Q8_0_PP_CHUNK];
+    const __m128i ones   = _mm_set1_epi16(1);
 
     for (int64_t g = g0; g < g1; g += SNB_Q8_0_ROWS) {
         const uint8_t * gq = w + (size_t) (g / SNB_Q8_0_ROWS) * gbytes;
         const float   * gs = (const float *) (gq + (size_t) nb * SNB_Q8_0_QRUN);
+        const int64_t   nr = (nrows - g < SNB_Q8_0_ROWS) ? (nrows - g) : SNB_Q8_0_ROWS;
 
-        for (int64_t kc = 0; kc < k; kc += SNB_Q8_0_PP_CHUNK) {
-            const int64_t kn = (k - kc < SNB_Q8_0_PP_CHUNK) ? (k - kc) : SNB_Q8_0_PP_CHUNK;
+        for (int64_t c = 0; c < ncols; ++c) {
+            const uint8_t * aq = act + (size_t) c * act_col;
+            const float   * ad = (const float *) (aq + (size_t) nb * SNB_Q8_0_QRUN);
+            __m128 acc = _mm_setzero_ps();
 
-            for (int64_t j = 0; j < kn / SNB_Q8_0_QK; ++j) {
-                const int64_t b  = kc / SNB_Q8_0_QK + j;
-                const uint8_t * q = gq + (size_t) b * SNB_Q8_0_QRUN;
-                for (int r = 0; r < SNB_Q8_0_ROWS; ++r) {
-                    const __m128 d = _mm_broadcast_ss(gs + 4 * b + r);
-                    for (int t = 0; t < 8; ++t) {
-                        int32_t v;
-                        memcpy(&v, q + 16 * t + 4 * r, 4);                       // 4 int8 of row r
-                        const __m128i qv = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(v));
-                        _mm_storeu_ps(tile[r] + 32 * j + 4 * t, _mm_mul_ps(_mm_cvtepi32_ps(qv), d));
-                    }
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t * xb = gq + (size_t) b * SNB_Q8_0_QRUN;
+                const uint8_t * yb = aq + (size_t) b * SNB_Q8_0_QRUN;
+
+                _mm_prefetch((const char *) (xb + 2048), _MM_HINT_T0);
+
+                __m128i isum = _mm_setzero_si128();
+                for (int j = 0; j < 8; ++j) {
+                    const __m128i xv = _mm_loadu_si128((const __m128i *) (xb + 16 * j));
+                    const __m128i yv = _mm_loadu_si128((const __m128i *) (yb + 16 * j));
+                    isum = _mm_add_epi32(isum, _mm_madd_epi16(
+                                _mm_maddubs_epi16(_mm_abs_epi8(xv), _mm_sign_epi8(yv, xv)), ones));
                 }
+                const __m128 d = _mm_mul_ps(_mm_loadu_ps(gs + 4 * b), _mm_broadcast_ss(ad + b));
+                acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(isum), d));
             }
 
-            for (int64_t c = 0; c < ncols; ++c) {
-                const float * xc = (const float *) ((const char *) x + (size_t) c * x_col) + kc;
-                for (int r = 0; r < SNB_Q8_0_ROWS; ++r) {
-                    if (g + r >= nrows) {
-                        break;
-                    }
-                    const float * y = xc;
-                    const float * a = tile[r];
-                    __m256 s0 = _mm256_setzero_ps();
-                    __m256 s1 = _mm256_setzero_ps();
-                    for (int64_t i = 0; i < kn; i += 16) {
-                        s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i),      _mm256_loadu_ps(y + i)));
-                        s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8),  _mm256_loadu_ps(y + i + 8)));
-                    }
-                    const float dot = snb_q8_0_hsum_f32(_mm256_add_ps(s0, s1));
-                    float * d = dst + (size_t) c * dst_col + g + r;
-                    *d = (kc == 0) ? dot : *d + dot;
+            float * out = dst + (size_t) c * dst_col + g;
+            if (nr == SNB_Q8_0_ROWS) {
+                _mm_storeu_ps(out, acc);
+            } else {
+                float t[SNB_Q8_0_ROWS];
+                _mm_storeu_ps(t, acc);
+                for (int64_t i = 0; i < nr; ++i) {
+                    out[i] = t[i];
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET_ROWS on a repacked tensor (cold path). Needed because llama.cpp *shares* one tensor between
+// the token embedding (GET_ROWS) and the output projection (MUL_MAT) when the model ties them, so
+// the same repacked tensor is read by both ops. Dequantizes exactly like dequantize_row_q8_0
+// (q * (float) fp16 d), i.e. bit-identical to the plain path.
+// ---------------------------------------------------------------------------------------------
+static inline void snb_q8_0_dequant_row(int64_t k, const uint8_t * w, int64_t row, float * out) {
+    const int64_t nb   = snb_q8_0_nblocks(k);
+    const uint8_t * gq = w + (size_t) (row / SNB_Q8_0_ROWS) * snb_q8_0_group_bytes(k);
+    const float   * gs = (const float *) (gq + (size_t) nb * SNB_Q8_0_QRUN);
+    const int       lane = (int) (row % SNB_Q8_0_ROWS);
+
+    for (int64_t b = 0; b < nb; ++b) {
+        const __m128 d = _mm_broadcast_ss(gs + 4 * b + lane);
+        for (int j = 0; j < 8; ++j) {
+            int32_t v;
+            memcpy(&v, gq + (size_t) b * SNB_Q8_0_QRUN + 16 * j + 4 * lane, 4);
+            const __m128i q = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(v));
+            _mm_storeu_ps(out + 32 * b + 4 * j, _mm_mul_ps(_mm_cvtepi32_ps(q), d));
         }
     }
 }
