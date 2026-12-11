@@ -383,7 +383,12 @@ static void test_read(ggml_backend_t be, ggml_backend_buffer_type_t kv_buft, con
             c0, c1, n_out, both, none);
         poison = buf;
         CHECK(c0 > 0 && c1 > 0, "%s: zeroing a replica changed nothing (%zu / %zu): a node does not read its own copy", c.name, c0, c1);
-        if (c.row_split) {
+#if defined(__AVX__)
+        const bool static_split = c.row_split;
+#else
+        const bool static_split = false; // no AVX: q8_0 FA has no heads-as-columns path, the per-head path steals chunks
+#endif
+        if (static_split) {
             // every output depends on at most one node's copy (outputs a zeroed copy cannot change, e.g. masked or
             // ReLU-clipped indexer scores, count as "neither")
             CHECK(both == 0, "%s: %zu outputs depend on more than one node's copy", c.name, both);
