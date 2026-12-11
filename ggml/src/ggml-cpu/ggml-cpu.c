@@ -3798,7 +3798,12 @@ struct ggml_cplan ggml_graph_plan(
                                     MIN(node->src[0]->ne[1], GGML_FA_HC_MAX_Q), GGML_FA_HC_MAX_HEADS)*n_tasks;
                         }
 
-                        cur += MAX(MAX(prefill, decode), MAX(pf_snb, hc));
+                        // task 037: sparse K/V set - one int32 column list of the visible mask columns per
+                        // task, placed after the decode / heads-as-columns scratch of both kernels
+                        const int64_t n_kv_max = ggml_get_op_params_i32(node, 4);
+                        const size_t  cols     = n_kv_max > 0 ? sizeof(int32_t)*(n_kv_max + CACHE_LINE_SIZE_F32)*n_tasks : 0;
+
+                        cur += MAX(prefill, MAX(pf_snb, MAX(decode + cols, hc + cols)));
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
