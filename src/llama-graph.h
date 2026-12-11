@@ -983,7 +983,9 @@ struct llm_graph_params {
         }
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
-        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
+        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset ||
+                cparams.mtp_capture_top_k != other.cparams.mtp_capture_top_k ||
+                cparams.mtp_reuse_top_k != other.cparams.mtp_reuse_top_k) {
             return false;
         }
 
@@ -1064,6 +1066,7 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_mtp_top_k   = nullptr; // GLM MTP selection for later steps of the same draft
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1441,7 +1444,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
             ggml_tensor * top_k, // [n_indexer_top_k, n_tokens]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+                    bool  top_k_padded = false) const;
 
     // ggml_top_k_mask with top_k viewed in the row layout of kq_mask, see ggml.h
     ggml_tensor * build_fused_top_k_mask(

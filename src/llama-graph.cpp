@@ -838,7 +838,9 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
 
     mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
 
-    mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
+    if (self_attn_mask_lid.raw->buffer) {
+        mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
+    }
 }
 
 bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
@@ -1619,6 +1621,7 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
 }
 
 void llm_graph_result::reset() {
+    t_mtp_top_k   = nullptr;
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
@@ -3725,7 +3728,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla,
         ggml_tensor * top_k,
             float     kq_scale,
-            int       il) const {
+            int       il,
+            bool      top_k_padded) const {
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
@@ -3756,7 +3760,12 @@ ggml_tensor * llm_graph_context::build_attn(
         kq_mask = inp->self_attn_mask_lid.raw;
     }
 
-    ggml_tensor * kq_mask_top_k = build_top_k_mask(kq_mask, top_k, il);
+    ggml_tensor * kq_mask_top_k = top_k_padded
+        ? build_fused_top_k_mask(kq_mask, top_k, il)
+        : build_top_k_mask(kq_mask, top_k, il);
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        cb(kq_mask_top_k, "mtp_top_k_mask", il);
+    }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
