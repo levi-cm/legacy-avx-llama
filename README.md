@@ -53,8 +53,14 @@ and serve a model with the field kit.
 bash scripts/gate.sh                 # full: build + scan + tests under the ISA oracle
 bash scripts/gate.sh --quick         # kernel lanes: scan + test-quantize-fns only
 bash scripts/gate.sh --skip-build    # reuse <build-dir>/bin
+bash scripts/gate-linux-remote.sh   # Git Bash on PCAlina: run the GCC gate on the Athlon
 powershell -ExecutionPolicy Bypass -File scripts/gate.ps1   # same, from PowerShell
 ```
+
+The remote wrapper sends the committed tree at `HEAD` (or an optional commit argument) to
+`~/lavx-scratch/gate/`. It builds every gate target with GCC at nice 19 and up to two jobs,
+scans the ELF images, and runs a bounded Sandy Bridge QEMU subset. The report lists each
+omitted test. The wrapper keeps logs in `tmp/gate-linux-remote.*/` and removes the remote tree.
 
 It runs four stages and prints one table (also written to `tmp/gate/<timestamp>/summary.md`,
 with one log per step):
