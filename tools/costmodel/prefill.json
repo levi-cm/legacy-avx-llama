@@ -56,9 +56,9 @@
     }
   },
   "indexer": {
-    "mac_per_cycle": 5.48,
+    "mac_per_cycle": 7.0,
     "assumed": false,
-    "source": "fused lightning indexer (#16) uiCA: q8_0 K 747 cycles per 128-wide K row for 32 heads (4096 MAC); in prefill it runs once per query row (no K-row reuse across queries)"
+    "source": "fused lightning indexer, tiled prefill path (task 048): llvm-mca -mcpu=sandybridge on gcc 14 -O3 -march=sandybridge output, Athlon ~/lavx-scratch/048 (deleted). One tile pass (1 head x 2 query rows x 4 K rows in the lanes, n_embd 128) = 16 j steps x 8.0 cycles + 17.6 cycles for the ReLU/weight reduce = 145.6 cycles per 1024 MAC; the 4-row K block is converted once per 8-query-row tile (f16 13.5, q8_0 59 cycles per row) -> 131072 MAC per 18691..18873 cycles. 6.1 MAC/cycle without the aligned 256-bit K-row load (gcc -march=sandybridge splits unaligned ymm loads into 2 x 128 bit + vinsertf128). The decode row path (#16) stays at 5.48: 747 cycles per 128-wide K row for 32 heads (4096 MAC), one query row, no K reuse across query rows."
   },
   "top_k": {
     "cycles_per_element": 6.0,
