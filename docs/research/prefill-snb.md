@@ -147,7 +147,8 @@ PP is compute-bound, so the NUMA design matters only through bytes that cross QP
 When it runs (`ggml_compute_forward_flash_attn_ext_pf_snb` in `ops.cpp`, else the per-row path):
 ≥ 17 query rows (spec-decoding verify batches ≤ 16 keep the n = 1 decode arithmetic, #27), K and V q8_0,
 Q f32, ≥ 2 query heads per K/V head, f16 mask with one head plane, no ALiBi, no softcap, no `kv_rows`, no
-indexed bias, not `use_ref`, AVX build. `GGML_FA_PREFILL_SNB=0` disables it;
+indexed bias, not `use_ref`, AVX build. **Default OFF since the M1 check** (end-to-end it moved logits further from an
+f32-KV run than the per-row path; see STATUS) — `GGML_FA_PREFILL_SNB=1` enables it;
 `GGML_FA_PREFILL_SNB_DEBUG=1` prints the shapes it takes.
 
 Work unit = (query row, K/V head, block of ≤ 32 heads sharing it); 64 MLA heads → 2 units per row,

@@ -10168,15 +10168,19 @@ static void ggml_flash_attn_ext_reduce_partials(
 
 // task 039: prompt-processing FA on a q8_0 cache for K/V heads shared by >= 2 query heads (MLA / latent
 // KV / GQA), see fa-prefill-snb.h. Returns false (and does nothing) when the op does not qualify; the
-// caller then runs the per-row path. GGML_FA_PREFILL_SNB=0 turns it off, GGML_FA_PREFILL_SNB_DEBUG=1
+// caller then runs the per-row path. Opt-in: GGML_FA_PREFILL_SNB=1 turns it on (default off, see below), GGML_FA_PREFILL_SNB_DEBUG=1
 // prints the shapes it takes.
 static bool ggml_compute_forward_flash_attn_ext_pf_snb(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 #if defined(__AVX__)
+    // OFF by default (orchestrator, M1 check): end-to-end on tiny deepseek41 / glm-dsa / qwen3moe this path moved logits
+    // FURTHER from an f32-KV run of the same build than the per-row path (mean KLD 0.367 vs 0.231, 1.079 vs 1.059,
+    // 0.373 vs 0.245), contradicting the tensor-level "closer to exact" result. Opt in with GGML_FA_PREFILL_SNB=1 until
+    // task 046 explains it.
     static const bool enabled = [] {
         const char * e = getenv("GGML_FA_PREFILL_SNB");
-        return e == nullptr || atoi(e) != 0;
+        return e != nullptr && atoi(e) != 0;
     }();
     static const bool debug = [] {
         const char * e = getenv("GGML_FA_PREFILL_SNB_DEBUG");

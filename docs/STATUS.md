@@ -13,6 +13,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **M1 quality check (orchestrator) — #34's FA prefill path made OPT-IN.** KLD SNB main vs scalar ref build was far above
+  the 003 floor (deepseek41 q8_0 0.46, glm-dsa 0.49). Decomposition: (A) with `GGML_FA_PREFILL_SNB=0` glm/qwen return near their floors,
+  **deepseek41 stays at 0.075 (floor 0.0048) → task 050**; (B) same-build test vs f32-KV: #34's path ON is **further** from f32 KV than OFF
+  (deepseek41 0.367 vs 0.231, glm 1.079 vs 1.059, qwen3moe 0.373 vs 0.245) — contradicts the "closer to exact" acceptance → default OFF,
+  `GGML_FA_PREFILL_SNB=1` opts in, task 046 investigates; the modelled 24–62 % prefill gain waits for that fix. Full gate PASS.
 - 2026-12-11 · **033 merged (#26)**: **autotune v1 applied** — `llama-snb-tune --quick` adds a TG micro-benchmark on synthetic weights in
   the MXFP4 R4 layout (threads/node × HT), barrier flat vs hier at the chosen count, prefetch sweep → profile schema v2 (`tuning`
   section; v1 still accepted). `src/llama-tune-profile.{h,cpp}` + `--tune-profile`/`LLAMA_TUNE_PROFILE` (llama-cli/-server/-bench):
