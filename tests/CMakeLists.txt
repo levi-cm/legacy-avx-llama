@@ -230,6 +230,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+
+# speculative decoding: verification batch (n = 1 + n_draft) bit-identical to n = 1 decode (task 031); needs -m MODEL
+llama_build(test-spec-batch-invariance.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
@@ -406,6 +409,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-barrier-hier.cpp  LABEL "main behavior"  LINK ggml)
     target_include_directories(test-barrier-hier PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
     llama_build_and_test(test-numa-repl.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-numa-shard.cpp LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-mxfp4-repack.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-mxfp4-moe-glu.cpp LABEL "main behavior backend"  LINK ggml)
@@ -431,6 +435,18 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64|x86_64h|i[3-6]86)")
     else()
         target_compile_options(test-fp16-snb PRIVATE -mavx)
     endif()
+
+    # SNB Q8_0 TG path (task 020): Q8_0_R4 repack + batch-1..4 GEMV + PP fallback. Compiles
+    # ggml/src/ggml-cpu/arch/x86/snb-q8_0-gemv.h directly, so it has the same AVX-only shape.
+    llama_build_and_test(test-q8-0-tg-snb.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-q8-0-tg-snb PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu/arch/x86)
+    if (MSVC)
+        target_compile_options(test-q8-0-tg-snb PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-q8-0-tg-snb PRIVATE -mavx -msse4.2)
+    endif()
 endif()
 
 # Q8_0 flash-attention decode kernels (heads as columns, task 026): scalar-reference test of the
@@ -450,7 +466,6 @@ endif()
 
 # libmtmd
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
-
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
 
 llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)

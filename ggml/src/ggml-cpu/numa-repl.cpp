@@ -23,6 +23,13 @@
 // D26 profile does not fit x4 with experts, PLAN 2.1); weights above GGML_NUMA_REPL_MAX_MIB (default
 // 4096, keeps the ~200 GB DSV4.1 Engram table x1) are never replicated. Everything else stays in the
 // plain CPU buffer. Task 010's per-tensor plan replaces this policy when it lands.
+//
+// Task 032 (M2): with REPLICATE, routed experts (MUL_MAT_ID weights) are row-sharded by node instead of
+// staying x1 in the plain buffer: buffer type CPU_NUMA_SHARD (registered first, so it is offered before
+// CPU_REPACK), node k holds rows R_k of every expert, node-major, mbind-ed per node part; the MUL_MAT_ID
+// kernels split rows with ggml_cpu_mmid_work_init so node k's threads compute exactly R_k (see the
+// "routed experts row-sharded by node" section below and ggml-cpu-impl.h). GGML_NUMA_SHARD_EXPERTS=0
+// restores the task-015 behaviour (experts x1 plain); GGML_NUMA_REPL_EXPERTS=1 replicates them instead.
 
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
@@ -54,6 +61,13 @@ static bool g_repl_mbind   = false; // real Linux mode: bind replica k to node k
 static bool g_repl_experts = false; // GGML_NUMA_REPL_EXPERTS=1: replicate MUL_MAT_ID weights too
 static size_t g_repl_max_bytes = (size_t) 4096 << 20; // GGML_NUMA_REPL_MAX_MIB: larger weights stay x1
 
+// task 032: routed experts row-sharded by node (CPU_NUMA_SHARD); declared in ggml-cpu-impl.h, 0 = off
+int ggml_cpu_numa_shard_n = 0;
+
+// repack.cpp (task 032 hooks): the repacked layout CPU_REPACK would use for t, and the repack itself
+ggml::cpu::tensor_traits * ggml_cpu_repack_traits(const struct ggml_tensor * t);
+int ggml_cpu_repack_tensor(ggml::cpu::tensor_traits * traits, struct ggml_tensor * t, const void * data, size_t size);
+
 struct numa_repl_buffer_context {
     size_t size;                              // bytes per replica
     int    n;                                 // number of replicas
@@ -73,6 +87,28 @@ static inline char * numa_repl_ptr(const numa_repl_buffer_context * ctx, const g
 #    ifndef MPOL_BIND
 #        define MPOL_BIND 2
 #    endif
+// bind [p, p + sz) (page-aligned start) to `node`; false + warning if the kernel refuses
+static bool numa_mbind_range(void * p, size_t sz, int node) {
+#    if defined(SYS_mbind)
+    unsigned long mask[2] = { 0, 0 };
+    mask[node / (8 * sizeof(unsigned long))] |= 1UL << (node % (8 * sizeof(unsigned long)));
+    // maxnode is the number of bits the kernel reads (+1 like libnuma)
+    const long rc = syscall(SYS_mbind, p, sz, MPOL_BIND, mask, (unsigned long) (8 * sizeof(mask) + 1), 0UL);
+    if (rc != 0) {
+        GGML_LOG_WARN("%s: mbind(node %d, %zu bytes) failed: %s - first-touch placement\n",
+            __func__, node, sz, strerror(errno));
+        return false;
+    }
+    return true;
+#    else
+    GGML_UNUSED(p);
+    GGML_UNUSED(sz);
+    GGML_LOG_WARN("%s: SYS_mbind not available - node %d uses first-touch placement\n", __func__, node);
+    return false;
+#    endif
+}
+
+// anonymous mapping rounded up to 2 MiB with MADV_HUGEPAGE; node >= 0: bound to that node
 static void * numa_repl_alloc_bound(size_t size, int node, size_t * map_size) {
     const size_t huge = 2u * 1024 * 1024;
     const size_t sz   = (size + huge - 1) / huge * huge;
@@ -84,18 +120,9 @@ static void * numa_repl_alloc_bound(size_t size, int node, size_t * map_size) {
 #    ifdef MADV_HUGEPAGE
     madvise(p, sz, MADV_HUGEPAGE);
 #    endif
-#    if defined(SYS_mbind)
-    unsigned long mask[2] = { 0, 0 };
-    mask[node / (8 * sizeof(unsigned long))] |= 1UL << (node % (8 * sizeof(unsigned long)));
-    // maxnode is the number of bits the kernel reads (+1 like libnuma)
-    const long rc = syscall(SYS_mbind, p, sz, MPOL_BIND, mask, (unsigned long) (8 * sizeof(mask) + 1), 0UL);
-    if (rc != 0) {
-        GGML_LOG_WARN("%s: mbind(node %d) failed: %s - replica falls back to first-touch placement\n",
-            __func__, node, strerror(errno));
+    if (node >= 0) {
+        numa_mbind_range(p, sz, node);
     }
-#    else
-    GGML_LOG_WARN("%s: SYS_mbind not available - replica %d uses first-touch placement\n", __func__, node);
-#    endif
     *map_size = sz;
     return p;
 }
@@ -283,6 +310,280 @@ static ggml_backend_buffer_type_t numa_repl_buft(void) {
     return &buft;
 }
 
+// --- routed experts row-sharded by node (task 032) -------------------------------------------------
+//
+// CPU_NUMA_SHARD holds MUL_MAT_ID weights (routed experts). Layout of one tensor (see ggml-cpu-impl.h):
+// part k (k < n) at t->data + ggml_cpu_numa_shard_part_offset(t, n, k) = rows R_k of expert 0, expert 1, ...
+// (standard row bytes; for a repacked weight the repacked bytes, which keep rows [r0, r1) at [r0, r1) * nb01
+// when r0, r1 are multiples of the repack's row interleave, see tensor_traits::numa_shard_ok). Parts are
+// padded to pages and, in real mode, mbind-ed to their node in init_tensor (before the loader touches them).
+// Reads go through set/get_tensor, which permute between the standard layout and the parts; compute reads
+// the parts through ggml_cpu_mmid_expert_data. Only MUL_MAT_ID may read these tensors.
+
+static bool g_shard_off = false; // GGML_NUMA_SHARD_EXPERTS=0
+
+static ggml_backend_buffer_type_t numa_shard_buft(void);
+
+struct numa_shard_buffer_context {
+    void * base;     // page-aligned start of the buffer (get_base)
+    void * raw;      // what was allocated
+    size_t raw_size;
+    size_t size;
+    size_t map_size; // != 0: anonymous mmap of this size, else aligned_malloc
+};
+
+bool ggml_cpu_numa_is_sharded(const struct ggml_tensor * t) {
+    return t->buffer != nullptr && t->buffer->buft == numa_shard_buft() && t->buffer->context != nullptr;
+}
+
+static int numa_shard_node_of_row(int64_t nrows, int n, int64_t r, int64_t * r0, int64_t * r1) {
+    for (int k = 0; k < n; ++k) {
+        ggml_cpu_numa_shard_rows(nrows, n, k, r0, r1);
+        if (r < *r1) {
+            return k;
+        }
+    }
+    GGML_ABORT("row %lld out of range", (long long) r);
+}
+
+// visit the standard-layout byte range [offset, offset + size) of t as runs that are contiguous in both layouts:
+// f(sharded address, offset into the standard layout, length)
+template <typename F>
+static void numa_shard_map_range(const ggml_tensor * t, size_t offset, size_t size, F && f) {
+    const int     n    = ggml_cpu_numa_shard_n;
+    const size_t  nb1  = t->nb[1];
+    const int64_t ne1  = t->ne[1];
+    const size_t  eb   = nb1 * (size_t) ne1; // bytes of one expert (= nb[2], contiguous)
+    const size_t  end  = offset + size;
+    char *        data = (char *) t->data;
+    size_t        o    = offset;
+    while (o < end) {
+        const int64_t a   = (int64_t) (o / eb);
+        const size_t  ino = o - (size_t) a * eb;
+        int64_t r0, r1;
+        const int k = numa_shard_node_of_row(ne1, n, (int64_t) (ino / nb1), &r0, &r1);
+        const size_t run_end = std::min(end, (size_t) a * eb + (size_t) r1 * nb1);
+        char * dst = data + ggml_cpu_numa_shard_part_offset(t, n, k) + ((size_t) a * (size_t) (r1 - r0)) * nb1 +
+                     (ino - (size_t) r0 * nb1);
+        f(dst, o - offset, run_end - o);
+        o = run_end;
+    }
+}
+
+static void numa_shard_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    auto * ctx = (numa_shard_buffer_context *) buffer->context;
+    numa_repl_free_one(ctx->raw, ctx->raw_size, ctx->map_size);
+    delete ctx;
+}
+
+static void * numa_shard_buffer_get_base(ggml_backend_buffer_t buffer) {
+    return ((numa_shard_buffer_context *) buffer->context)->base;
+}
+
+static enum ggml_status numa_shard_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+    if (tensor->view_src != nullptr) {
+        return GGML_STATUS_SUCCESS;
+    }
+    GGML_ASSERT(ggml_is_contiguous(tensor));
+    // the repacked layout CPU_REPACK would pick (the probe only lets hook-aware traits in, see supports_op)
+    ggml::cpu::tensor_traits * traits = ggml_cpu_repack_traits(tensor);
+    tensor->extra = (traits && traits->numa_shard_ok()) ? (void *) traits : nullptr;
+#if defined(__linux__)
+    const auto * ctx = (const numa_shard_buffer_context *) buffer->context;
+    if (g_repl_mbind && ctx->map_size != 0) {
+        const int n = ggml_cpu_numa_shard_n;
+        for (int k = 0; k < n; ++k) {
+            const size_t o0 = ggml_cpu_numa_shard_part_offset(tensor, n, k);
+            const size_t o1 = ggml_cpu_numa_shard_part_offset(tensor, n, k + 1);
+            if (o1 > o0) {
+                numa_mbind_range((char *) tensor->data + o0, o1 - o0, k);
+            }
+        }
+    }
+#else
+    GGML_UNUSED(buffer);
+#endif
+    return GGML_STATUS_SUCCESS;
+}
+
+static void numa_shard_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    GGML_UNUSED(buffer);
+    numa_shard_map_range(tensor, offset, size, [&](char * dst, size_t, size_t len) { memset(dst, value, len); });
+}
+
+static void numa_shard_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    GGML_UNUSED(buffer);
+    if (tensor->extra == nullptr) {
+        numa_shard_map_range(tensor, offset, size,
+            [&](char * dst, size_t src_off, size_t len) { memcpy(dst, (const char *) data + src_off, len); });
+        return;
+    }
+    // repacked layout: like CPU_REPACK, whole tensors only; repack one expert at a time into a scratch copy
+    // (the layout of one expert is what the kernels see), then distribute its row ranges to the node parts
+    GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
+    const size_t eb = tensor->nb[1] * (size_t) tensor->ne[1];
+    std::vector<uint8_t> tmp(eb);
+    ggml_tensor one = *tensor;
+    one.ne[2] = one.ne[3] = 1;
+    one.nb[3] = one.nb[2] = eb;
+    one.data   = tmp.data();
+    one.buffer = nullptr;
+    const int64_t n_exp = ggml_cpu_numa_shard_n_experts(tensor);
+    for (int64_t a = 0; a < n_exp; ++a) {
+        const int rc = ggml_cpu_repack_tensor((ggml::cpu::tensor_traits *) tensor->extra, &one,
+                                              (const char *) data + a * eb, eb);
+        GGML_ASSERT(rc == 0);
+        numa_shard_map_range(tensor, (size_t) a * eb, eb,
+            [&](char * dst, size_t src_off, size_t len) { memcpy(dst, tmp.data() + src_off, len); });
+    }
+}
+
+static void numa_shard_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    GGML_UNUSED(buffer);
+    // repacked tensors read back in the repacked layout (like the raw memory of a CPU_REPACK tensor)
+    numa_shard_map_range(tensor, offset, size,
+        [&](char * src, size_t dst_off, size_t len) { memcpy((char *) data + dst_off, src, len); });
+}
+
+static bool numa_shard_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    if (src->buffer == nullptr || !ggml_backend_buffer_is_host(src->buffer)) {
+        return false;
+    }
+    numa_shard_buffer_set_tensor(buffer, dst, src->data, 0, ggml_nbytes(src));
+    return true;
+}
+
+static void numa_shard_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    auto * ctx = (numa_shard_buffer_context *) buffer->context;
+    memset(ctx->base, value, ctx->size);
+}
+
+static const ggml_backend_buffer_i numa_shard_buffer_iface = {
+    /* .free_buffer     = */ numa_shard_buffer_free_buffer,
+    /* .get_base        = */ numa_shard_buffer_get_base,
+    /* .init_tensor     = */ numa_shard_buffer_init_tensor,
+    /* .memset_tensor   = */ numa_shard_buffer_memset_tensor,
+    /* .set_tensor      = */ numa_shard_buffer_set_tensor,
+    /* .get_tensor      = */ numa_shard_buffer_get_tensor,
+    /* .set_tensor_2d   = */ nullptr,
+    /* .get_tensor_2d   = */ nullptr,
+    /* .cpy_tensor      = */ numa_shard_buffer_cpy_tensor,
+    /* .clear           = */ numa_shard_buffer_clear,
+    /* .reset           = */ nullptr,
+    /* .set_tensor_n    = */ nullptr,
+    /* .get_tensor_n    = */ nullptr,
+    /* .cpy_tensor_n    = */ nullptr,
+};
+
+static const char * numa_shard_buft_get_name(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return "CPU_NUMA_SHARD";
+}
+
+static ggml_backend_buffer_t numa_shard_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * ctx = new numa_shard_buffer_context();
+    ctx->size = size;
+#if defined(__linux__)
+    // real mode: unbound anonymous mapping (page-aligned), init_tensor binds each tensor's node parts before
+    // first touch
+    if (g_repl_mbind) {
+        ctx->raw      = numa_repl_alloc_bound(size, -1, &ctx->map_size);
+        ctx->raw_size = size;
+        ctx->base     = ctx->raw;
+    }
+#endif
+    if (ctx->raw == nullptr) {
+        // the tensors' node parts sit at GGML_NUMA_SHARD_PART_ALIGN offsets from a page-aligned base
+        ctx->map_size = 0;
+        ctx->raw_size = size + GGML_NUMA_SHARD_PART_ALIGN;
+        ctx->raw      = ggml_aligned_malloc(ctx->raw_size);
+        ctx->base     = ctx->raw ? (void *) GGML_PAD((uintptr_t) ctx->raw, GGML_NUMA_SHARD_PART_ALIGN) : nullptr;
+    }
+    if (ctx->base == nullptr) {
+        GGML_LOG_ERROR("%s: failed to allocate %zu bytes\n", __func__, size);
+        delete ctx;
+        return nullptr;
+    }
+    GGML_LOG_INFO("%s: %.2f MiB, experts row-sharded over %d node(s) (%s)\n", __func__, size / 1024.0 / 1024.0,
+        ggml_cpu_numa_shard_n, ctx->map_size ? "mbind per node part" : (g_repl_fake ? "fake nodes, no mbind" : "no mbind"));
+    return ggml_backend_buffer_init(buft, numa_shard_buffer_iface, ctx, size);
+}
+
+static size_t numa_shard_buft_get_alignment(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return GGML_NUMA_SHARD_PART_ALIGN; // tensors start on a page, so every node part does
+}
+
+static size_t numa_shard_buft_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    GGML_UNUSED(buft);
+    if (ggml_cpu_numa_shard_n <= 0) {
+        return ggml_nbytes(tensor);
+    }
+    return std::max(ggml_nbytes(tensor), ggml_cpu_numa_shard_part_offset(tensor, ggml_cpu_numa_shard_n, ggml_cpu_numa_shard_n));
+}
+
+namespace ggml::cpu::numa_shard {
+
+class extra_buffer_type : public ggml::cpu::extra_buffer_type {
+    // Placement probe (context-less dummy buffer, weight_buft_supported in llama-model-loader.cpp): take src0
+    // of MUL_MAT_ID (routed experts) unless they are replicated (GGML_NUMA_REPL_EXPERTS=1) or their repacked
+    // layout's kernel does not use the node-aware split (those stay x1 in CPU_REPACK). Real buffers: only
+    // MUL_MAT_ID may read a sharded tensor (the layout is permuted); a repacked one runs its traits' kernel.
+    bool supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) override {
+        GGML_UNUSED(dev);
+        for (int i = 0; i < 4; ++i) {
+            const ggml_tensor * s = op->src[i];
+            if (s == nullptr || s->buffer == nullptr || s->buffer->buft != numa_shard_buft()) {
+                continue;
+            }
+            if (i != 0 || op->op != GGML_OP_MUL_MAT_ID || !ggml_is_contiguous(s)) {
+                return false;
+            }
+            if (s->buffer->context == nullptr) {
+                if (g_repl_experts || g_shard_off) {
+                    return false;
+                }
+                const ggml::cpu::tensor_traits * traits = ggml_cpu_repack_traits(s);
+                return traits == nullptr || traits->numa_shard_ok();
+            }
+            if (s->extra != nullptr) {
+                // repacked: same conditions as CPU_REPACK's MUL_MAT_ID
+                return op->src[1]->type == GGML_TYPE_F32 &&
+                       (op->src[1]->buffer == nullptr || ggml_backend_buft_is_host(op->src[1]->buffer->buft));
+            }
+            return true;
+        }
+        return true;
+    }
+
+    ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
+        if (op->op == GGML_OP_MUL_MAT_ID && op->src[0]->buffer && op->src[0]->buffer->buft == numa_shard_buft()) {
+            return (ggml::cpu::tensor_traits *) op->src[0]->extra; // nullptr (plain): ggml-cpu's mul_mat_id
+        }
+        return nullptr;
+    }
+};
+
+} // namespace ggml::cpu::numa_shard
+
+static ggml_backend_buffer_type_t numa_shard_buft(void) {
+    static struct ggml_backend_buffer_type buft = {
+        /* .iface    = */ {
+            /* .get_name         = */ numa_shard_buft_get_name,
+            /* .alloc_buffer     = */ numa_shard_buft_alloc_buffer,
+            /* .alloc_buffer_n   = */ nullptr,
+            /* .get_alignment    = */ numa_shard_buft_get_alignment,
+            /* .get_max_size     = */ nullptr,
+            /* .get_alloc_size   = */ numa_shard_buft_get_alloc_size,
+            /* .get_alloc_size_n = */ nullptr,
+            /* .is_host          = */ nullptr, // permuted layout: every write goes through set_tensor
+        },
+        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
+        /* .context = */ new ggml::cpu::numa_shard::extra_buffer_type(),
+    };
+    return &buft;
+}
+
 // --- C entry points ---------------------------------------------------------------------------------
 
 static int numa_repl_env_int(const char * name, int def) {
@@ -322,9 +623,21 @@ void ggml_cpu_numa_repl_init(int n_real_nodes) {
         extra.push_back(numa_repl_buft());
     }
 
+    // task 032: routed experts row-sharded by node, on by default with REPLICATE. Registered *first*, so the
+    // placement probe offers it before CPU_REPACK: MUL_MAT_ID weights whose repacked kernel is node-aware are
+    // sharded in the repacked layout, the others plain; replicated experts (GGML_NUMA_REPL_EXPERTS=1) skip it.
+    g_shard_off = numa_repl_env_int("GGML_NUMA_SHARD_EXPERTS", 1) == 0;
+    if (!g_shard_off && !g_repl_experts) {
+        ggml_cpu_numa_shard_n = n;
+        if (std::find(extra.begin(), extra.end(), numa_shard_buft()) == extra.end()) {
+            extra.insert(extra.begin(), numa_shard_buft());
+        }
+    }
+
     GGML_LOG_INFO("%s: NUMA weight replication on: %d replica(s), %s, experts %s, max %zu MiB per tensor\n", __func__, n,
         g_repl_fake ? "fake nodes (no mbind, no pinning)" : (g_repl_mbind ? "mbind + per-node pinning" : "no binding"),
-        g_repl_experts ? "replicated" : "x1 (plain CPU buffer)", g_repl_max_bytes >> 20);
+        g_repl_experts ? "replicated" : (ggml_cpu_numa_shard_n > 0 ? "row-sharded by node (CPU_NUMA_SHARD)" : "x1 (plain CPU buffer)"),
+        g_repl_max_bytes >> 20);
 }
 
 bool ggml_cpu_numa_repl_is_fake(void) {
@@ -360,4 +673,46 @@ void * ggml_backend_cpu_numa_repl_replica_data(const struct ggml_tensor * tensor
         return nullptr;
     }
     return numa_repl_ptr(ctx, tensor, node);
+}
+
+ggml_backend_buffer_type_t ggml_backend_cpu_numa_shard_buffer_type(void) {
+    return ggml_cpu_numa_shard_n > 0 ? numa_shard_buft() : nullptr;
+}
+
+int ggml_backend_cpu_numa_shard_n_nodes(void) {
+    return ggml_cpu_numa_shard_n;
+}
+
+void * ggml_backend_cpu_numa_shard_part(const struct ggml_tensor * tensor, int node, size_t * size, int64_t * row0, int64_t * row1) {
+    const int n = ggml_cpu_numa_shard_n;
+    if (!ggml_cpu_numa_is_sharded(tensor) || node < 0 || node >= n) {
+        return nullptr;
+    }
+    int64_t r0, r1;
+    ggml_cpu_numa_shard_rows(tensor->ne[1], n, node, &r0, &r1);
+    if (size) {
+        *size = (size_t) ggml_cpu_numa_shard_n_experts(tensor) * (size_t) (r1 - r0) * tensor->nb[1];
+    }
+    if (row0) {
+        *row0 = r0;
+    }
+    if (row1) {
+        *row1 = r1;
+    }
+    return (char *) tensor->data + ggml_cpu_numa_shard_part_offset(tensor, n, node);
+}
+
+void ggml_backend_cpu_numa_shard_work(const struct ggml_tensor * tensor, int ith, int nth, int unit, int * n_seg, int * node,
+                                      int64_t * row0, int64_t * row1) {
+    ggml_compute_params params = {};
+    params.ith = ith;
+    params.nth = nth;
+    ggml_cpu_mmid_work w;
+    ggml_cpu_mmid_work_init(&params, tensor, unit, &w);
+    *n_seg = w.n_seg;
+    for (int s = 0; s < w.n_seg; ++s) {
+        node[s] = w.node[s];
+        row0[s] = std::min<int64_t>(w.u0[s] * unit, tensor->ne[1]);
+        row1[s] = std::min<int64_t>(w.u1[s] * unit, tensor->ne[1]);
+    }
 }
