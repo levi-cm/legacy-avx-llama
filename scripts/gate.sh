@@ -129,7 +129,7 @@ ms_human() {  # ms -> "12.3s"
 TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize)
 TESTS=(test-quantize-fns test-tiled-mulmat test-backend-ops test-moe-cache-ops
        test-backend-tensor test-sleep test-gguf
-       test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-snb-tiny-ops test-numa-plan)
+       test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-snb-tiny-ops test-numa-plan test-numa-repl test-barrier-hier)
 SMOKE=(llama-cli llama-bench llama-server)   # tools that accept --version
 
 TARGETS=("${TOOLS[@]}" "${TESTS[@]}")
@@ -159,7 +159,7 @@ else
         {
             "${NICE[@]}" cmake -S . -B "$BUILD_DIR" "${GEN[@]}" -DCMAKE_BUILD_TYPE=Release \
                 -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_SSE42=ON -DGGML_AVX2=OFF \
-                -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_AVX512=OFF \
+                -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_AVX512=OFF -DGGML_OPENMP=OFF \
                 -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=ON \
                 -DCMAKE_C_FLAGS=-march=sandybridge -DCMAKE_CXX_FLAGS=-march=sandybridge
             "${NICE[@]}" cmake --build "$BUILD_DIR" -j "$JOBS" --target "${TARGETS[@]}"
