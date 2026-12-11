@@ -273,6 +273,33 @@ void ggml_gemv_mxfp4_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRI
 void ggml_gemv_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #endif
 
+// Q4_K "R4 SNB" layout for Sandy Bridge (AVX1 float + 128-bit integer), see docs/research/kernel-q4_K-tg.md.
+// Weights, per group of 4 rows, per 256-block (608 bytes = 152 bytes per row and block, 4.75 bpw; the plain
+// block_q4_K is 144 bytes, i.e. 4.5 bpw). nrows/4 groups, each group nb = n / QK_K blocks of 608 bytes:
+//   qs[512] : byte 16*i + 4*r + c = row r, plain qs[32*(i/8) + 4*(i%8) + c] (i = 0..31, c = 0..3);
+//             low nibble of load i -> sub-block 2*(i/8), k = 64*(i/8) + 4*(i%8) + c,
+//             high nibble            -> sub-block 2*(i/8)+1, k = the same + 32
+//   sc[32]  : byte 8*p + 4*j + r = 6-bit sub-block scale of row r, sub-block 2*p + j (p = 0..3, j = 0..1)
+//   mi[32]  : byte 8*p + 2*r + j = 6-bit sub-block min   of row r, sub-block 2*p + j
+//   dm[32]  : float d[4] (super-block scale), float dmin[4] (super-block min), one fp32 each per row
+//   (all 16-byte aligned inside the block: qs at +0, sc at +512, mi at +544, dm at +576)
+// The scales and mins are de-packaged at load (the 12-byte 6-bit SWAR form of block_q4_K is gone) so the kernel
+// has one 8-byte load per sub-block pair and no per-block bit unpacking at all.
+// Activations, per src1 column (ggml_q4_K_r4_snb_act_stride(n) bytes, 64-byte aligned), block b at +b*1104:
+//   +0    yq[64][16] int8 : quad 2*i   = q8_K quants k = 64*(i/8) + 4*(i%8) + 0..3, repeated 4x (one copy per row)
+//                           quad 2*i+1 = q8_K quants k = the same + 32, repeated 4x
+//   +1024 dy        float : the q8_K block scale d
+//   +1040 bs[4][16] int16 : [bs(2p), bs(2p+1)] repeated 4x, bs(sb) = sum of the 32 q8_K quants of sub-block sb
+// s[c] points at the output of the first row of the first group for column c.
+#define GGML_Q4_K_R4_SNB_GROUP      608
+#define GGML_Q4_K_R4_SNB_ACT_BLOCK 1104
+size_t ggml_q4_K_r4_snb_act_stride(int64_t n);
+void ggml_q4_K_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t b0, int64_t b1);
+void ggml_gemv_q4_K_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+#if defined(__AVX__) && !defined(__AVX2__)
+void ggml_gemv_q4_K_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+#endif
+
 #if defined(__cplusplus)
 } // extern "C"
 #endif
