@@ -28,6 +28,36 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **Gatekeeping after the outage**: Codex lanes are down, so the orchestrator gates the pushed branches in
+  stacked trains on main. Train A is main + #71 (079 server request limits, rebased onto #85 with the kit conflicts resolved)
+  + #84 (087 Athlon GCC gate). Train B is train A + #75 (082) + #80 (090) + #86 (083) + #89 (086) + #87 (099) + #90 (091).
+  #75 and #80 are also gated on their own.
+- 2026-12-11 · **PCAlina went down unexpectedly at 21:19:18**. The event log shows Kernel-Power 41 with bugcheck 0 and no
+  planned restart (no event 1074); the power button was pressed 15 s later. The outage killed every lane, build and gate.
+  One gate build dir was left with a truncated `llama-common.lib` (1.6 KB instead of 31 MB) and failed to link
+  (`common_log_*` unresolved), so it was rebuilt from scratch; the lanes' build dirs were checked and are fine.
+  After the restart, all 8 resumed Codex Sol lanes died with `503 account_policy_unavailable: no account satisfies
+  account policy`, on the default tier as well. Their work was all pushed. Their orphaned gate processes were killed,
+  and the orchestrator opened PRs #86–#90 for them.
+- 2026-12-11 · **042 merged (#85)** (DeepSeek work, rebased by Sol, then finished by the orchestrator). The kit serving
+  defaults are now:
+  - `-np 3` with 128K per slot;
+  - DSpark (`deepseek41`, n_max 3) or MTP (`glm-dsa` with NextN, n_max 2) speculation, but only when a drafter exists;
+  - the family read from the GGUF header only;
+  - `slots × (1 + n_max) ≤ 16`, clamped and logged;
+  - GLM `-ub/-b 2048`;
+  - D27/D8 unchanged.
+
+  Checks: kit tests OK. Real `kit/serve.sh` starts on current main with tiny DSV4.1+DSpark, GLM-MTP and llama models all
+  passed: drafter or MTP context loaded, 401 without the key, completion OK.
+- 2026-12-11 · **088 merged (#82)** (Sol), kit calibration. Docs and Python only. A native kit report becomes a calibrated
+  `target.json`: per-socket and aggregate read bandwidth, SLIT-classified remote reads, and the hierarchical barrier µs,
+  while unmeasured constants keep their priors. `costmodel.py --target` is new. Checks: 6 calibration tests OK (exact
+  round trip from the M1 model); `--m1-budget` byte-identical to main; selftest PASS.
+- 2026-12-11 · **092 merged (#81)** (Sol), HT thread policy. The cost model now covers #66's FA decode KV split. TG and PP
+  at 32 vs 64 threads tie in the model (DSV4.1 128K TG 7.96 t/s, GLM-5.3 3.69 t/s), so the default stays at physical
+  cores. The tuner already measures 8 vs 16 threads per node and uses HT only above +2 % (TG) / +5 % (PP). Docs and model
+  only.
 - 2026-12-11 · **094 merged (#78)** (Astra; resumed after a provider error): the NUMA load plan covers speculative-decoding drafters —
   DSpark (second model) is budgeted against the target already occupying each node (metadata-only retry can make the draft's dense
   weights single-copy interleaved; refusal before allocation if it doesn't fit), GLM's embedded NextN/MTP shares the target's weight plan
