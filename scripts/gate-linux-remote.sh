@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Run from a PCAlina worktree: bash scripts/gate-linux-remote.sh [commit]
+# Send only committed sources. Keep the report and per-step logs in local tmp/.
+set -euo pipefail
+
+if [[ $# -gt 1 || ${1:-} == -* ]]; then
+    echo "usage: bash scripts/gate-linux-remote.sh [commit]"
+    [[ $# == 1 && $1 == --help ]] && exit 0
+    exit 2
+fi
+cd "$(git rev-parse --show-toplevel)"
+commit=$(git rev-parse --verify "${1:-HEAD}^{commit}")
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+helpers="$(dirname "$common_dir")/.dev/ssh"
+ssh_athlon() { bash "$helpers/athlon.sh" "$1"; }
+for helper in athlon.sh athlon-cp.sh; do
+    [[ -f "$helpers/$helper" ]] || { echo "missing $helpers/$helper" >&2; exit 2; }
+done
+
+mkdir -p tmp
+out=$(mktemp -d tmp/gate-linux-remote.XXXXXXXX)
+echo "Athlon gate: $commit; local logs: $out"
+git archive --format=tar.gz -o "$out/tree.tar.gz" "$commit"
+
+# Atomic reservation: a second invocation must never overwrite or remove a running gate.
+ssh_athlon 'umask 077; mkdir -p ~/lavx-scratch && mkdir ~/lavx-scratch/gate'
+cleanup() {
+    local rc=$?
+    rm -f -- "$out/tree.tar.gz"
+    ssh_athlon 'nice -n 19 rm -rf -- ~/lavx-scratch/gate' || rc=1
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+bash "$helpers/athlon-cp.sh" "$out/tree.tar.gz" lavx-scratch/gate/tree.tar.gz
+rc=0
+ssh_athlon 'set -eu
+    cd ~/lavx-scratch/gate
+    nice -n 19 tar -xzf tree.tar.gz
+    rm tree.tar.gz
+    mkdir -p tmp/cache
+    export CC=gcc CXX=g++ TMPDIR="$PWD/tmp" XDG_CACHE_HOME="$PWD/tmp/cache" PYTHON=python3
+    export GATE_BUILD_TIMEOUT=7200 GATE_TEST_TIMEOUT=180
+    gcc --version | head -1
+    qemu-x86_64 --version | head -1
+    exec nice -n 19 timeout -k 30 3h bash scripts/gate.sh --athlon --jobs 2' | tee "$out/gate.log" || rc=$?
+
+# Retrieve diagnostics on build, scan and test failures before releasing the reservation.
+ssh_athlon 'cd ~/lavx-scratch/gate && nice -n 19 tar -czf - tmp/gate' | tar -xz -C "$out" --strip-components=2 || rc=1
+exit "$rc"

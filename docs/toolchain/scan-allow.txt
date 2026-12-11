@@ -48,3 +48,4 @@ unity_1_cxx.cxx.obj:*std::*:tzcnt                    # __isa_available < 5 -> bs
 #    the _BitScanReverse/software path. This is the same, already documented false positive
 #    as the 48 `lzcnt` in libmtmd.so on Linux (docs/research/build-baseline.md section 7).
 mtmd-helper.cpp.obj:*ma_dr_flac__*:lzcnt             # CPUID-guarded, BSR fallback on SNB
+libmtmd.so*:*ma_dr_flac__*:lzcnt                    # same CPUID-guarded dr_flac code in the linked ELF
