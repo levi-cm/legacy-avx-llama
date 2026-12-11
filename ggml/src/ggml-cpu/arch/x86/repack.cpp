@@ -7767,7 +7767,7 @@ static inline __m128i iq4_r4_snb_dot_lut(const q4_r4_snb_w8 & w, const uint8_t *
 // per-format glue for the shared 32-weight-block driver
 struct q4_r4_snb_gemm_lin {  // Q4_0
     static constexpr bool LUT = false;
-    static inline q4_r4_snb_w8 decode(const uint8_t * q, const __m128i lut, const __m128i m4) {
+    static inline q4_r4_snb_w8 decode(const uint8_t * q, const __m128i /* lut */, const __m128i m4) {
         return q4_r4_snb_decode_lin(q, m4);
     }
     static inline __m128i dot(const q4_r4_snb_w8 & w, const uint8_t * y, const __m128i scale) {

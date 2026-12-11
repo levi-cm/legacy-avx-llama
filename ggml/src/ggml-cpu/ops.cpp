@@ -7543,7 +7543,7 @@ void ggml_compute_forward_im2col_3d(
     }
 }
 
-static void ggml_call_mul_mat(ggml_type src0_type, ggml_type src1_type, const ggml_compute_params * params, int64_t m, int64_t n, int64_t k,
+static void ggml_call_mul_mat(ggml_type src0_type, ggml_type src1_type, ggml_compute_params * params, int64_t m, int64_t n, int64_t k,
                               void * a, void * b, float * c) {
     const ggml_type_traits * traits0 = ggml_get_type_traits(src0_type);
     const ggml_type_traits * traits1 = ggml_get_type_traits(src1_type);
@@ -7666,7 +7666,7 @@ void ggml_compute_forward_col2im_1d(
 // ggml_compute_forward_conv_2d
 
 
-static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params,
+static void ggml_compute_forward_conv_2d_impl(ggml_compute_params * params,
                                               const ggml_tensor *         kernel,  // [KW, KH, IC, OC]
                                               const ggml_tensor *         src,     // [W, H, C, N]
                                               ggml_tensor *               dst,     // [OW, OH, OC, N]
@@ -7785,7 +7785,7 @@ static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params
 }
 
 void ggml_compute_forward_conv_2d(
-        const ggml_compute_params * params,
+        ggml_compute_params * params,
         ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
@@ -7796,7 +7796,7 @@ void ggml_compute_forward_conv_2d(
 
 // ggml_compute_forward_conv_3d
 
-static void ggml_compute_forward_conv_3d_impl(const ggml_compute_params * params,
+static void ggml_compute_forward_conv_3d_impl(ggml_compute_params * params,
                                               const ggml_tensor *         kernel,
                                               const ggml_tensor *         src,
                                               ggml_tensor *               dst,
@@ -7922,7 +7922,7 @@ static void ggml_compute_forward_conv_3d_impl(const ggml_compute_params * params
 }
 
 void ggml_compute_forward_conv_3d(
-        const ggml_compute_params * params,
+        ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -9554,7 +9554,6 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
     const char * k_src = (const char *) ggml_cpu_src_data(params, k);
     const char * v_src = (const char *) ggml_cpu_src_data(params, v);
     const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
     const ggml_tensor * bias      = dst->src[6];
     const ggml_tensor * bias_idxs = dst->src[7];
@@ -15325,7 +15324,7 @@ static void ggml_compute_forward_lightning_indexer_ref(
     const int nth = params->nth;
 
     // (temporary) buffer for K converted to float
-    float * k_row_f32 = (float *) params->wdata + ith*(1*n_embd + CACHE_LINE_SIZE_F32);
+    float * k_buffer = (float *) params->wdata + ith*(1*n_embd + CACHE_LINE_SIZE_F32);
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -15340,11 +15339,11 @@ static void ggml_compute_forward_lightning_indexer_ref(
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
             for (int ik = ir0; ik < ir1; ++ik) {
-                char * k_row = (char *) ggml_cpu_src_data(params, k) + ik*nbk2 + s*nbk3;
+                const char * k_row = (const char *) ggml_cpu_src_data(params, k) + ik*nbk2 + s*nbk3;
+                const float * k_row_f32 = (const float *) k_row;
                 if (k_to_float) {
-                    k_to_float(k_row, k_row_f32, n_embd);
-                } else {
-                    k_row_f32 = (float *) k_row;
+                    k_to_float(k_row, k_buffer, n_embd);
+                    k_row_f32 = k_buffer;
                 }
                 float score = 0.0f;
                 for (int h = 0; h < n_head; ++h) {

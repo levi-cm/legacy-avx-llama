@@ -84,7 +84,7 @@ static inline void ggml_snb_f16_split16(__m128i x, __m128i * lo, __m128i * hi, _
 
 // fp16 -> fp32, 4 lanes. x: 4 fp16 values in the low 64 bits.
 static inline __m128 ggml_snb_f16_to_f32_x4(const void * px) {
-    const __m128i c8000  = _mm_set1_epi16(0x8000);
+    const __m128i c8000  = _mm_set1_epi16(INT16_MIN);
     const __m128i expand = _mm_setr_epi8(0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7);
     const __m128  c2m14  = _mm_castsi128_ps(_mm_set1_epi32(0x38800000)); // 2^-14
 
@@ -103,7 +103,7 @@ static inline __m128 ggml_snb_f16_to_f32_x4(const void * px) {
 #if defined(__AVX__)
 // fp16 -> fp32, 8 lanes. x: 8 fp16 values.
 static inline __m256 ggml_snb_f16_to_f32_x8(const void * px) {
-    const __m128i c8000   = _mm_set1_epi16(0x8000);
+    const __m128i c8000   = _mm_set1_epi16(INT16_MIN);
     const __m128i expandl = _mm_setr_epi8(0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7);
     const __m128i expandh = _mm_setr_epi8(8, 9, 8, 9, 10, 11, 10, 11, 12, 13, 12, 13, 14, 15, 14, 15);
     const __m256  c2m14   = _mm256_castsi256_ps(_mm256_set1_epi32(0x38800000)); // 2^-14
