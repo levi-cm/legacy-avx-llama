@@ -423,6 +423,21 @@ def main() -> int:
         print(f"PASS --no-tg profile (schema {profile['schema']}, no tuning section)")
         passed += 1
 
+        # 4b. a whole-run budget that the earlier phases already used up skips the TG sweep instead
+        # of overrunning it (and says so)
+        out = workdir / "profile-no-budget.json"
+        profile = run_profile(
+            tool, ["--dev", "--max-threads", "2", "--max-seconds", "1"], out,
+            max(args.timeout, 120.0)
+        )
+        check_schema(profile, schema, "dev-no-budget")
+        if "tuning" in profile:
+            raise AssertionError("an exhausted --max-seconds still ran the TG sweep")
+        if not any("TG sweep skipped" in w for w in profile["warnings"]):
+            raise AssertionError(f"no 'TG sweep skipped' warning: {profile['warnings']}")
+        print("PASS exhausted --max-seconds skips the TG sweep (warning, no tuning section)")
+        passed += 1
+
         # 5. committed profile fixtures are valid under the current schema (v1 and v2)
         prof_dir = fixtures / "profiles"
         if prof_dir.is_dir():
