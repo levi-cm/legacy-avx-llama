@@ -15,6 +15,25 @@
 extern "C" {
 #endif
 
+// task 018: number of packed-src1 slots. One token interleaves a few distinct activations (e.g. attn_norm,
+// qr, comp_latent), so a single slot would evict a still-needed pack right away.
+#define GGML_CPU_SRC1_PACK_SLOTS 4
+
+// task 018: what one packed-src1 slot holds (see ggml_compute_params.src1_pack).
+// Every thread keeps its own copy: all threads make the same decision in the same order, so the copies
+// evolve identically and no synchronization is needed for the keys themselves.
+struct ggml_cpu_src1_pack {
+    bool         valid;
+    uint64_t     stamp;       // for least-recently-used replacement
+    const void * src1_data;   // src1->data the pack was made from
+    size_t       src1_nbytes; // span of that tensor, for write-overlap invalidation
+    size_t       pack_size;   // bytes written to the packed region
+    enum ggml_type src1_type;
+    enum ggml_type vec_dot_type;
+    int64_t      ne[4];
+    size_t       nb[4];
+};
+
 struct ggml_compute_params {
     // ith = thread index, nth = number of threads
     int ith, nth;
@@ -27,6 +46,17 @@ struct ggml_compute_params {
 
     // use reference implementation
     bool use_ref;
+
+    // task 018: dedicated region of the work buffer (reserved by ggml_graph_plan) holding up to
+    // GGML_CPU_SRC1_PACK_SLOTS packs of src1, one per slot, plus their keys. NULL/0 when reuse is off.
+    void *   src1_pack;
+    size_t   src1_pack_size; // bytes per slot
+    struct ggml_cpu_src1_pack src1_pack_key[GGML_CPU_SRC1_PACK_SLOTS];
+    uint64_t src1_pack_stamp;
+
+    // where the packed src1 of the node currently being computed lives (src1->type != vec_dot_type),
+    // so that helpers outside ggml-cpu.c (tiled/) read the same buffer. NULL outside such a node.
+    const void * src1_packed;
 };
 
 
