@@ -1492,6 +1492,17 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     mparams.numa_plan_n_ctx = cparams.n_ctx; // --fit may have resolved or reduced the context
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    if (mparams.numa_plan_dry_run) {
+        llama_model_ptr target(model);
+        bool fits = model != nullptr;
+        if (fits && params.speculative.has_dft()) {
+            auto draft_params = common_base_params_to_speculative(params);
+            auto draft = common_speculative_init_from_params(draft_params, model, nullptr);
+            fits = draft->model() != nullptr;
+        }
+        target.reset();
+        std::exit(fits ? 0 : 1);
+    }
     if (model == NULL) {
         return;
     }
@@ -1937,20 +1948,17 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.numa_plan_dry_run           = params.numa_plan_dry_run;
     mparams.numa_plan_profile           = params.tune_profile.empty() ? nullptr : params.tune_profile.c_str();
     mparams.numa_plan_n_ctx             = params.n_ctx > 0 ? uint32_t(params.n_ctx) : 0;
-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    mparams.load_mtp                    = params.load_mtp || spec_mtp;
+    mparams.numa_plan_mtp               = spec_mtp && !params.speculative.has_dft();
 
     return mparams;
 }
 
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams) {
     if (paths.size() == 1) {
-        auto * model = llama_model_load_from_file(paths[0].c_str(), mparams);
-        if (mparams.numa_plan_dry_run) {
-            const int rc = model ? 0 : 1;
-            llama_model_free(model);
-            std::exit(rc);
-        }
-        return model;
+        return llama_model_load_from_file(paths[0].c_str(), mparams);
     }
 
     std::vector<const char *> c_paths;
@@ -1958,13 +1966,7 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
     for (const auto & path : paths) {
         c_paths.push_back(path.c_str());
     }
-    auto * model = llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
-    if (mparams.numa_plan_dry_run) {
-        const int rc = model ? 0 : 1;
-        llama_model_free(model);
-        std::exit(rc);
-    }
-    return model;
+    return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {

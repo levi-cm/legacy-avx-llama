@@ -848,6 +848,7 @@ struct llama_model {
     std::vector<uint64_t> numa_plan_used;
     std::vector<uint64_t> numa_plan_avail;
     uint64_t numa_plan_kv_reserve = 0;
+    uint64_t numa_plan_mtp_kv_reserve = 0;
 
     struct ggml_tensor * tok_embd   = nullptr;
     struct ggml_tensor * type_embd  = nullptr;
