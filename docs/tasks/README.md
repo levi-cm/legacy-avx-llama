@@ -149,6 +149,11 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 060 | r4-numa-opt-in | M2 | (040 #42, 025, 033, 045) | spec, after #42 |
 | 061 | tbo-subset-trim | infra | (011, 023) — Codex | open |
 | 062 | mla-kshift | B | (049) — Codex | open |
+| 063 | router-topk-fusion | M2 | (017, 022, 028) — Codex | open |
+| 064 | perf-budget-audit | analysis | (002, 021, all merged) — Codex | open |
+| 065 | kernel-margin-audit | analysis | (008…045) — Codex | open |
+| 066 | rmsnorm-quant-fusion | M2 | (018, 019) — Codex | open |
+| 067 | numa-plan-at-load | M2 | (010, 024, 040 #42) — Codex | spec, after #42 |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
