@@ -122,8 +122,8 @@ SUBSET=(
     "mul_mat_id_moe;MUL_MAT_ID;^type_a=($TYPES),type_b=bf16,n_mats=8,n_used=2,.*,k=1024,"
     "mul_mat_id_pp;MUL_MAT_ID;^type_a=(q8_0|iq4_nl|q6_K|f8_e4m3),type_b=(f32|bf16),n_mats=(4|16|37),n_used=(2|4),.*,n=(3|13|17|24),"
     "mul_mat_id_tg;MUL_MAT_ID;^type_a=(q4_0|q4_K|f16|iq4_nl),type_b=f32,n_mats=(4|8|512|1024),n_used=(4|10),.*,n=1,"
-    # repacked SNB kernels (#8 MXFP4 R4 GEMV, #21 GEMM, #32 Q8_0 R4, #33 Q4_0/IQ4_NL/IQ4_XS R4; later Q4_K/Q6_K):
-    # weights in the repack buffer (#24), compared against the reference path
+    # repacked SNB kernels (#8 MXFP4 R4 GEMV, #21 GEMM, #32 Q8_0 R4, #33 Q4_0/IQ4_NL/IQ4_XS R4, #25 Q4_K R4;
+    # later Q6_K): weights in the repack buffer (#24), compared against the reference path
     "mul_mat_repack;MUL_MAT;^type_a=mxfp4,;--repack"
     "mul_mat_id_repack;MUL_MAT_ID;^type_a=mxfp4,;--repack"
     # Q8_0 (task 020): CPU_SNB_Q8_0 R4 repack, TG (n=1) and PP (n=4) shapes
@@ -132,6 +132,10 @@ SUBSET=(
     # Q4_0 / IQ4_NL / IQ4_XS (task 035)
     "mul_mat_repack_iq4;MUL_MAT;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
     "mul_mat_id_repack_iq4;MUL_MAT_ID;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
+    # Q4_K (task 025): TG (n = 1..4, 4-row GEMV) and PP shapes (n > 4, 4-column chunks over row tiles)
+    "mul_mat_repack_q4k;MUL_MAT;^type_a=q4_K,;--repack"
+    "mul_mat_id_repack_q4k;MUL_MAT_ID;^type_a=q4_K,;--repack"
+
     # FLASH_ATTN_EXT: decode (nb=1) and prompt (nb=32/64) with f16 / q8_0 KV, plus bf16 KV
     "flash_attn_kv;FLASH_ATTN_EXT;^hsk=256,hsv=256,nh=2,nr23=\[16,1\],kv=(113|1024|1025),nb=(1|64),mask=1,sinks=0,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=(f16|q8_0),type_V=(f16|q8_0),"
     "flash_attn_prefill;FLASH_ATTN_EXT;^hsk=64,hsv=64,nh=8,nr23=\[4,1\],kv=1024,nb=32,mask=1,sinks=0,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=(f16|q8_0),type_V=(f16|q8_0),"
