@@ -46,7 +46,7 @@ usage: bash kit/run.sh [options]
   --jobs N              build parallelism (default: nproc)
   --test-jobs N         test-backend-ops workers on this box (default: 4)
   --build-timeout SEC   hard limit for configure+build (default: 3600)
-  --test-timeout SEC    hard limit for the ops test suite (default: 1800)
+  --test-timeout SEC    hard limit for the quantize/ops test suites (default: 1800)
   --bench-timeout SEC   hard limit per llama-bench run with --model (default: 900)
   --bench-threads LIST  thread counts for llama-bench (default: nproc/8,nproc/4,nproc/2,nproc)
   --bench-preset P      quick (pp512/tg32) or full (pp4096/tg128), default: quick
@@ -580,7 +580,9 @@ stage_tests() {
 
     local notes=() ok=1
     if [ "$have_tq" = 1 ]; then
-        if tmox 600 "$tq"; then notes+=("test-quantize-fns ok"); else
+        # test-quantize-fns is quick natively but takes tens of minutes under an emulator, so
+        # the same --test-timeout budget applies (600 s cut it off in the first QEMU run).
+        if tmox "$TEST_TIMEOUT" "$tq"; then notes+=("test-quantize-fns ok"); else
             ok=0; notes+=("test-quantize-fns FAILED")
         fi
     else
