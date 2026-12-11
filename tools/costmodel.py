@@ -1810,7 +1810,7 @@ def barrier_cost_us(sync: dict, mode: str, threads: int, target: dict) -> float:
         ns = float(sync["cost"]["flat"]["line_handoff_ns"])
         return threads * ns * 1e-3
     if mode == "hier":
-        return float(sync["cost"]["hier"]["us"])
+        return float(target["sync"]["barrier_us"])
     raise SystemExit(f"unknown barrier mode {mode!r}; try {BARRIER_MODES}")
 
 
@@ -1944,7 +1944,7 @@ def compute_profile(cost: Cost, target: dict, compute: dict, scales: str = "lut"
         mac_cycles += m_cycles
     for agg in per_type.values():
         agg["share"] = (agg["cycles"] + agg["mac_cycles"]) / total_cycles if total_cycles else 0.0
-    bw_core = float(compute["machine"]["bw_local_per_socket_gbps"]) * 1e9 / \
+    bw_core = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9 / \
         int(compute["machine"]["cores_per_socket"])
     for agg in per_type.values():
         bpw = type_bits(agg["type"]) / 8.0
@@ -3056,7 +3056,7 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
           f"thread pool over 4 sockets); `flat(N) = N x {sync['cost']['flat']['line_handoff_ns']} ns` "
           f"= {barrier_cost_us(sync, 'flat', 32, target):.2f} us at 32 threads, "
           f"{barrier_cost_us(sync, 'flat', 64, target):.2f} us at 64; `hier` = "
-          f"{sync['cost']['hier']['us']} us (target.json sync.barrier_us).")
+          f"{target['sync']['barrier_us']} us (target sync.barrier_us).")
         w(f"- Reductions: src1 pack reuse removes the pack barriers that exist only to publish a "
           f"re-packed activation (task 018); tiny-node fusion divides the whole count by K "
           f"(default {sync['options']['tiny_node_fusion_divisor']}, op-inventory §7 row "
@@ -3088,11 +3088,12 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
       f"share above is of the compute cycles only, so the two percentages are not comparable.")
     w("")
     bound_types = [a for a in cp["types"] if a["per_core_bound"] == "compute"]
-    per_core_txt = ("every type in this profile can keep a core fed at 30 GB/s/socket"
+    socket_bw = target["memory"]["bw_local_per_socket_gbps"]
+    per_core_txt = (f"every type in this profile can keep a core fed at {socket_bw:g} GB/s/socket"
                     if not bound_types else
                     "per-core compute-bound on: "
                     + ", ".join(f"{a['type']} ({a['headroom']:.2f}x)" for a in bound_types))
-    w(f"- `needed w/cycle` = 30 GB/s/socket / 8 cores / (bits/8) / 2.9 GHz, i.e. the rate a core "
+    w(f"- `needed w/cycle` = {socket_bw:g} GB/s/socket / 8 cores / (bits/8) / 2.9 GHz, i.e. the rate a core "
       f"must consume weights at to stay memory-bound; `headroom` = achievable/needed. "
       f"{per_core_txt}.")
     w("- cycles/32 w are static uop counts of the AVX1 branches in this tree over the SNB port table "
@@ -4376,8 +4377,8 @@ def m1_workloads(model_key: str, preset: str, target: dict) -> dict:
                       "draft_ms": r["draft"]["t"]*1000, "tps": r["tps"],
                       "speedup": r["speedup"]} for r in spec]}
 
-def load_target() -> dict:
-    return json.loads(TARGET_JSON.read_text(encoding="utf-8"))
+def load_target(path: Path = TARGET_JSON) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def load_model(model: str | None, config: Path | None, key: str | None = None) -> Model:
@@ -4410,6 +4411,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", help="dsv41 | glm53 | path to an HF config.json")
+    ap.add_argument("--target", type=Path, default=TARGET_JSON, help="machine constants (stock or calibrated target.json)")
     ap.add_argument("--config", type=Path, help="explicit HF config.json")
     ap.add_argument("--gguf", type=Path, help="GGUF file (or header-only stub) to read shapes from")
     ap.add_argument("--profile", default=None,
@@ -4491,7 +4493,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.selftest:
         return selftest(args)
     if args.m1_budget:
-        target = load_target()
+        target = load_target(args.target)
         out = {}
         for key, preset in (("dsv41", "d26"), ("glm53", "q4k")):
             model = load_model(key, None)
@@ -4506,10 +4508,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
         return 0
     if args.kv_placement:
-        print(render_kv_placement(load_target()))
+        print(render_kv_placement(load_target(args.target)))
         return 0
     if args.scenarios:
-        target = load_target()
+        target = load_target(args.target)
         cspec = load_scenarios()
         rows = scenario_table(cspec, target, load_sync(), load_compute(),
                               samples=args.mc_samples, seed=args.seed)
@@ -4519,11 +4521,11 @@ def main(argv: list[str] | None = None) -> int:
             print(render_scenarios(rows, target))
         return 0
     if args.spec_grid:
-        print(render_spec(load_target(), samples=min(args.mc_samples, 20_000), seed=args.seed,
+        print(render_spec(load_target(args.target), samples=min(args.mc_samples, 20_000), seed=args.seed,
                           reuses=(0.0, args.spec_expert_reuse) if args.spec_expert_reuse else (0.0, 0.5)))
         return 0
     if args.spec:
-        target = load_target()
+        target = load_target(args.target)
         try:
             d_s, a_s = args.spec.split(",")
             n_draft, alpha = int(d_s), float(a_s)
@@ -4554,7 +4556,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"now: python tools/costmodel.py --gguf {out.relative_to(REPO_ROOT)} --ctx 8192")
         return rc
 
-    target = load_target()
+    target = load_target(args.target)
     if args.prefill:
         pf = load_prefill()
         lengths = PREFILL_LENGTHS if args.prefill == "all" else tuple(

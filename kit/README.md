@@ -66,6 +66,21 @@ weight type, the barrier/idle share and the straggler share, per layer role. `RE
 summary; `tools/costmodel/calibrate.py` compares a profile with the cost model. `--no-profile`
 skips these runs.
 
+### What to send back for calibration
+
+- Run the kit natively on the E5-4650 box with `--model` pointing to the GGUF you want to measure.
+  Use the default redaction and leave per-op profiling enabled. For a repeat run, use `--out`
+  with a fresh directory so the archive contains measurements from that run.
+- Paste `report/REPORT.md` into the private field-report issue and attach the complete
+  `report/report.tar.gz` from the same run. The calibrator needs `kit-run.txt`, `probe.json`,
+  `profile.json`, and the raw `op-profile/*.json` files. The archive also carries the unprofiled
+  `bench/*.md` results and NUMA self-checks for interpreting the comparison.
+- In the issue, identify the exact GGUF release and quantization, and mention any BIOS or NUMA
+  settings you changed for the run. Keep `kit/server.env` private.
+
+See the [cost model calibration workflow](../tools/costmodel/README.md#calibrating-from-the-field-kit-task-088)
+for the commands that consume the archive.
+
 ## Starting the server afterwards
 
 ```bash

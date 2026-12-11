@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Read a ggml-cpu op profile and compare it with the target cost model (task 038, M5 hook).
+"""Compare a field-kit report or a single ggml-cpu profile with the target cost model.
+
+    python tools/costmodel/calibrate.py report --output measured-target.json
+    python tools/costmodel.py --target measured-target.json --m1-budget
 
 The profile comes from a real run on the target box:
 
@@ -18,8 +21,9 @@ straggler). This script turns that into the numbers the cost model is built on:
   * with `--model`, the measured bytes per layer role next to `tools/costmodel.py`'s per-component
     bytes for the same model/profile (that is the cross-check for the model's weight inventory).
 
-Nothing here is a target performance claim by itself: the output *is* a measurement from the box
-that ran the profile. Numbers from a dev host are a format check only (D30).
+The directory workflow uses independent tune probes for hardware constants. It reports per-op
+logical read rates and timing residuals for each decode run. Dev and emulated reports are
+structure checks (D30).
 
     python tools/costmodel/calibrate.py report/op-profile/real-distribute-hier.json \\
         --model dsv41 --profile-key d26 --ctx 131072
@@ -31,8 +35,11 @@ Stdlib only, like tools/costmodel.py.
 import argparse
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+
+from kit_calibration import kit_report
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -77,6 +84,58 @@ def fmt_table(header, rows):
     for row in rows:
         out.append("| " + " | ".join(str(c).ljust(widths[i]) for i, c in enumerate(row)) + " |")
     return out
+
+
+def directory_report(args):
+    prior = load_json(args.target)
+    result, target = kit_report(args.profile, prior, SCHEMA)
+    if args.output:
+        if result["diagnostics"]:
+            raise ValueError("structure only: " + ", ".join(result["diagnostics"]))
+        if not (result["constants"] or target["calibration"]["op_rates"]):
+            raise ValueError("report contains no usable calibration measurements")
+        # A new file keeps the shipped target and all original kit evidence intact.
+        data = json.dumps(target, indent=2, allow_nan=False) + "\n"
+        with Path(args.output).open("x", encoding="utf-8") as f:
+            f.write(data)
+    if args.json:
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
+    if result["diagnostics"]:
+        print("Structure only: " + ", ".join(result["diagnostics"]))
+    for note in result["notes"]:
+        print(note)
+    if result["constants"]:
+        print("\n".join(fmt_table(["target constant", "prior", "fitted"], [
+            [key, f"{v['prior']:.5g}", f"{v['fitted']:.5g}"]
+            for key, v in result["constants"].items()])))
+    if result["retained"]:
+        print("Prior constants without matching measurements: " + ", ".join(result["retained"]))
+    if any(run["rows"] for run in result["runs"].values()):
+        print("\nPer decode graph. The read model assumes all logical bytes stream locally. "
+              "Barrier/idle gaps overlap node spans.")
+    for name in result["summary_only_runs"]:
+        print(f"{name} appears in REPORT.md without the raw op profile")
+    for name, run in result["runs"].items():
+        print(f"\n{name}: {run['graphs']} graphs, {run['threads']} threads, "
+              f"{run['nodes']} NUMA nodes, {run['barrier']} barrier")
+        if run.get("skipped"):
+            print(run["skipped"])
+        if run["rows"]:
+            def cell(value, spec):
+                return "-" if value is None else format(value, spec)
+
+            print("\n".join(fmt_table(
+                ["op", "prior read ms", "fitted read ms", "span ms", "span residual ms",
+                 "logical GB/s", "span us/node", "gap ms", "model barrier ms", "gap residual ms"],
+                [[r["op"], f"{r['prior_ms']:.4f}", f"{r['model_ms']:.4f}",
+                  f"{r['measured_ms']:.4f}", f"{r['residual_ms']:+.4f}",
+                  cell(r["effective_gbps"], ".3f"), cell(r["us_per_node"], ".3f"),
+                  f"{r['measured_gap_ms']:.4f}", cell(r["model_barrier_ms"], ".4f"),
+                  cell(r["gap_residual_ms"], "+.4f")]
+                 for r in run["rows"]])))
+    if args.output:
+        print(f"Calibrated target written to {args.output}")
 
 
 def by_cls(model_json):
@@ -193,8 +252,8 @@ def evaluate(prof, target, nodes, bw, barrier_us, model_json=None, model_key="",
     }
 
 
-def modelled_components(model_key, profile_key, ctx, extra_args):
-    cmd = [sys.executable, COSTMODEL, "--model", model_key, "--json"]
+def modelled_components(model_key, profile_key, ctx, extra_args, target_path):
+    cmd = [sys.executable, COSTMODEL, "--model", model_key, "--json", "--target", target_path]
     if profile_key:
         cmd += ["--profile", profile_key]
     if ctx:
@@ -308,12 +367,8 @@ def report_text(result, args, nodes_from_profile):
                      "expected)")
         lines.append("")
 
-    lines.append("  -> to retune the model for this box: set memory.bw_local_per_socket_gbps ~ %.1f "
-                 "and" % eff["per_node_gbps"])
-    lines.append("     sync.barrier_us ~ %.2f in tools/costmodel/target.json (target numbers only: "
-                 "D30)" % eff["barrier_gap_us_per_node"])
-    lines.append("  -> one profile is one model, one context and one NUMA/barrier mode; compare the "
-                 "four kit profiles.")
+    lines.append("  Use the full native field-kit report directory to fit target constants from "
+                 "its bandwidth and barrier microbenchmarks.")
     return lines
 
 
@@ -393,7 +448,8 @@ def selftest():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("profile", nargs="?", help="profile JSON written by LLAMA_PROFILE_OUT")
+    ap.add_argument("profile", nargs="?", help="unpacked kit report directory or LLAMA_PROFILE_OUT JSON")
+    ap.add_argument("--output", metavar="NEW.json", help="write a new target.json from a kit directory")
     ap.add_argument("--target", default=TARGET_JSON,
                     help="target.json (default: next to this script)")
     ap.add_argument("--nodes", type=int, default=0,
@@ -417,7 +473,19 @@ def main(argv=None):
     if args.selftest:
         return selftest()
     if not args.profile:
-        ap.error("a profile JSON is required (or --selftest)")
+        ap.error("a kit report directory or profile JSON is required (or --selftest)")
+
+    if os.path.isdir(args.profile):
+        if any((args.nodes, args.bw_gbs, args.barrier_us, args.model, args.profile_key, args.ctx,
+                args.costmodel_args)):
+            ap.error("model/NUMA overrides apply to single op-profile files")
+        try:
+            directory_report(args)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            ap.error(str(exc))
+        return 0
+    if args.output:
+        ap.error("--output requires a kit report directory")
 
     prof = load_json(args.profile)
     if prof.get("schema") != SCHEMA:
@@ -440,7 +508,7 @@ def main(argv=None):
     model_json = None
     if args.model:
         extra = args.costmodel_args.split() if args.costmodel_args else []
-        model_json = modelled_components(args.model, args.profile_key, args.ctx or 8192, extra)
+        model_json = modelled_components(args.model, args.profile_key, args.ctx or 8192, extra, args.target)
 
     result = evaluate(prof, target, nodes, bw, barrier_us, model_json=model_json,
                       model_key=args.model, profile_key=args.profile_key)
