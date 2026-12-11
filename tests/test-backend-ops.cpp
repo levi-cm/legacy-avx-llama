@@ -11693,15 +11693,16 @@ struct test_flash_attn_ext_edge : public test_flash_attn_ext {
     const int64_t visible;
     const bool v_offset;
     const bool broadcast_mask;
+    const int64_t v_heads;
 
     test_flash_attn_ext_edge(const char * edge, int64_t dk, int64_t dv, int64_t gqa,
             int64_t kv, int64_t nq, int64_t visible, int64_t hint = 0,
             bool sinks = false, int64_t streams = 1, int64_t mask_heads = 1,
             bool v_offset = false, bool mask = true, ggml_type type = GGML_TYPE_Q8_0,
-            bool broadcast_mask = false, float alibi = 0, float softcap = 0)
+            bool broadcast_mask = false, float alibi = 0, float softcap = 0, int64_t v_heads = 1)
         : test_flash_attn_ext(dk, dv, 1, {gqa, streams}, kv, nq, mask, sinks, alibi, softcap,
                 GGML_PREC_F32, type, type, {0, 1, 2, 3}, false, v_offset, hint, 0, mask_heads),
-          edge(edge), visible(visible), v_offset(v_offset), broadcast_mask(broadcast_mask) {}
+          edge(edge), visible(visible), v_offset(v_offset), broadcast_mask(broadcast_mask), v_heads(v_heads) {}
 
     std::string vars() override {
         return test_flash_attn_ext::vars() + ",fa_edge=" + edge + ",visible=" + std::to_string(visible);
@@ -11716,6 +11717,10 @@ struct test_flash_attn_ext_edge : public test_flash_attn_ext {
             GGML_ASSERT(hsv + ggml_blck_size(type_K) <= hsk);
             out->src[2] = ggml_view_4d(ctx, k, hsv, kv, nh, nr23[1],
                     k->nb[1], k->nb[2], k->nb[3], ggml_type_size(type_K));
+        }
+        if (v_heads != nh) {
+            out->src[2] = ggml_new_tensor_4d(ctx, type_V, hsv, kv, v_heads, nr23[1]);
+            ggml_set_name(out->src[2], "v_separate_heads");
         }
         if (broadcast_mask) {
             out->src[3] = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
@@ -11747,7 +11752,12 @@ struct test_flash_attn_ext_edge : public test_flash_attn_ext {
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
             } else if (strcmp(t->name, "s") == 0) {
-                init_tensor_uniform(t, -10.0f, 10.0f);
+                if (strncmp(edge, "xfail_", 6) == 0) {
+                    std::vector<float> data(ggml_nelements(t), -INFINITY);
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                } else {
+                    init_tensor_uniform(t, -10.0f, 10.0f);
+                }
             } else {
                 init_tensor_uniform(t);
             }
@@ -17277,6 +17287,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new fa_edge("cap_exact", 32, 32, 1, 65538, 1, 65536, 65536));
     test_cases.emplace_back(new fa_edge("cap_overflow", 32, 32, 3, 65538, 1, 65537, 65536));
     test_cases.emplace_back(new fa_edge("cap_hint_above", 32, 32, 3, 65538, 1, 3, 65537));
+    test_cases.emplace_back(new fa_edge("pf_no_shared_heads", 96, 32, 1, 9, 17, 5, 0, true));
+    test_cases.emplace_back(new fa_edge("pf_different_kv_groups", 96, 32, 6, 9, 17, 5, 0, true,
+            1, 1, false, true, GGML_TYPE_Q8_0, false, 0, 0, 2));
+    // TODO(041/074): an all-masked row with a disabled (-inf) sink currently
+    // computes exp(-inf - -inf) in the per-row and HC softmax; same for PF.
+    // Opt-in expected failures until the shared sink semantics are fixed in
+    // the decode KV-split lane. Do not silently count these as passing tests.
+    if (std::getenv("GGML_TEST_FA_EDGE_XFAIL")) {
+        test_cases.emplace_back(new fa_edge("xfail_disabled_sink_row", 96, 32, 1, 13, 1, 0, 3, true));
+        test_cases.emplace_back(new fa_edge("xfail_disabled_sink_hc", 96, 32, 5, 13, 1, 0, 3, true));
+        test_cases.emplace_back(new fa_edge("xfail_disabled_sink_pf", 96, 32, 3, 13, 17, 0, 3, true));
+    }
 
     // FLASH_ATTN_EXT MMA, swizzled K/V tiles, power-of-two stride: nbatch_K2 = 32, 64, 128, 256.
     test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {8, 1}, 4096,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
