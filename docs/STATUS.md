@@ -215,7 +215,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 032 expert-row-shard (Opus) | claude | #29 | **merged** |
 | 033 autotune-apply | – | – | starting |
 | 034 q6_K-tg-kernel | – | – | starting |
-| 035 iq4-q4_0-tg-kernels | – | – | starting |
+| 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
 | 036 multi-stream-serving | pi | #30 | **merged** |
 | 037 glm-dsa-long-context | – | – | starting |
 | 038 op-profile-for-kit | – | – | starting |

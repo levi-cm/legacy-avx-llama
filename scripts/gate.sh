@@ -129,7 +129,7 @@ ms_human() {  # ms -> "12.3s"
 TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize)
 TESTS=(test-quantize-fns test-tiled-mulmat test-backend-ops test-moe-cache-ops
        test-backend-tensor test-sleep test-gguf
-       test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-snb-tiny-ops test-numa-plan test-numa-repl test-barrier-hier test-src1-pack-reuse test-numa-shard)
+       test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-iq4-q4_0-repack test-snb-tiny-ops test-numa-plan test-numa-repl test-barrier-hier test-src1-pack-reuse test-numa-shard test-q8-0-tg-snb)
 SMOKE=(llama-cli llama-bench llama-server)   # tools that accept --version
 
 # model-backed tests (need a tiny same-arch GGUF, D29): speculative verification batch == n = 1 decode (task 031)
