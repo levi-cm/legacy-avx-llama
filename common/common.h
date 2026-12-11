@@ -723,9 +723,13 @@ struct common_params {
     std::string ui_config_json;
 
     // "advanced" endpoints are disabled by default for better security
-    bool endpoint_slots   = true;
+    // legacy-avx-llama (task 079): GET /slots too (upstream: enabled); --slots turns it on, without prompt/generated text
+    bool endpoint_slots   = false;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
+
+    // legacy-avx-llama (task 079): a request's n_probs / logprobs / top_logprobs is clamped to this (--n-probs-max)
+    int32_t n_probs_max = 20;
 
     // enable built-in tools
     std::vector<std::string> server_tools;
