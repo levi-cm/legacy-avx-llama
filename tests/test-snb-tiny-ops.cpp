@@ -11,6 +11,7 @@
 //   * ROPE (NORMAL/NEOX, with and without n_offs, non-inplace and inplace), the
 //     vectorized rotation and the copied rest of the row                      -- bit-exact
 //   * DSV4_HC_COMB Sinkhorn normalization                                      -- bit-exact
+//   * LIGHTNING_INDEXER decode vs original 4-row fused path                  -- bit-exact
 //   * TOP_K_MASK (f16 and f32 masks, tails)                                    -- bit-exact
 //   * RMS_NORM (sum of squares in ggml_float), plain and fused with MUL          -- close (summation order)
 //   * SUM_ROWS and NORM (mean / variance in ggml_float)                        -- close (summation order)
@@ -804,11 +805,85 @@ static int64_t check_top_k(int64_t ne0, int64_t k) {
     return bad;
 }
 
+// Same Q, K, head weights and mask on decode and the small multi-token
+// fused path. In addition to random finite values, exercise negative weights,
+// masked runs, finite mask biases, six-row tails and unaligned/strided views.
+static int64_t check_indexer_tg(ggml_type type, int64_t n, int64_t nh, int64_t kv, bool strided) {
+    ggml_context * ctx;
+    alloc_ctx(&ctx, 8u << 20);
+
+    const int64_t qstride = n + (strided ? 1 : 0);
+    ggml_tensor * qbase = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, qstride, nh, 2, 1);
+    float * qdata = (float *) qbase->data;
+    for (int64_t j = 0; j < n; ++j) {
+        for (int64_t h = 0; h < nh; ++h) {
+            const float v = frand();
+            qdata[h*qstride + j + (strided ? 1 : 0)] = v;
+            qdata[(nh + h)*qstride + j + (strided ? 1 : 0)] = v;
+        }
+    }
+    auto qview = [&](int64_t nt) {
+        return ggml_view_4d(ctx, qbase, n, nh, nt, 1, qbase->nb[1],
+                qbase->nb[2], qbase->nb[3], strided ? sizeof(float) : 0);
+    };
+
+    ggml_tensor * kbase = ggml_new_tensor_4d(ctx, type, n*(strided ? 2 : 1), 1, kv, 1);
+    ggml_tensor * k = ggml_view_4d(ctx, kbase, n, 1, kv, 1,
+            kbase->nb[1], kbase->nb[2], kbase->nb[3], 0);
+    std::vector<float> krow(kbase->ne[0]);
+    for (int64_t r = 0; r < kv; ++r) {
+        for (float & v : krow) {
+            v = frand();
+        }
+        char * row = (char *) kbase->data + r*kbase->nb[2];
+        ggml_get_type_traits_cpu(type)->from_float(krow.data(), row, kbase->ne[0]);
+        if (type == GGML_TYPE_F16) {
+            // Preserve the previous fused conversion, including signed zero,
+            // subnormal boundary and extreme finite F16 values.
+            const ggml_fp16_t edge[] = { 0x0000, 0x8000, 0x0001, 0x8001, 0x03ff,
+                    0x83ff, 0x0400, 0x8400, 0x7bff, 0xfbff };
+            memcpy(row, edge, sizeof(edge));
+        }
+    }
+
+    ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, 2, 1, 1);
+    for (int64_t h = 0; h < nh; ++h) {
+        ((float *) w->data)[h] = ((float *) w->data)[nh + h] = frand();
+    }
+    ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, 2, 1, 1);
+    for (int64_t r = 0; r < kv; ++r) {
+        const float v = r % 19 == 0 || r % 19 == 1 ? -INFINITY : frand();
+        ((ggml_fp16_t *) m->data)[r] = ((ggml_fp16_t *) m->data)[kv + r] = ggml_fp32_to_fp16(v);
+    }
+    ggml_tensor * w1 = ggml_view_4d(ctx, w, nh, 1, 1, 1, w->nb[1], w->nb[2], w->nb[3], 0);
+    ggml_tensor * m1 = ggml_view_4d(ctx, m, kv, 1, 1, 1, m->nb[1], m->nb[2], m->nb[3], 0);
+
+    ggml_tensor * tg = ggml_lightning_indexer(ctx, qview(1), k, w1, m1);
+    ggml_tensor * ref = ggml_lightning_indexer(ctx, qview(2), k, w, m);
+    compute(ctx, tg);
+    compute(ctx, ref);
+    const int64_t bad = diff_bits((const float *) tg->data, (const float *) ref->data, kv, "indexer TG");
+    printf("LIGHTNING_INDEXER TG %s n=%lld nh=%lld kv=%lld strided=%d: %s\n",
+            ggml_type_name(type), (long long) n, (long long) nh, (long long) kv, strided, bad == 0 ? "OK" : "FAIL");
+    ggml_free(ctx);
+    return bad;
+}
+
 // ---------------------------------------------------------------------------
 
 int main(void) {
     int64_t bad = 0;
 
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+        for (int64_t n : { 64, 96, 128 }) {
+            for (int64_t nh : { 2, 32 }) {
+                for (int64_t kv : { 7, 8, 13, 37, 73 }) {
+                    bad += check_indexer_tg(type, n, nh, kv, false);
+                    bad += check_indexer_tg(type, n, nh, kv, true);
+                }
+            }
+        }
+    }
     bad += check_binary_all();
 
     for (int64_t n_embd : { int64_t(8), int64_t(31), int64_t(33), int64_t(512), int64_t(5120) }) {
