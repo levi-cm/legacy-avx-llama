@@ -9,7 +9,9 @@
 // For the "exact" cases (activations whose q8_K quantization is lossless: integers in [-127, 127] scaled by a
 // power of two, one value +-127 per 256-block) it also compares against a scalar reference computed in double
 // from the dequantized weights, which checks the whole quantized dot product, not just the layout.
-// It fails if a supported shape is not actually repacked (tensor->extra == NULL), so it cannot pass vacuously.
+// It fails if a supported shape is not actually repacked (tensor->extra == NULL), so it cannot pass vacuously,
+// and if the repacked weights take more bytes than the plain ones (docs/tasks/README.md item 6a: TG on the target
+// is memory-bound, a repack must stay byte-neutral).
 //
 // usage: test-q4k-repack [n_threads (default 1)]
 
@@ -116,12 +118,14 @@ struct test_ctx {
 
 // is_id = false: MUL_MAT  w[k, n], x[k, m, b2]
 // is_id = true : MUL_MAT_ID w[k, n, n_exp], x[k, n11, n_tok], ids[n_used, n_tok]; n11 = 1 (broadcast) or n_used
+// dup = all ids of a token's row name the same expert, so one expert owns n_used * n_tok rows of the row map, i.e.
+// exactly the capacity the per-expert map must have (ggml allows repeated ids; test-backend-ops has dup=1 cases)
 static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m, int64_t b2, int64_t n_exp, int n_used,
-                     int64_t n11, bool exact) {
+                     int64_t n11, bool exact, bool dup = false) {
     char name[256];
     if (is_id) {
-        snprintf(name, sizeof(name), "MUL_MAT_ID k=%lld n=%lld n_exp=%lld n_used=%d n11=%lld n_tok=%lld", (long long) k,
-                 (long long) n, (long long) n_exp, n_used, (long long) n11, (long long) m);
+        snprintf(name, sizeof(name), "MUL_MAT_ID k=%lld n=%lld n_exp=%lld n_used=%d n11=%lld n_tok=%lld%s", (long long) k,
+                 (long long) n, (long long) n_exp, n_used, (long long) n11, (long long) m, dup ? " dup" : "");
     } else {
         snprintf(name, sizeof(name), "MUL_MAT    k=%lld n=%lld m=%lld b2=%lld%s", (long long) k, (long long) n,
                  (long long) m, (long long) b2, exact ? " exact" : "");
@@ -161,6 +165,16 @@ static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m,
         ok = false;
     }
 
+    // bytes rule (docs/tasks/README.md item 6a): a repack may not add bytes per weight. TG on the target is
+    // memory-bound, so the repacked weights must occupy exactly the plain GGUF size (4.5 bpw for Q4_K).
+    const size_t bytes_plain = ggml_backend_buffer_get_size(buf_wp);
+    const size_t bytes_rep   = ggml_backend_buffer_get_size(buf_wr);
+    if (bytes_rep != bytes_plain) {
+        printf("  %-72s FAIL (bytes: repacked %zu > plain %zu, +%.1f %%)\n", name, bytes_rep, bytes_plain,
+               100.0 * ((double) bytes_rep - (double) bytes_plain) / (double) bytes_plain);
+        ok = false;
+    }
+
     if (ok) {
         const std::vector<uint8_t> wq = random_q4_K(k, n * ne2);
         ggml_backend_tensor_set(wp, wq.data(), 0, wq.size());
@@ -178,7 +192,7 @@ static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m,
                 }
                 std::shuffle(perm.begin(), perm.end(), rng);
                 for (int j = 0; j < n_used; ++j) {
-                    iv[t * n_used + j] = perm[j];
+                    iv[t * n_used + j] = dup ? perm[0] : perm[j];
                 }
             }
             ggml_backend_tensor_set(ids, iv.data(), 0, iv.size() * sizeof(int32_t));
@@ -326,6 +340,10 @@ int main(int argc, char ** argv) {
         tally(run_case(tc, true, 768, 20, t, 1, 6, 3, 3, false));
     }
     tally(run_case(tc, true, 1024, 128, 33, 1, 16, 4, 1, false));
+    // repeated expert ids within a token's row: the per-expert row map must hold n_used * n_tok entries
+    tally(run_case(tc, true, 256, 64, 9, 1, 8, 2, 1, false, true));
+    tally(run_case(tc, true, 512, 36, 9, 1, 8, 2, 2, false, true));
+    tally(run_case(tc, true, 1024, 128, 7, 1, 16, 4, 1, false, true));
 
     tally(check_unsupported(tc, 256, 6));
     tally(check_unsupported(tc, 512, 2));

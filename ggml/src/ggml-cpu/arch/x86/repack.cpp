@@ -6720,18 +6720,25 @@ void ggml_gemm_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, s
 // Q4_K R4 SNB GEMV (task 025): Sandy Bridge, AVX1 256-bit float + SSSE3/SSE4.1 128-bit integer only.
 // Layout: repack.h. Design, port budget and uiCA numbers: docs/research/kernel-q4_K-tg.md.
 //
-// Per 256-block and 4 rows (1024 weights, 608 contiguous bytes): 32 x 16-byte loads; low nibbles via pand, high
+// Byte-neutral with Q4_K (4.5 bpw, protocol item 6a): the 6-bit sub-block scales/mins stay packed (12 B per row and
+// block) and d/dmin stay fp16, exactly the 144 bytes of block_q4_K per row and block.
+//
+// Per 256-block and 4 rows (1024 weights, 576 contiguous bytes): 32 x 16-byte loads; low nibbles via pand, high
 // nibbles via psrlw+pand; two pmaddubsw per load (4 rows x 4 k each, lane 2r+j = row r). The 16 pmaddubsw of a
 // 32-value sub-block are chained in int16 (|sum| <= 8 * 2 * 15 * 128 = 30720 < 32767, exact), then one pmaddwd
-// with the de-packaged int16 sub-block scale [sc0,sc0,sc1,sc1,sc2,sc2,sc3,sc3] -> int32 lane = row, so the
-// sub-block scale costs no extra uop. The min term is 4 pmaddwd of the int8 mins against the q8_K 32-value bsums.
-// One 256-bit float step per block (dx x dy, fp32 d/dmin, no fp16 table) and one ymm accumulator per column whose
-// lanes are the 4 rows: no horizontal adds inside the loop.
+// with the int16 sub-block scale [sc0,sc0,sc1,sc1,sc2,sc2,sc3,sc3] -> int32 lane = row, so the sub-block scale
+// costs no extra uop. The min term is 4 pmaddwd of the int8 mins against the q8_K 32-value bsums.
+// The 6-bit scales/mins are unpacked per block in registers: 6 shift/and/or ops on the three 16-byte groups (A/B/C,
+// see repack.h) give all 8 sub-blocks of the 4 rows as int8, then one pshufb + pmovzxbw (+ punpck for the scales)
+// per sub-block pair turns them into the pmaddwd operands. d/dmin are converted fp16 -> fp32 once per block with
+// ggml_snb_f16_to_f32_x8() (simd-fp16-snb.h), bit-identical to the fp16 LUT of the plain path.
+// One 256-bit float step per block and one ymm/xmm accumulator per column whose lanes are the 4 rows: no horizontal
+// adds inside the loop.
 // ---------------------------------------------------------------------------------------------------------------
 #if defined(__AVX__) && !defined(__AVX2__)
 
 #ifndef GGML_Q4_K_R4_SNB_PREFETCH
-#define GGML_Q4_K_R4_SNB_PREFETCH 608  // bytes ahead in the weight stream (0 = off); to be tuned on the target
+#define GGML_Q4_K_R4_SNB_PREFETCH 576  // bytes ahead in the weight stream (0 = off); to be tuned on the target
 #endif
 
 #if defined(__GNUC__)
@@ -6747,13 +6754,31 @@ void ggml_gemm_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, s
 template <int NC>
 static void gemv_q4_K_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x, size_t gstride,
                              const void * const * vy, float * const * s) {
-    const int     nb = n / QK_K;
-    const __m128i m4 = _mm_set1_epi8(0x0f);
+    const int     nb   = n / QK_K;
+    const __m128i m4   = _mm_set1_epi8(0x0f);  // low nibble / low 4 bits
+    const __m128i m30  = _mm_set1_epi8(0x30);  // bits 6,7 of a byte after a >> 2
+    const __m128i m3f  = _mm_set1_epi8(0x3f);  // a 6-bit field
 
-    // per block (608 bytes): qs[512] at +0, sc[32] at +512, mi[32] at +544, dm[32] at +576
-    const int w_sc = 512;
-    const int w_mi = 544;
-    const int w_dm = 576;
+    // per block (576 bytes): qs[512] at +0, scales/mins A,B,C at +512/+528/+544, d/dmin fp16 at +560
+    const int w_sm = 512;
+    const int w_dm = 560;
+
+    // pshufb gather masks for sub-block pair p = 0..3 (sub-blocks 2p, 2p+1). Byte 4*row + s of an A/B/C group is
+    // row `row`, sub-block s, so one pshufb gathers the four rows of one sub-block; bytes 8..15 are zeroed (-1 =
+    // 0xFF, pshufb's zeroing index). The masks only depend on p & 1 - which group (sub-blocks 0..3 vs 4..7) is
+    // read is decided by the source register - so p = 2, 3 reuse the masks of p = 0, 1.
+    const __m128i sc_msk[4] = {
+        _mm_setr_epi8(0, 4, 8, 12,  1, 5,  9, 13, -1, -1, -1, -1, -1, -1, -1, -1),
+        _mm_setr_epi8(2, 6, 10, 14, 3, 7, 11, 15, -1, -1, -1, -1, -1, -1, -1, -1),
+        _mm_setr_epi8(0, 4, 8, 12,  1, 5,  9, 13, -1, -1, -1, -1, -1, -1, -1, -1),
+        _mm_setr_epi8(2, 6, 10, 14, 3, 7, 11, 15, -1, -1, -1, -1, -1, -1, -1, -1),
+    };
+    const __m128i mi_msk[4] = {
+        _mm_setr_epi8(0, 1, 4, 5,  8, 9,  12, 13, -1, -1, -1, -1, -1, -1, -1, -1),
+        _mm_setr_epi8(2, 3, 6, 7, 10, 11, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1),
+        _mm_setr_epi8(0, 1, 4, 5,  8, 9,  12, 13, -1, -1, -1, -1, -1, -1, -1, -1),
+        _mm_setr_epi8(2, 3, 6, 7, 10, 11, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1),
+    };
 
     for (int g = 0; g < ngroups; ++g) {
         const uint8_t * w = x + (size_t) g * gstride;
@@ -6774,9 +6799,23 @@ static void gemv_q4_K_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x
             _mm_prefetch((const char *) w + GGML_Q4_K_R4_SNB_PREFETCH + 192,_MM_HINT_T0);
 #endif
             const uint8_t * qs = w;
-            const uint8_t * sc = w + w_sc;
-            const uint8_t * mi = w + w_mi;
-            const float   * dm = (const float *) (w + w_dm);
+            const uint8_t * dm = w + w_dm;
+
+            // ---- 6-bit scales and mins, unpacked in registers (13 uops for all 8 sub-blocks of the 4 rows) ----
+            //   A = scales[0..3], B = scales[4..7], C = scales[8..11] of each row (byte 4*row + s)
+            //   sc(0..3) = A & 63            sc(4..7) = (A >> 2) & 0x30 | C & 0x0f
+            //   mi(0..3) = B & 63            mi(4..7) = (B >> 2) & 0x30 | C >> 4
+            const __m128i A    = _mm_load_si128((const __m128i *) (w + w_sm));
+            const __m128i Bv   = _mm_load_si128((const __m128i *) (w + w_sm + 16));
+            const __m128i C    = _mm_load_si128((const __m128i *) (w + w_sm + 32));
+            const __m128i sc_lo = _mm_and_si128(A, m3f);
+            const __m128i mi_lo = _mm_and_si128(Bv, m3f);
+            const __m128i sc_hi = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(A,  2), m30), _mm_and_si128(C, m4));
+            const __m128i mi_hi = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(Bv, 2), m30),
+                                               _mm_and_si128(_mm_srli_epi16(C, 4), m4));
+            // per sub-block pair p: the source group and the gather mask (constant fold after the unroll)
+            const __m128i scsrc[4] = { sc_lo, sc_lo, sc_hi, sc_hi };
+            const __m128i misrc[4] = { mi_lo, mi_lo, mi_hi, mi_hi };
 
             __m128i isum[NC];  // int32 x 4 = rows  (weighted by the int16 sub-block scales)
             __m128i imin[NC];  // int32 x 4 = rows  (min correction, weighted by the sub-block bsums)
@@ -6808,12 +6847,13 @@ static void gemv_q4_K_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x
                         s1[c] = _mm_add_epi16(s1[c], _mm_maddubs_epi16(hi, _mm_load_si128((const __m128i *) (yq + 16))));
                     }
                 }
-                // int8 scales/mins -> int16, duplicated per row: [r0,r0,r1,r1,r2,r2,r3,r3]
-                const __m128i scv = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *) (sc + 8 * p)));
-                const __m128i sc0 = _mm_unpacklo_epi16(scv, scv);
+                // 6-bit -> int16 pmaddwd operands: 1 pshufb + 1 pmovzxbw + 2 punpck for the two scales,
+                // 1 pshufb + 1 pmovzxbw for the mins
+                const __m128i scv = _mm_cvtepu8_epi16(_mm_shuffle_epi8(scsrc[p], sc_msk[p]));
+                const __m128i sc0 = _mm_unpacklo_epi16(scv, scv);  // [sc(r0),sc(r0),sc(r1),sc(r1),...]
                 const __m128i sc1 = _mm_unpackhi_epi16(scv, scv);
-                // mins: [r0_sb0,r0_sb1,r1_sb0,r1_sb1,...] x int16 bsums of the 2 sub-blocks
-                const __m128i miv = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *) (mi + 8 * p)));
+                // mins: [m(r0,2p),m(r0,2p+1),m(r1,2p),m(r1,2p+1),...] x the int16 bsums of the 2 sub-blocks
+                const __m128i miv = _mm_cvtepu8_epi16(_mm_shuffle_epi8(misrc[p], mi_msk[p]));
                 Q4_K_R4_SNB_UNROLL
                 for (int c = 0; c < NC; ++c) {
                     isum[c] = _mm_add_epi32(isum[c], _mm_madd_epi16(s0[c], sc0));
@@ -6822,13 +6862,17 @@ static void gemv_q4_K_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x
                 }
             }
 
-            const __m128 dx = _mm_loadu_ps(dm);      // d    x 4 rows, fp32
-            const __m128 dn = _mm_loadu_ps(dm + 4);  // dmin x 4 rows, fp32
+            // fp16 d / dmin of the 4 rows -> fp32 (one x8 converter call, bit-identical to the fp16 LUT)
+            const __m256 dmd = ggml_snb_f16_to_f32_x8(dm);
+            const __m128 dx  = _mm256_castps256_ps128(dmd);      // d    x 4 rows, fp32
+            const __m128 dn  = _mm256_extractf128_ps(dmd, 1);    // dmin x 4 rows, fp32
             Q4_K_R4_SNB_UNROLL
             for (int c = 0; c < NC; ++c) {
-                const __m128 dy = _mm_load1_ps((const float *) (yp[c] + 1024));
-                acc[c] = _mm_add_ps(acc[c], _mm_mul_ps(_mm_cvtepi32_ps(isum[c]), _mm_mul_ps(dx, dy)));
-                acc[c] = _mm_sub_ps(acc[c], _mm_mul_ps(_mm_cvtepi32_ps(imin[c]), _mm_mul_ps(dn, dy)));
+                const __m128 dy  = _mm_load1_ps((const float *) (yp[c] + 1024));
+                const __m128 dxy = _mm_mul_ps(dx, dy);
+                const __m128 dny = _mm_mul_ps(dn, dy);
+                acc[c] = _mm_add_ps(acc[c], _mm_mul_ps(_mm_cvtepi32_ps(isum[c]), dxy));
+                acc[c] = _mm_sub_ps(acc[c], _mm_mul_ps(_mm_cvtepi32_ps(imin[c]), dny));
             }
 
             w += GGML_Q4_K_R4_SNB_GROUP;

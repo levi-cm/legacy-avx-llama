@@ -4314,13 +4314,18 @@ void ggml_gemv_mxfp4_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRI
 // Q4_K R4 SNB layout (task 025): activation side + scalar reference kernel. Layout: see repack.h.
 // ---------------------------------------------------------------------------------------------------------------
 
-// same 6-bit unpacking as get_scale_min_k4() in ggml-quants.c
-static inline void q4_K_r4_snb_scale_min(int j, const uint8_t * GGML_RESTRICT q, uint8_t * GGML_RESTRICT d, uint8_t * GGML_RESTRICT m) {
-    if (j < 4) {
-        *d = q[j] & 63; *m = q[j + 4] & 63;
+// same 6-bit unpacking as get_scale_min_k4() in ggml-quants.c, from the transposed A/B/C groups of the repacked
+// block (A = scales[0..3], B = scales[4..7], C = scales[8..11] of row r; see repack.h)
+static inline void q4_K_r4_snb_scale_min(const uint8_t * GGML_RESTRICT sm, int r, int sb, uint8_t * GGML_RESTRICT d, uint8_t * GGML_RESTRICT m) {
+    const uint8_t a = sm[4 * r + (sb & 3)];
+    const uint8_t b = sm[16 + 4 * r + (sb & 3)];
+    const uint8_t c = sm[32 + 4 * r + (sb & 3)];
+    if (sb < 4) {
+        *d = a & 63;
+        *m = b & 63;
     } else {
-        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
-        *m = (q[j + 4] >>  4) | ((q[j - 0] >> 6) << 4);
+        *d = (uint8_t) ((c & 0xF) | ((a >> 6) << 4));
+        *m = (uint8_t) ((c >> 4) | ((b >> 6) << 4));
     }
 }
 
@@ -4363,7 +4368,8 @@ void ggml_q4_K_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RE
     }
 }
 
-// scalar reference on the repacked layout: plain integer arithmetic, no SIMD tricks
+// scalar reference on the repacked layout: plain integer arithmetic, no SIMD tricks, same 6-bit unpacking and
+// the same fp16 -> fp32 rounding as the plain path (GGML_FP16_TO_FP32), bit-identical integer dot products
 void ggml_gemv_q4_K_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s) {
     const int nb = n / QK_K;
     for (int g = 0; g < ngroups; ++g) {
@@ -4372,16 +4378,20 @@ void ggml_gemv_q4_K_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRIC
             float sumf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             for (int b = 0; b < nb; ++b) {
                 const uint8_t * blk = grp + (size_t) b * GGML_Q4_K_R4_SNB_GROUP;
-                const uint8_t * sc  = blk + 512;
-                const uint8_t * mi  = blk + 544;
-                const float   * dm  = (const float *) (blk + 576);
+                const uint8_t * sm  = blk + 512;
                 const uint8_t * qs  = blk;
+                const uint8_t * dm  = blk + 560;
                 const uint8_t * yq  = (const uint8_t *) vy[c] + (size_t) b * GGML_Q4_K_R4_SNB_ACT_BLOCK;
                 const float     dy  = *(const float *) (yq + 1024);
                 const int16_t * bs  = (const int16_t *) (yq + 1040);
                 for (int r = 0; r < 4; ++r) {
-                    const float d   = dm[r];
-                    const float dm_ = dm[4 + r];
+                    uint8_t sc[8];
+                    uint8_t mi[8];
+                    for (int sb = 0; sb < 8; ++sb) {
+                        q4_K_r4_snb_scale_min(sm, r, sb, &sc[sb], &mi[sb]);
+                    }
+                    const float d   = GGML_FP16_TO_FP32(*(const ggml_fp16_t *) (dm + 2 * r));
+                    const float dm_ = GGML_FP16_TO_FP32(*(const ggml_fp16_t *) (dm + 8 + 2 * r));
                     int sumi  = 0;
                     int sumim = 0;
                     for (int sb = 0; sb < 8; ++sb) {
@@ -4392,8 +4402,8 @@ void ggml_gemv_q4_K_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRIC
                             const int8_t  y  = yq[32 * (8 * (sb / 2) + k / 4) + 16 * (sb & 1) + (k % 4)];
                             si += w * y;
                         }
-                        sumi  += sc[8 * (sb / 2) + 4 * (sb & 1) + r] * si;
-                        sumim += mi[8 * (sb / 2) + 2 * r + (sb & 1)] * bs[8 * (sb / 2) + 2 * r + (sb & 1)];
+                        sumi  += (int) sc[sb] * si;
+                        sumim += (int) mi[sb] * bs[2 * r + (sb & 1) + 8 * (sb / 2)];
                     }
                     sumf[r] += (d * dy) * (float) sumi - (dm_ * dy) * (float) sumim;
                 }
@@ -4723,8 +4733,6 @@ template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
-    // bytes to reserve for a tensor in the CPU_REPACK buffer; a repacked layout can be larger than ggml_nbytes()
-    virtual size_t alloc_size(const struct ggml_tensor * t) const { return ggml_nbytes(t); }
 };
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
@@ -5551,8 +5559,9 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
 #endif  // GGML_REPACK_MXFP4_R4_SNB
 
 #ifdef GGML_REPACK_Q4_K_R4_SNB
-// Q4_K R4 SNB (task 025): 4-row interleaved Q4_K for Sandy Bridge (AVX1 float + 128-bit integer only), with the
-// 6-bit sub-block scales and mins de-packaged into int8 and d/dmin pre-converted to fp32 at load.
+// Q4_K R4 SNB (task 025): 4-row interleaved Q4_K for Sandy Bridge (AVX1 float + 128-bit integer only). Byte-neutral
+// with the plain block_q4_K (144 B per row and 256-block, 4.5 bpw, protocol item 6a): the 6-bit sub-block scales
+// and mins stay packed (12 B per row) and d/dmin stay fp16; the kernel unpacks both per block in registers.
 // One kernel serves GEMV (1..4 columns per call) and, in 4-column chunks over L2-sized row tiles, larger batches.
 // Layout: repack.h. Design and cost model: docs/research/kernel-q4_K-tg.md.
 class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
@@ -5578,10 +5587,6 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
         return (size_t) (n / QK_K) * GGML_Q4_K_R4_SNB_GROUP;
     }
 
-    size_t alloc_size(const struct ggml_tensor * t) const override {
-        return (size_t) ggml_nrows(t) * (size_t) (t->ne[0] / QK_K) * GGML_Q4_K_R4_SNB_GROUP / 4;
-    }
-
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
         const ggml_tensor * src1    = op->src[1];
         const size_t        ystride = ggml_q4_K_r4_snb_act_stride(src1->ne[0]);
@@ -5591,10 +5596,14 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
                 return true;
             case GGML_OP_MUL_MAT_ID:
                 {
-                    const int64_t n_as = op->src[0]->ne[2];
-                    const int64_t ne12 = src1->ne[2];
+                    // per-expert row map: capacity n_ids * n_tokens per expert, because ggml allows the same expert
+                    // id to appear more than once in a token's id row (test-backend-ops `dup=1` cases), so a single
+                    // expert can own every (id, token) pair
+                    const int64_t n_as  = op->src[0]->ne[2];
+                    const int64_t ne12  = src1->ne[2];
+                    const int64_t n_ids = op->src[2]->ne[0];
                     size = 64 + GGML_PAD(ystride * (size_t) (src1->ne[1] * ne12), 64) +
-                           sizeof(int64_t) * n_as + sizeof(mmid_row_mapping) * n_as * ne12;
+                           sizeof(int64_t) * n_as + sizeof(mmid_row_mapping) * n_as * n_ids * ne12;
                     return true;
                 }
             default:
@@ -5730,11 +5739,13 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
         const int64_t n_as    = ne02;        // n_expert
         const size_t  ystride = ggml_q4_K_r4_snb_act_stride(ne00);
         const int64_t ncols   = ne11 * ne12;
+        // rows per expert: ids may repeat inside a token's row, so one expert can own all n_ids * n_tokens pairs
+        const int64_t cap     = n_ids * ne12;
 
         char *             ybuf   = align64(params->wdata);
         int64_t *          counts = (int64_t *) (ybuf + GGML_PAD(ystride * ncols, 64));  // [n_as]
-        mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][ne12]
-        GGML_ASSERT((char *) (rows + n_as * ne12) <= (char *) params->wdata + params->wsize);
+        mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][cap]
+        GGML_ASSERT((char *) (rows + n_as * cap) <= (char *) params->wdata + params->wsize);
 
         quantize_src1(params, src1, ybuf, ystride, ncols);
 
@@ -5751,7 +5762,8 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
                         memset((char *) dst->data + id * nb1 + iid1 * nb2, 0, ne0 * sizeof(float));
                         continue;
                     }
-                    rows[i02 * ne12 + counts[i02]] = { id, (int32_t) iid1 };
+                    GGML_ASSERT(counts[i02] < cap);
+                    rows[i02 * cap + counts[i02]] = { id, (int32_t) iid1 };
                     counts[i02] += 1;
                 }
             }
@@ -5770,7 +5782,7 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
             if (cne1 == 0) {
                 continue;
             }
-            const mmid_row_mapping * rm = rows + a * ne12;
+            const mmid_row_mapping * rm = rows + a * cap;
             run(gemv, (int) ne00, (const char *) src0->data + a * (size_t) ngroups * gstride, gstride, g0, g1, cne1,
                 [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
                 [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
@@ -5794,27 +5806,19 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
             for (int64_t b = 0; b < nb; ++b) {
                 uint8_t * blk = grp + (size_t) b * GGML_Q4_K_R4_SNB_GROUP;
                 uint8_t * qs  = blk;
-                uint8_t * sc  = blk + 512;
-                uint8_t * mi  = blk + 544;
-                float   * dm  = (float *) (blk + 576);
+                uint8_t * sm  = blk + 512;
+                uint8_t * dm  = blk + 560;   // raw fp16 d[4], dmin[4] (16 bytes, one 2+2 byte pair per row)
                 for (int r = 0; r < 4; ++r) {
                     const block_q4_K & x = src[(4 * g + r) * nb + b];
                     for (int i = 0; i < 32; ++i) {
                         memcpy(qs + 16 * i + 4 * r, x.qs + 32 * (i / 8) + 4 * (i % 8), 4);
                     }
-                    uint8_t sb_sc[8];
-                    uint8_t sb_mi[8];
-                    for (int sb = 0; sb < 8; ++sb) {
-                        q4_K_r4_snb_scale_min(sb, x.scales, &sb_sc[sb], &sb_mi[sb]);
-                    }
-                    for (int p = 0; p < 4; ++p) {
-                        sc[8 * p + 0 + r] = sb_sc[2 * p + 0];
-                        sc[8 * p + 4 + r] = sb_sc[2 * p + 1];
-                        mi[8 * p + 2 * r + 0] = sb_mi[2 * p + 0];
-                        mi[8 * p + 2 * r + 1] = sb_mi[2 * p + 1];
-                    }
-                    dm[r]     = GGML_FP16_TO_FP32(x.data.data.d);
-                    dm[4 + r] = GGML_FP16_TO_FP32(x.data.data.dmin);
+                    // the 12 packed 6-bit bytes of this row, split into three 16-byte groups (A, B, C)
+                    memcpy(sm + 4 * r,      x.scales + 0, 4);
+                    memcpy(sm + 16 + 4 * r, x.scales + 4, 4);
+                    memcpy(sm + 32 + 4 * r, x.scales + 8, 4);
+                    memcpy(dm + 2 * r, &x.data.data.d,    sizeof(ggml_half));
+                    memcpy(dm + 8 + 2 * r, &x.data.data.dmin, sizeof(ggml_half));
                 }
             }
         }
@@ -6105,17 +6109,6 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
     GGML_UNUSED(buft);
 }
 
-static size_t ggml_backend_cpu_repack_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
-    const ggml::cpu::repack::tensor_traits_base * traits =
-        (const ggml::cpu::repack::tensor_traits_base *) ggml_repack_get_optimal_repack_type(tensor);
-    if (traits) {
-        return traits->alloc_size(tensor);
-    }
-    return ggml_nbytes(tensor);
-
-    GGML_UNUSED(buft);
-}
-
 static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
 
@@ -6194,7 +6187,7 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                            /* .alloc_buffer_n       = */ nullptr,
                            /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
                            /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX
-                           /* .get_alloc_size       = */ ggml_backend_cpu_repack_buffer_type_get_alloc_size,
+                           /* .get_alloc_size       = */ nullptr,  // defaults to ggml_nbytes (repacks are byte-neutral)
                            /* .get_alloc_size_n     = */ NULL,
                            /* .is_host              = */ nullptr,
                            },
