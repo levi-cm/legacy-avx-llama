@@ -242,13 +242,13 @@ typedef pthread_t ggml_thread_t;
 //
 // Usage invariant (same as the flat barrier): every barrier generation is entered by exactly the
 // threads that are computing that graph, i.e. 0 .. n_active-1, and no thread may skip a generation.
-// The active set is fixed within a graph. At graph completion the dispatcher joins all workers
-// after their last collective, before it can resize the active set.
+// The active set is fixed within a graph. At graph completion the dispatcher waits for all
+// active workers to leave their last collective before it can resize the active set.
 
 struct ggml_barrier_group {
     GGML_CACHE_ALIGN atomic_int arrive; // arrivals in this group; reset by this group's last arriver
     char                        _pad0[GGML_SYNC_LINE - 2*sizeof(atomic_int)];
-    GGML_CACHE_ALIGN atomic_int epoch;  // last released generation of this group
+    GGML_CACHE_ALIGN atomic_int released; // toggled on each release of this group
     char                        _pad1[GGML_SYNC_LINE - sizeof(atomic_int)];
 };
 
@@ -708,14 +708,14 @@ static void ggml_barrier_hier_init(struct ggml_barrier_hier * b, int n_threads, 
     for (int j = 0; j < GGML_BARRIER_MAX_GROUPS; j++) {
         b->sense[j] = 0;
         atomic_store_explicit(&b->groups[j].arrive, 0, memory_order_relaxed);
-        atomic_store_explicit(&b->groups[j].epoch,  0, memory_order_relaxed);
+        atomic_store_explicit(&b->groups[j].released, 0, memory_order_relaxed);
         b->group_size[j] = ggml_barrier_group_size(n_threads, b->n_groups, j);
     }
     atomic_store_explicit(&b->root_arrive, 0, memory_order_relaxed);
 
     // each group's two sync variables must not share a 128 B line pair (target-hardware.md §1)
     GGML_ASSERT(sizeof(struct ggml_barrier_group) == 2*GGML_SYNC_LINE);
-    GGML_ASSERT(offsetof(struct ggml_barrier_group, epoch) - offsetof(struct ggml_barrier_group, arrive) == GGML_SYNC_LINE);
+    GGML_ASSERT(offsetof(struct ggml_barrier_group, released) - offsetof(struct ggml_barrier_group, arrive) == GGML_SYNC_LINE);
 }
 
 void ggml_barrier_hier_wait(struct ggml_barrier_hier * b, int ith, int n_active) {
@@ -738,9 +738,9 @@ void ggml_barrier_hier_wait(struct ggml_barrier_hier * b, int ith, int n_active)
 
     struct ggml_barrier_group * g = &b->groups[group];
 
-    // generation this thread is in: read before arriving. Only the root winner can advance it and
-    // it cannot do that before this thread has arrived, so no per-thread epoch bookkeeping is needed.
-    const int epoch = atomic_load_explicit(&g->epoch, memory_order_relaxed);
+    // Sample the local sense before arriving. The current release needs this arrival and
+    // the next release needs this thread to enter again, or a new graph after completion.
+    const int sense = atomic_load_explicit(&g->released, memory_order_relaxed);
 
     // enter barrier. acq_rel: releases this thread's stores, acquires those of the other arrivals
     if (atomic_fetch_add_explicit(&g->arrive, 1, memory_order_acq_rel) == n_in_group - 1) {
@@ -752,13 +752,13 @@ void ggml_barrier_hier_wait(struct ggml_barrier_hier * b, int ith, int n_active)
             atomic_store_explicit(&b->root_arrive, 0, memory_order_relaxed);
             for (int j = 0; j < n_groups_active; j++) {
                 b->sense[j] ^= 1;
-                atomic_store_explicit(&b->groups[j].epoch, b->sense[j], memory_order_release);
+                atomic_store_explicit(&b->groups[j].released, b->sense[j], memory_order_release);
             }
         }
     }
 
     // wait for the release, spinning on a line that is node-local for this group
-    while (atomic_load_explicit(&g->epoch, memory_order_acquire) == epoch) {
+    while (atomic_load_explicit(&g->released, memory_order_acquire) == sense) {
         ggml_thread_cpu_relax();
     }
 }
@@ -4256,18 +4256,24 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
-    // At graph boundaries workers can join a group or sit out any number of releases.
-    // Drain the last collective before dispatching again: no old waiter may miss its
-    // release, and no new arrival may see an earlier root winner still releasing groups.
+#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+    ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
+#endif
+
+    g_barrier_ith = -1;
+
+    // Wait for graph completion before a new dispatch can change the participants.
+    // A worker still in a barrier could otherwise miss its release when it sits out the next graph.
 #ifdef GGML_USE_OPENMP
     ggml_barrier(tp);
 #else
     if (params.nth > 1) {
-        // The last flat barrier reset n_barrier before releasing anyone. Use it once
-        // more here as a completion count; only the dispatcher needs to wait.
+        // The last flat barrier reset n_barrier before releasing anyone. No worker
+        // enters another barrier in this graph, so reuse it as a completion count.
         if (state->ith != 0) {
             atomic_fetch_add_explicit(&tp->n_barrier, 1, memory_order_release);
         } else {
+            // The final RMW belongs to the release sequence headed by each worker's increment.
             while (atomic_load_explicit(&tp->n_barrier, memory_order_acquire) != params.nth - 1) {
                 ggml_thread_cpu_relax();
             }
@@ -4276,17 +4282,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     }
 #endif
 
-    if (prof) {
-        // every thread published its end time before this barrier; thread 0 folds them in
-        ggml_cpu_prof_graph_finish(state->ith);
+    if (prof && state->ith == 0) {
+        ggml_cpu_prof_graph_finish();
     }
-
-#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
-    ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
-#endif
-
-    // no barrier can be entered from here on; make such a bug loud instead of silent
-    g_barrier_ith = -1;
 
     return 0;
 }
@@ -4403,7 +4401,7 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
 
     // A worker can miss arbitrarily many graphs while inactive. For a given active count,
     // every worker in that prefix must have joined the previous dispatch of that size.
-    // Alternating its phase avoids both counter overflow and repeating a dormant worker's tag.
+    // Alternating its phase avoids repeating a dormant worker's last active tag.
     struct ggml_compute_state * last = &threadpool->workers[n_threads - 1];
     last->dispatch_phase = !last->dispatch_phase;
     const int n_graph = (last->dispatch_phase << GGML_THREADPOOL_N_THREADS_BITS) | n_threads;
