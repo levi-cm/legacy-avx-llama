@@ -1,6 +1,7 @@
-// SNB Q8_0 TG path: repack-at-load into Q8_0_R4 (fp32 block scales) + batch-1..4 GEMV.
+// SNB Q8_0 path: repack-at-load into Q8_0_R4 (byte-neutral) + batch-1..4 GEMV + PP GEMM.
 //
-// Task: docs/tasks/020-q8_0-tg-kernel.md.  Design note + numbers: docs/research/kernel-q8_0-tg.md.
+// Tasks: docs/tasks/020-q8_0-tg-kernel.md (layout, GEMV), docs/tasks/043-q8_0-pp-gemm.md (PP GEMM).
+// Design notes + numbers: docs/research/kernel-q8_0-tg.md, docs/research/kernel-q8_0-pp-gemm.md.
 //
 // Why: on the Sandy Bridge build every fp16 -> fp32 conversion is a lookup in
 // ggml_table_f32_f16[1 << 16] (256 KB == one SNB core's whole L2, docs/research/fp16-audit.md
@@ -13,7 +14,9 @@
 //
 // Scope: MUL_MAT only (attention / shared expert / head / dense FFN). MUL_MAT_ID is refused on
 // purpose (Q8_0 routed experts are not a D26 requirement; they keep the plain vec_dot path).
-// n <= 4 columns use the GEMV, n > 4 (PP) uses a dequantize-to-fp32 fallback; see the header.
+// Column dispatch: n <= 4 -> GEMV, 5..16 -> the per-column loop (bit-identical to the GEMV, which
+// is what keeps a speculative-decoding verification batch equal to n = 1 decode, #27/task 031),
+// n >= 17 -> the 4-column PP GEMM (also bit-identical to the GEMV; see the header).
 //
 // Only SNB-legal code: SSE2..SSE4.1 integer (128-bit), AVX1 float. No AVX2/FMA/F16C/AVX-512.
 //
@@ -38,6 +41,11 @@
 #include <cstring>
 
 #if defined(__AVX__) && !defined(__AVX2__)
+
+// The PP GEMM dispatch starts exactly one column above the batch-invariance bound (#27/task 031): a
+// speculative-decoding verification batch must give every token the bits n = 1 decode gives it.
+static_assert(SNB_Q8_0_PP_GEMM_MIN_COLS == GGML_CPU_BATCH_INVARIANT_N + 1,
+              "the PP GEMM must start above GGML_CPU_BATCH_INVARIANT_N");
 
 // A repacked tensor can also be reached through a view (a view has no `extra` of its own), so the
 // "is this ours" test has to follow view_src -- otherwise the plain path would read the R4 layout as
@@ -147,9 +155,10 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
         }
         const int64_t k     = op->src[0]->ne[0];
         const int64_t ncols = op->src[1]->ne[1];
-        // Activation pack (Q8_0_A4) for every column, plus one quantizer scratch per thread.
+        // Activation pack (Q8_0_A4) for every column, plus one quantizer scratch per thread and,
+        // for the PP GEMM (n > GGML_CPU_BATCH_INVARIANT_N), one row-tile scale scratch per thread.
         size = (size_t) ncols * snb_q8_0_act_col_stride(k) +
-               (size_t) n_threads * snb_q8_0_act_scratch_bytes(k);
+               (size_t) n_threads * snb_q8_0_thread_scratch_bytes(k, ncols);
         return true;
     }
 
@@ -232,7 +241,9 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
 
             uint8_t * act     = (uint8_t *) params->wdata;
             uint8_t * scratch = act + (size_t) ncols * act_stride +
-                                (size_t) ith * snb_q8_0_act_scratch_bytes(k);
+                                (size_t) ith * snb_q8_0_thread_scratch_bytes(k, ncols);
+            // the PP GEMM's row-tile scale scratch sits behind this thread's quantizer scratch
+            float * dscale = (float *) (scratch + snb_q8_0_act_scratch_bytes(k));
 
             for (int64_t c = ith; c < ncols; c += nth) {
                 snb_q8_0_pack_act(k, (const float *) ((const char *) x + c * nb11),
@@ -243,9 +254,18 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
             if (ncols <= 4) {
                 snb_q8_0_gemv(k, nrows, (int) ncols, w, act, act_stride, out, dst_col,
                               row_begin, row_end);
-            } else {
+            } else if (ncols < SNB_Q8_0_PP_GEMM_MIN_COLS || !snb_q8_0_gemm_enabled()) {
+                // 5..16 columns stay on the per-column path: a speculative-decoding verification
+                // batch must be bit-identical to n = 1 decode (#27/task 031, protocol item 6b). It is
+                // also the A/B switch (GGML_CPU_SNB_Q8_0_GEMM=0) for the PP GEMM on the target.
                 snb_q8_0_gemm_q8(k, nrows, ncols, w, act, act_stride, out, dst_col,
                                  row_begin, row_end);
+            } else {
+                // PP: 4 columns per pass, the ncols % 4 tail on the per-column path above - same
+                // int8 arithmetic and the same fp32 summation order, so every column of the GEMM
+                // output is bit-identical to what that path gives it.
+                snb_q8_0_gemm_r4(k, nrows, ncols, w, act, act_stride, out, dst_col,
+                                 row_begin, row_end, dscale);
             }
 
             ggml_barrier(params->threadpool);
