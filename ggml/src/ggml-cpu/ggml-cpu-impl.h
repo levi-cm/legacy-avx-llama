@@ -597,6 +597,117 @@ static inline const void * ggml_cpu_src_data(const struct ggml_compute_params * 
     return ggml_cpu_numa_repl_data(t, params->ith);
 }
 
+// Routed experts row-sharded by NUMA node (numa-repl.cpp, task 032). With `--numa replicate` (unless
+// GGML_NUMA_SHARD_EXPERTS=0 or GGML_NUMA_REPL_EXPERTS=1), MUL_MAT_ID weights (routed experts, plain or repacked layout) live in a
+// CPU_NUMA_SHARD buffer: node k holds rows R_k = [r0_k, r1_k) of every expert (ggml_cpu_numa_shard_rows),
+// and the threads of node k (ith % n == k, the pinning of set_numa_thread_affinity) compute exactly those
+// rows of every active expert. Storage inside the tensor is node-major: part k = rows R_k of expert 0, of
+// expert 1, ... (n_expert x |R_k| rows, the standard row layout inside), each part starts on a page
+// boundary (ggml_cpu_numa_shard_part_offset) and is mbind-ed to node k. Within one part, row r of expert a
+// is at part_k + (a * |R_k| + r - r0_k) * nb01, i.e. the kernels keep their usual `base + r * nb01` row
+// addressing with a per-node expert base (ggml_cpu_mmid_expert_data) and a node-aligned row split
+// (ggml_cpu_mmid_work_init). ggml_cpu_numa_shard_n is 0 when sharding is off (default).
+#define GGML_NUMA_SHARD_MAX_NODES 8
+#define GGML_NUMA_SHARD_ROW_ALIGN 64   // inner R_k boundaries: multiple of every kernel's row unit (R4: 4, tiled: 64)
+#define GGML_NUMA_SHARD_PART_ALIGN 4096 // node parts start on a page (mbind granularity)
+
+extern int ggml_cpu_numa_shard_n;
+bool ggml_cpu_numa_is_sharded(const struct ggml_tensor * t);
+
+// rows [*r0, *r1) of every expert (nrows rows each) that node k of n holds: contiguous, inner boundaries
+// aligned to GGML_NUMA_SHARD_ROW_ALIGN, the last node takes the remainder (a node may get no rows when
+// nrows < 64 n - correct, only unbalanced; real expert shapes have >= 1024 rows)
+static inline void ggml_cpu_numa_shard_rows(int64_t nrows, int n, int k, int64_t * r0, int64_t * r1) {
+    const int64_t a = GGML_NUMA_SHARD_ROW_ALIGN;
+    *r0 = k == 0 ? 0 : ((int64_t) k * nrows / n) / a * a;
+    *r1 = k == n - 1 ? nrows : ((int64_t) (k + 1) * nrows / n) / a * a;
+}
+
+// number of experts (dims 2 and 3 flattened) of a sharded weight
+static inline int64_t ggml_cpu_numa_shard_n_experts(const struct ggml_tensor * t) {
+    return t->ne[2] * t->ne[3];
+}
+
+// byte offset of node k's part from t->data; k == n gives the padded total (the allocation size)
+static inline size_t ggml_cpu_numa_shard_part_offset(const struct ggml_tensor * t, int n, int k) {
+    size_t off = 0;
+    for (int j = 0; j < k; ++j) {
+        int64_t r0, r1;
+        ggml_cpu_numa_shard_rows(t->ne[1], n, j, &r0, &r1);
+        const size_t part = (size_t) ggml_cpu_numa_shard_n_experts(t) * (size_t) (r1 - r0) * t->nb[1];
+        off += (part + GGML_NUMA_SHARD_PART_ALIGN - 1) / GGML_NUMA_SHARD_PART_ALIGN * GGML_NUMA_SHARD_PART_ALIGN;
+    }
+    return off;
+}
+
+// The MUL_MAT_ID work split hook (generic: every kernel that splits an expert's rows statically over the
+// threads uses it). A thread computes, for every active expert, the row units [u0[s], u1[s]) (units of
+// `unit` rows, unit | GGML_NUMA_SHARD_ROW_ALIGN) of each segment s < n_seg; node[s] is the node whose part
+// holds them (-1 = not sharded). Not sharded: one segment, units nunits * ith / nth .. (ith + 1) (the static
+// split the R4 / tiled kernels always used). Sharded, nth >= n: one segment, node ith % n's units split
+// among that node's threads. Sharded, nth < n: thread ith takes every node k with k % nth == ith whole.
+// In all cases every output element is computed by exactly one thread with the same kernel and summation
+// order (nothing is split along K), so the result is bit-identical to the non-sharded path.
+struct ggml_cpu_mmid_work {
+    int     n_seg;
+    int     node[GGML_NUMA_SHARD_MAX_NODES];
+    int64_t u0[GGML_NUMA_SHARD_MAX_NODES];
+    int64_t u1[GGML_NUMA_SHARD_MAX_NODES];
+};
+
+static inline void ggml_cpu_mmid_work_init(const struct ggml_compute_params * params, const struct ggml_tensor * src0,
+                                           int64_t unit, struct ggml_cpu_mmid_work * w) {
+    const int64_t ne01 = src0->ne[1];
+    const int     ith  = params->ith;
+    const int     nth  = params->nth;
+    const int     n    = ggml_cpu_numa_shard_n;
+    if (n > 0 && ggml_cpu_numa_is_sharded(src0)) {
+        w->n_seg = 0;
+        for (int k = ith % n; k < n; k += (nth >= n ? n : nth)) {
+            int64_t r0, r1;
+            ggml_cpu_numa_shard_rows(ne01, n, k, &r0, &r1);
+            const int64_t lo = r0 / unit;               // r0 is a multiple of unit
+            const int64_t hi = (r1 + unit - 1) / unit;  // r1 == ne01 or a multiple of unit
+            int64_t a = lo, b = hi;
+            if (nth >= n) {
+                const int j  = ith / n;                 // index among node k's threads
+                const int nk = (nth - k + n - 1) / n;   // threads of node k
+                a = lo + (hi - lo) * j / nk;
+                b = lo + (hi - lo) * (j + 1) / nk;
+            }
+            w->node[w->n_seg] = k;
+            w->u0[w->n_seg]   = a;
+            w->u1[w->n_seg]   = b;
+            w->n_seg++;
+            if (nth >= n) {
+                break;
+            }
+        }
+        return;
+    }
+    const int64_t nu = (ne01 + unit - 1) / unit;
+    w->n_seg   = 1;
+    w->node[0] = -1;
+    w->u0[0]   = nu * ith / nth;
+    w->u1[0]   = nu * (ith + 1) / nth;
+}
+
+// base pointer of expert a for the rows of segment node `node` (from ggml_cpu_mmid_work): row r of expert a
+// (r in that node's range) is at base + r * nb01. node < 0: the usual data + a * nb02 (via the replica of
+// the thread's node when src0 is a CPU_NUMA_REPL tensor)
+static inline const char * ggml_cpu_mmid_expert_data(const struct ggml_compute_params * params,
+                                                     const struct ggml_tensor * src0, int node, int64_t a) {
+    if (node < 0 || !ggml_cpu_numa_is_sharded(src0)) {
+        return (const char *) ggml_cpu_src_data(params, src0) + a * src0->nb[2];
+    }
+    int64_t r0, r1;
+    ggml_cpu_numa_shard_rows(src0->ne[1], ggml_cpu_numa_shard_n, node, &r0, &r1);
+    const char * part = (const char *) src0->data + ggml_cpu_numa_shard_part_offset(src0, ggml_cpu_numa_shard_n, node);
+    // part + (a * |R_k| - r0) * nb01; the offset is negative only for an expert-0 base that is never
+    // dereferenced below row r0
+    return part + (a * (r1 - r0) - r0) * (int64_t) src0->nb[1];
+}
+
 #ifdef __cplusplus
 }
 #endif
