@@ -13,10 +13,12 @@
 
 #include <cmath>
 #include <cstring>
+#include <atomic>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
 
 #include "repack.h"
+#include "vec.h"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
@@ -5219,6 +5221,160 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
                 [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
                 [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
         }
+    }
+
+    // Task 022: GLU(MUL_MAT_ID(w_gate, x, ids), MUL_MAT_ID(w_up, x, ids)) in one pass (SWIGLU / SWIGLU_CLAMP split form).
+    // The activation is packed once, one barrier publishes it, then every thread runs the same 4-row groups of the
+    // gate and the up weights (same kernel, same packed columns as the unfused MUL_MAT_IDs, so gate/up are bit-identical)
+    // into an L1 scratch tile and applies the GLU there: the F32 gate/up tensors are never written, the second pack,
+    // two node barriers and the GLU node disappear. Weights stay as two separate repacked tensors (no load-time merge):
+    // the kernel streams two weight pointers instead of one, which changes neither bytes nor the inner loop.
+    bool compute_forward_mmid_glu(const ggml_compute_params * params, const ggml_tensor * gate, const ggml_tensor * up,
+                                  ggml_tensor * glu) override {
+        if (params->use_ref || !mmid_glu_supported(gate, up, glu)) {
+            return false;
+        }
+
+        const ggml_tensor * wg   = gate->src[0];
+        const ggml_tensor * wu   = up->src[0];
+        const ggml_tensor * src1 = gate->src[1];
+        const ggml_tensor * ids  = gate->src[2];
+
+        const int64_t ne00    = wg->ne[0];
+        const int64_t ne01    = wg->ne[1];
+        const int64_t n_as    = wg->ne[2];
+        const int64_t ne11    = src1->ne[1];
+        const int64_t ne12    = src1->ne[2];
+        const int     n_ids   = ids->ne[0];
+        const size_t  ystride = ggml_mxfp4_r4_snb_act_stride(ne00);
+        const int64_t ncols   = ne11 * ne12;
+        const size_t  gstride = 4 * wg->nb[1];
+
+        // same work buffer layout and size as forward_mul_mat_id of either matmul (the plan sized wdata for them)
+        char *             ybuf   = align64(params->wdata);
+        int64_t *          counts = (int64_t *) (ybuf + GGML_PAD(ystride * ncols, 64));  // [n_as]
+        mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][ne12]
+        GGML_ASSERT((char *) (rows + n_as * ne12) <= (char *) params->wdata + params->wsize);
+
+        quantize_src1(params, src1, ybuf, ystride, ncols);
+
+        if (params->ith == 0) {
+            static std::atomic<bool> logged{ false };
+            if (!logged.exchange(true)) {
+                GGML_LOG_DEBUG("%s: fused %s + %s + %s (mxfp4_r4_snb)\n", __func__, wg->name, wu->name, ggml_glu_op_name(ggml_get_glu_op(glu)));
+            }
+            memset(counts, 0, n_as * sizeof(int64_t));
+            for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                for (int id = 0; id < n_ids; ++id) {
+                    const int32_t i02 =
+                        *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+
+                    GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
+
+                    if (i02 == -1) {
+                        // the unfused matmuls write 0 to gate and up, and both GLU variants map (0, 0) to 0
+                        memset((char *) glu->data + id * glu->nb[1] + iid1 * glu->nb[2], 0, glu->ne[0] * sizeof(float));
+                        continue;
+                    }
+                    rows[i02 * ne12 + counts[i02]] = { id, (int32_t) iid1 };
+                    counts[i02] += 1;
+                }
+            }
+        }
+
+        ggml_barrier(params->threadpool);
+
+        const int64_t ngroups = ne01 / 4;
+        const int64_t g0      = ngroups * params->ith / params->nth;
+        const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
+        const gemv_fn gemv    = select_gemv(params);
+
+        const bool  clamp = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP;
+        const float limit = clamp ? ggml_get_op_params_f32(glu, 3) : 0.0f;
+
+        // scratch tile: up to MMID_GLU_TILE groups x 4 columns of gate and up outputs (2 x 4 KiB, stays in L1)
+        alignas(64) float tg[4][4 * MMID_GLU_TILE];
+        alignas(64) float tu[4][4 * MMID_GLU_TILE];
+
+        // TG (<= 4 columns per expert): the whole range in MMID_GLU_TILE steps, gate and up tiles alternate.
+        // more columns: as in run(), row tiles that keep ~32 KiB of gate + ~32 KiB of up weights in L2 while the
+        // 4-column chunks pass over them
+        for (int64_t a = 0; a < n_as; ++a) {
+            const int64_t cne1 = counts[a];
+            if (cne1 == 0 || g0 >= g1) {
+                continue;
+            }
+            const mmid_row_mapping * rm = rows + a * ne12;
+            const char *             pg = (const char *) wg->data + a * wg->nb[2];
+            const char *             pu = (const char *) wu->data + a * wu->nb[2];
+            const int64_t gt = cne1 <= 4 ? MMID_GLU_TILE : MAX(1, MIN((int64_t) MMID_GLU_TILE, 32768 / (int64_t) gstride));
+
+            for (int64_t gb = g0; gb < g1; gb += gt) {
+                const int ng = (int) MIN(gt, g1 - gb);
+                for (int64_t c0 = 0; c0 < cne1; c0 += 4) {
+                    const int    nc = (int) MIN(4, cne1 - c0);
+                    const void * y[4];
+                    float *      sg[4];
+                    float *      su[4];
+                    for (int j = 0; j < nc; ++j) {
+                        const mmid_row_mapping & r = rm[c0 + j];
+                        y[j]  = ybuf + ((r.i1 % ne11) + r.i2 * ne11) * ystride;
+                        sg[j] = tg[j];
+                        su[j] = tu[j];
+                    }
+                    gemv((int) ne00, ng, pg + gb * gstride, gstride, nc, y, sg);
+                    gemv((int) ne00, ng, pu + gb * gstride, gstride, nc, y, su);
+                    for (int j = 0; j < nc; ++j) {
+                        const mmid_row_mapping & r = rm[c0 + j];
+                        float * d = (float *) ((char *) glu->data + r.i1 * glu->nb[1] + r.i2 * glu->nb[2]) + 4 * gb;
+                        // the same element-wise functions as the GLU op, so any row split gives the same bits
+                        if (clamp) {
+                            ggml_vec_swiglu_clamp_f32(4 * ng, d, tg[j], tu[j], limit);
+                        } else {
+                            ggml_vec_swiglu_f32(4 * ng, d, tg[j], tu[j]);
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    static constexpr int MMID_GLU_TILE = 64;  // groups of 4 rows per scratch tile
+
+    // shape/type checks for the fused path; anything else falls back to the three unfused nodes
+    static bool mmid_glu_supported(const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * glu) {
+        if (gate->op != GGML_OP_MUL_MAT_ID || up->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU) {
+            return false;
+        }
+        const ggml_glu_op gop = ggml_get_glu_op(glu);
+        if (gop != GGML_GLU_OP_SWIGLU && gop != GGML_GLU_OP_SWIGLU_CLAMP) {
+            return false;
+        }
+        if (glu->src[0] != gate || glu->src[1] != up) {
+            return false;
+        }
+        const ggml_tensor * wg = gate->src[0];
+        const ggml_tensor * wu = up->src[0];
+        // same activation and expert ids; no per-weight / per-input scales (src[3], src[4])
+        if (up->src[1] != gate->src[1] || up->src[2] != gate->src[2] || gate->src[3] || gate->src[4] || up->src[3] ||
+            up->src[4]) {
+            return false;
+        }
+        if (wg->type != GGML_TYPE_MXFP4 || wu->type != GGML_TYPE_MXFP4 || !ggml_are_same_shape(wg, wu) ||
+            wg->nb[1] != wu->nb[1] || wg->nb[2] != wu->nb[2] || wg->ne[1] % 4 != 0 || wg->ne[3] != 1) {
+            return false;
+        }
+        const ggml_tensor * src1 = gate->src[1];
+        if (src1->type != GGML_TYPE_F32 || src1->ne[3] != 1) {
+            return false;
+        }
+        if (gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(gate, up) || !ggml_are_same_shape(gate, glu) || glu->nb[0] != sizeof(float) ||
+            glu->ne[3] != 1) {
+            return false;
+        }
+        return true;
     }
 
     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
