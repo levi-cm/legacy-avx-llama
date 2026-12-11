@@ -6,7 +6,7 @@ Task `docs/tasks/043-q8_0-pp-gemm.md` (M3). Code: `ggml/src/ggml-cpu/arch/x86/sn
 (`docs/research/kernel-q8_0-tg.md`) with an **unchanged activation pack** and **no weight layout
 change** (bytes rule 6a).
 
-Marks: **[verified]** = read/built/tested here, **[uops]** = uiCA 6ebeeab `-arch SNB` and
+Marks: **[verified]** = historical checks on the original task branch, **[uops]** = uiCA 6ebeeab `-arch SNB` and
 llvm-mca-style port data from the uops.info SNB table, on loop bodies compiled with
 `zig cc -target x86_64-linux-gnu -march=sandybridge -O2` (clang 22) and run on the Athlon,
 **[model]** = arithmetic from `docs/research/target-hardware.md`.
@@ -14,7 +14,7 @@ llvm-mca-style port data from the uops.info SNB table, on loop bodies compiled w
 **Headline.** 68.50 cycles per 512 MAC = **7.47 MAC/cycle** in uiCA (17.13 cycles per 128 weight-uses),
 against 26.57 (4.82 MAC/cycle) for #32's per-column loop and 31.00 (4.13 MAC/cycle) for llamafile's
 tinyBLAS Q8_0 GEMM measured the same way: **1.55x and 1.81x**. The result is *bit-identical* to the
-GEMV, so the n > 16 dispatch costs nothing in numerics. It does **not** reach the spec's 8 MAC/cycle:
+GEMV, so the n > 16 dispatch costs nothing in numerics. This historical Clang result is below the spec's 8 MAC/cycle:
 that number is exactly the int8-MAC ceiling (16 p0 uops per 128 MAC), and the exact per-block fp32
 weight scale costs one more p0 uop per 128 MAC (§3). Getting past it needs a lossy activation
 quantizer or extra weight bytes, both out of scope here (§8).
@@ -46,7 +46,7 @@ for each block b of the k range:
         acc[cp] += fi * (dx * [dy[2cp] | dy[2cp+1]])         // 2 x vmulps for 2 columns
 ```
 
-* The weight stream is walked **once** per column chunk (not ncols/4 times), and `pabsb`/the weight
+* The weight stream is walked **once** per four-column chunk, and `pabsb`/the weight
   loads are paid per 4 columns instead of per column.
 * Two columns share a 256-bit accumulator, so the float epilogue costs half a `vmulps` per column:
   lanes 0-3 are column 2cp, lanes 4-7 column 2cp+1 — the same trick as the MXFP4 PP GEMM (#30 §2).
@@ -140,8 +140,7 @@ the 512-MAC iteration, i.e. 7.47.
 | >= 17 | 4-column GEMM; the `ncols % 4` tail on the per-column loop |
 
 `GGML_CPU_SNB_Q8_0_GEMM=0` forces the per-column loop for A/B on the target; the work buffer grows by
-one per-thread scale scratch of `tile_groups x nb x 32 B` (at most 32 KB/thread, 4 KB at k = 512,
-20 KB at k = 5120) only when the GEMM will run.
+one per-thread scale scratch of `tile_groups x nb x 32 B` (up to 32 KB/thread for typical k; at k = 5120, 30 KB) for n > 16.
 
 ## 6. Numerics [verified]
 
@@ -186,3 +185,12 @@ one per-thread scale scratch of `tile_groups x nb x 32 B` (at most 32 KB/thread,
   shuffle-free. A leaner PP activation layout (compact 4-byte chunks + `vpshufd`) would cut the
   activation traffic 4x; measured cost: +8 p15 uops per 128 MAC, i.e. no p0 change. Follow-up.
 * 2 threads per core (HT) was not modelled: the kernel is p0-bound, so HT can only hide latency.
+
+## 9. Integration on main
+
+The v2 branch preserves `ggml_cpu_src_data(params, src0)` for both GEMV and GEMM,
+including packed NUMA replicas. The main gate already includes `test-q8-0-tg-snb`,
+so its newer target list is retained. The scale tile is now indexed in complete row groups
+(instead of allocating four scratch entries and converting the same scales four times per group).
+The NUMA repack test adds n=19 with partial rows and a column tail. The measurements in sections
+3?7 are historical Clang results from the original branch; current-head evidence belongs in the PR.
