@@ -5,6 +5,14 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **076 merged (#62)**, supersedes #57 (055, closed): one NUMA placement policy under `--numa replicate` — **KV caches
+  replicated per node** (`CPU_NUMA_KV`, all cache classes incl. DSA indexer / DSV4 SWA + compressed + indexer + compressor state;
+  writes fan out; `GGML_NUMA_REPL_KV=0` off), **Engram/PLE table row-split** (`CPU_NUMA_ROWS`, rows fetched on their node; required:
+  one node would need 283 GB), everything else as #53; the plan charges both (`engram-rows=`, `kv=` in the dry run); memory report
+  counts replicas per node. Fixed on the way: a q8_0 Engram table landed in `CPU_SNB_Q8_0` instead of the row split; #53's KV
+  estimate was low for DSV4 (229 vs 337 KB on tiny) → exact KV bytes measured and re-checked before allocation. Logits byte-identical
+  NUMA off vs 2/4 fake nodes (18 comparisons); 4-node Linux guest `numa_maps` shows KV copies + table ranges bound per node.
+  Plan @128K: DSV4.1 131.1 / GLM-5.3 118.4 of 243.2 GB per node. Gate on #62 + main PASS + `numa-load-check.sh` PASS.
 - 2026-12-11 · **071 merged (#60)**: gate test `numa-spec-invariance` — speculative verify batches n = 1..16 bit-identical to n = 1 on 2 and
   4 fake NUMA nodes for every SNB R4 format (MXFP4, Q8_0, Q4_K, Q4_0, IQ4_NL, IQ4_XS, Q6_K; mixed fixture generated in the gate), plus
   a real 2-node SandyBridge QEMU run. Gate on #60 + main (incl. #58) PASS.
@@ -402,11 +410,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 049 prefix-cache | pi | #38 | **merged** |
 | 050 dsv41-drift (Opus) | claude | #43 | **merged** (not a bug) |
 | 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
-| 055 kv-placement (Opus) | claude | #57 | done; conflicts with #53 → task 076 reconciles |
-| 076 numa-plan-kv-engram (Opus) | claude | – | running |
+| 055 kv-placement (Opus) | claude | #57 | closed, landed via #62 |
+| 076 numa-plan-kv-engram (Opus) | claude | #62 | **merged** |
 | 077 graph-reference-review (Opus) | claude | – | running (retry after start failure) |
 | 078 server-lan-review (Opus) | claude | – | running (retry after start failure) |
-| 056 numa-review (Opus) | – | – | starting |
+| 056 numa-review (Opus) | claude | #63 | gating (orchestrator merged main incl. #62) |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
 | 060 r4-numa-opt-in (Sol) | codex | #49 | **merged** |
