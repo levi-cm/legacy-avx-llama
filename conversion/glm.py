@@ -382,6 +382,15 @@ class GlmMoeDsaModel(DeepseekV2Model):
             indexer_types = [t == "full" for t in indexer_types]
             self.gguf_writer.add_indexer_types(indexer_types)
 
+        # MLA latent-norm eps (q_a_layernorm / kv_a_layernorm). GLM-5.x config.json has no field for it (rms_norm_eps
+        # is only passed to the layer / final norms); the publisher's modeling code builds both latent norms with the
+        # GlmMoeDsaRMSNorm default eps 1e-6, which the loader assumes when the key is absent. Write the key only if a
+        # config carries a dedicated field (Raon-1 mini's name, or a generic one); never derive it from rms_norm_eps.
+        for key in ("mla_latent_norm_eps", "latent_norm_eps"):
+            if (latent_eps := self.hparams.get(key)) is not None:
+                self.gguf_writer.add_latent_norm_rms_eps(latent_eps)
+                break
+
 
 @ModelBase.register("SolarOpenForCausalLM")
 @ModelBase.example("upstage/Solar-Open-100B")
