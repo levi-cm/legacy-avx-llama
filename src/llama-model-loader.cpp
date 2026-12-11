@@ -1017,7 +1017,8 @@ void llama_model_loader::validate_engram_table(const std::string & name) const {
                 __func__, name.c_str(), ggml_type_name(t->type), nbytes, ggml_nrows(t), t->ne[0], w->size));
     }
 
-    if (ggml_get_type_traits(t->type)->to_float == nullptr) {
+    // F32 needs no conversion (its type traits have no to_float); every other type must dequantize for the row gather
+    if (t->type != GGML_TYPE_F32 && ggml_get_type_traits(t->type)->to_float == nullptr) {
         throw std::runtime_error(format("%s: tensor '%s' has type %s, which cannot be dequantized for the row gather",
                 __func__, name.c_str(), ggml_type_name(t->type)));
     }
