@@ -587,15 +587,36 @@ extern int ggml_cpu_numa_repl_n;
 void         ggml_cpu_numa_repl_init(int n_real_nodes);
 bool         ggml_cpu_numa_repl_is_fake(void);
 const void * ggml_cpu_numa_repl_data(const struct ggml_tensor * t, int ith);
+// task 056: sysfs id of engine node k (ggml-cpu.c; nodes outside the process affinity are dropped, so
+// k == id only on an unrestricted box), and the placement self-check (numa-repl.cpp): samples the pages of
+// every region mbind-ed since the last call and prints one "NUMA-CHECK" line; no-op when nothing is new
+int  ggml_cpu_numa_node_id(int k);
+void ggml_cpu_numa_placement_check(void);
 
 // data pointer a compute thread should read a weight (src0) from: its node's replica when the
-// tensor lives in a CPU_NUMA_REPL buffer, else t->data. Replicas are byte-identical.
+// tensor lives in a CPU_NUMA_REPL buffer (or a CPU_NUMA_KV buffer, task 055), else t->data. Replicas are
+// byte-identical.
 static inline const void * ggml_cpu_src_data(const struct ggml_compute_params * params, const struct ggml_tensor * t) {
     if (ggml_cpu_numa_repl_n == 0) {
         return t->data;
     }
     return ggml_cpu_numa_repl_data(t, params->ith);
 }
+
+// KV cache / memory replicas (numa-repl.cpp, task 055). With `--numa replicate` (unless GGML_NUMA_REPL_KV=0)
+// llama allocates its KV caches (and the DSV4 compressor state) in a CPU_NUMA_KV buffer: one byte-identical
+// replica per node like CPU_NUMA_REPL, but written by the graph. Reads go through ggml_cpu_src_data (node
+// replica); writes must reach every replica:
+//  - SET_ROWS (the KV write) writes each row to all replicas itself (ggml_cpu_numa_repl_ptrs);
+//  - any other op whose dst lives in a replica buffer (K-shift rope, cpy into a cache view, ...) is mirrored
+//    from replica 0 after it ran (ggml_cpu_numa_repl_after_node: one extra barrier, only for those nodes).
+// Returns the number of replicas of t's buffer and the address of t->data in replica k (ptrs[k], k < n), or 0
+// when t is not in a replica buffer.
+int  ggml_cpu_numa_repl_ptrs(const struct ggml_tensor * t, char ** ptrs);
+// true if t (or the tensor it views) lives in a CPU_NUMA_REPL / CPU_NUMA_KV buffer
+bool ggml_cpu_numa_is_replicated(const struct ggml_tensor * t);
+// called by every thread after a graph node (or fused group) ran, only when ggml_cpu_numa_repl_n > 0
+void ggml_cpu_numa_repl_after_node(const struct ggml_compute_params * params, const struct ggml_tensor * node);
 
 // Routed experts row-sharded by NUMA node (numa-repl.cpp, task 032). With `--numa replicate` (unless
 // GGML_NUMA_SHARD_EXPERTS=0 or GGML_NUMA_REPL_EXPERTS=1), MUL_MAT_ID weights (routed experts, plain or repacked layout) live in a
@@ -706,6 +727,87 @@ static inline const char * ggml_cpu_mmid_expert_data(const struct ggml_compute_p
     // part + (a * |R_k| - r0) * nb01; the offset is negative only for an expert-0 base that is never
     // dereferenced below row r0
     return part + (a * (r1 - r0) - r0) * (int64_t) src0->nb[1];
+}
+
+// Single-copy tables row-sharded by node (numa-repl.cpp, task 055): GET_ROWS-only weights too large to
+// replicate (> GGML_NUMA_REPL_MAX_MIB, i.e. the DSV4.1 Engram table) live in a CPU_NUMA_ROWS buffer. The layout
+// is the standard one (row r at data + r * nb01); node k holds the contiguous rows [r0_k, r1_k)
+// (ggml_cpu_numa_rows_part, page-aligned byte boundaries) and that byte range is mbind-ed to node k. GET_ROWS
+// splits its indices by the node that holds the row (ggml_cpu_rows_work): the threads of node k fetch exactly
+// the rows of node k. Any other op may read the tensor (standard layout). ggml_cpu_numa_rows_n is 0 when off.
+extern int ggml_cpu_numa_rows_n;
+bool ggml_cpu_numa_is_rows(const struct ggml_tensor * t);
+// test hook (ggml_backend_cpu_numa_rows_set_trace): when set, GET_ROWS on a CPU_NUMA_ROWS tensor reports
+// every (thread, row) it fetched, so a test can check each row was read by a thread of the node that holds it
+typedef void (*ggml_cpu_numa_rows_trace_t)(int ith, int64_t row);
+extern ggml_cpu_numa_rows_trace_t ggml_cpu_numa_rows_trace;
+
+// rows [*r0, *r1) of node k of n for a tensor with nrows rows of row_bytes each: contiguous, inner boundaries
+// rounded down to a multiple of the smallest row count whose bytes are a whole number of pages
+static inline void ggml_cpu_numa_rows_part(int64_t nrows, size_t row_bytes, int n, int k, int64_t * r0, int64_t * r1) {
+    size_t a = GGML_NUMA_SHARD_PART_ALIGN, b = row_bytes;
+    while (b != 0) { // gcd(page, row_bytes)
+        const size_t t = a % b;
+        a = b;
+        b = t;
+    }
+    const int64_t align = (int64_t) (GGML_NUMA_SHARD_PART_ALIGN / a);
+    *r0 = k == 0 ? 0 : MIN(nrows, ((int64_t) k * nrows / n) / align * align);
+    *r1 = k == n - 1 ? nrows : MIN(nrows, ((int64_t) (k + 1) * nrows / n) / align * align);
+}
+
+// GET_ROWS work split on a CPU_NUMA_ROWS src0: every thread walks all indices in the same order and takes the
+// ones whose row lies on one of its nodes (nth >= n: node ith % n, then every nk-th such index among the nk
+// threads of that node; nth < n: the nodes k with k % nth == ith, all of them). Each output row is still
+// produced by exactly one thread with the same conversion, so the result is bit-identical to the plain split.
+struct ggml_cpu_rows_work {
+    int     n;                                  // nodes
+    int     mask;                               // nodes of this thread (bit k)
+    int     rank, n_rank;                       // index among / number of threads sharing the node
+    int64_t cnt;                                // matching indices seen so far
+    int64_t r1[GGML_NUMA_SHARD_MAX_NODES];      // end row of node k
+};
+
+static inline int ggml_cpu_rows_work_init(const struct ggml_compute_params * params, const struct ggml_tensor * src0,
+                                          struct ggml_cpu_rows_work * w) {
+    const int n = ggml_cpu_numa_rows_n;
+    if (n <= 0 || !ggml_cpu_numa_is_rows(src0)) {
+        return 0;
+    }
+    const int ith = params->ith;
+    const int nth = params->nth;
+    w->n    = n;
+    w->mask = 0;
+    w->cnt  = 0;
+    for (int k = 0; k < n; ++k) {
+        int64_t r0;
+        ggml_cpu_numa_rows_part(src0->ne[1], src0->nb[1], n, k, &r0, &w->r1[k]);
+    }
+    if (nth >= n) {
+        const int k = ith % n;
+        w->mask   = 1 << k;
+        w->rank   = ith / n;
+        w->n_rank = (nth - k + n - 1) / n;
+    } else {
+        for (int k = ith; k < n; k += nth) {
+            w->mask |= 1 << k;
+        }
+        w->rank   = 0;
+        w->n_rank = 1;
+    }
+    return 1;
+}
+
+// should this thread fetch row `row` (the next index in the common order)?
+static inline int ggml_cpu_rows_take(struct ggml_cpu_rows_work * w, int64_t row) {
+    int k = 0;
+    while (k < w->n - 1 && row >= w->r1[k]) {
+        k++;
+    }
+    if (((w->mask >> k) & 1) == 0) {
+        return 0;
+    }
+    return (int) (w->cnt++ % w->n_rank) == w->rank;
 }
 
 #ifdef __cplusplus

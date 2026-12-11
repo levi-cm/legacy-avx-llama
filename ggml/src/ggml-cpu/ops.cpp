@@ -5519,6 +5519,43 @@ void ggml_compute_forward_cont(
 
 // ggml_compute_forward_get_rows
 
+// task 055: the row loop of the get_rows kernels. Default: indices [ir0, ir1) per thread. src0 in a
+// CPU_NUMA_ROWS buffer (row-sharded table): every thread walks all indices and fetches the rows that lie on its
+// node (ggml_cpu_rows_work), so each row is read from local memory. f(i10, i11, i12, i01) copies one row.
+template <typename F>
+static void ggml_get_rows_loop(const ggml_compute_params * params, const ggml_tensor * src0, const ggml_tensor * src1, F && f) {
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t nr   = ggml_nelements(src1);
+    const int64_t ne01 = src0->ne[1];
+
+    ggml_cpu_rows_work w;
+    const bool by_node = ggml_cpu_numa_rows_n > 0 && ggml_cpu_rows_work_init(params, src0, &w);
+
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = by_node ? 0  : dr*params->ith;
+    const int64_t ir1 = by_node ? nr : MIN(ir0 + dr, nr);
+
+    for (int64_t i = ir0; i < ir1; ++i) {
+        const int64_t i12 = i/(ne11*ne10);
+        const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+        const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*src1->nb[0] + i11*src1->nb[1] + i12*src1->nb[2]);
+
+        GGML_ASSERT(i01 >= 0 && i01 < ne01);
+
+        if (by_node) {
+            if (!ggml_cpu_rows_take(&w, i01)) {
+                continue;
+            }
+            if (ggml_cpu_numa_rows_trace) {
+                ggml_cpu_numa_rows_trace(params->ith, i01);
+            }
+        }
+        f(i10, i11, i12, i01);
+    }
+}
+
 static void ggml_compute_forward_get_rows_q(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -5539,28 +5576,13 @@ static void ggml_compute_forward_get_rows_q(
     assert(nb00 == ggml_type_size(type));
     assert(ggml_nrows(dst) == nr);
 
-    const int ith = params->ith;
-    const int nth = params->nth;
+    GGML_UNUSED(nr);
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
-
-    for (int64_t i = ir0; i < ir1; ++i) {
-        const int64_t i12 = i/(ne11*ne10);
-        const int64_t i11 = (i - i12*ne11*ne10)/ne10;
-        const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
-        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
-
-        GGML_ASSERT(i01 >= 0 && i01 < ne01);
-
+    ggml_get_rows_loop(params, src0, src1, [&](int64_t i10, int64_t i11, int64_t i12, int64_t i01) {
         dequantize_row_q(
                 (const void *) ((const char *) ggml_cpu_src_data(params, src0) + i01*nb01 + i11*nb02 + i12*nb03),
                      (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
-    }
+    });
 }
 
 static void ggml_compute_forward_get_rows_f16(
@@ -5580,28 +5602,13 @@ static void ggml_compute_forward_get_rows_f16(
     assert(nb00 == sizeof(ggml_fp16_t));
     assert(ggml_nrows(dst) == nr);
 
-    const int ith = params->ith;
-    const int nth = params->nth;
+    GGML_UNUSED(nr);
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
-
-    for (int64_t i = ir0; i < ir1; ++i) {
-        const int64_t i12 = i/(ne11*ne10);
-        const int64_t i11 = (i - i12*ne11*ne10)/ne10;
-        const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
-        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
-
-        GGML_ASSERT(i01 >= 0 && i01 < ne01);
-
+    ggml_get_rows_loop(params, src0, src1, [&](int64_t i10, int64_t i11, int64_t i12, int64_t i01) {
         ggml_cpu_fp16_to_fp32(
             (const ggml_fp16_t*) ((const char *) ggml_cpu_src_data(params, src0) + i01*nb01 + i11*nb02 + i12*nb03),
                        (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
-    }
+    });
 }
 
 static void ggml_compute_forward_get_rows_bf16(
@@ -5621,28 +5628,13 @@ static void ggml_compute_forward_get_rows_bf16(
     assert(nb00 == sizeof(ggml_bf16_t));
     assert(ggml_nrows(dst) == nr);
 
-    const int ith = params->ith;
-    const int nth = params->nth;
+    GGML_UNUSED(nr);
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
-
-    for (int64_t i = ir0; i < ir1; ++i) {
-        const int64_t i12 = i/(ne11*ne10);
-        const int64_t i11 = (i - i12*ne11*ne10)/ne10;
-        const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
-        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
-
-        GGML_ASSERT(i01 >= 0 && i01 < ne01);
-
+    ggml_get_rows_loop(params, src0, src1, [&](int64_t i10, int64_t i11, int64_t i12, int64_t i01) {
         ggml_cpu_bf16_to_fp32(
             (const ggml_bf16_t *) ((const char *) ggml_cpu_src_data(params, src0) + i01*nb01 + i11*nb02 + i12*nb03),
                         (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
-    }
+    });
 }
 
 static void ggml_compute_forward_get_rows_f32(
@@ -5662,28 +5654,13 @@ static void ggml_compute_forward_get_rows_f32(
     assert(nb00 == sizeof(float));
     assert(ggml_nrows(dst) == nr);
 
-    const int ith = params->ith;
-    const int nth = params->nth;
+    GGML_UNUSED(nr);
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
-
-    for (int64_t i = ir0; i < ir1; ++i) {
-        const int64_t i12 = i/(ne11*ne10);
-        const int64_t i11 = (i - i12*ne11*ne10)/ne10;
-        const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
-        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
-
-        GGML_ASSERT(i01 >= 0 && i01 < ne01);
-
+    ggml_get_rows_loop(params, src0, src1, [&](int64_t i10, int64_t i11, int64_t i12, int64_t i01) {
         ggml_vec_cpy_f32(nc,
                 (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3),
                 (const float *) ((const char *) ggml_cpu_src_data(params, src0) + i01*nb01 + i11*nb02 + i12*nb03));
-    }
+    });
 }
 
 void ggml_compute_forward_get_rows(
@@ -5796,6 +5773,12 @@ static void ggml_compute_forward_set_rows_impl(
 
     ggml_from_float_t const from_float = ggml_get_type_traits_cpu(dst->type)->from_float;
 
+    // task 055: a KV cache in a CPU_NUMA_KV buffer has one replica per node; every written row goes to all of
+    // them (converted once into replica 0, then copied: the replicas stay byte-identical)
+    char * repl[GGML_NUMA_SHARD_MAX_NODES];
+    const int n_repl = ggml_cpu_numa_repl_n > 0 ? ggml_cpu_numa_repl_ptrs(dst, repl) : 0;
+    const size_t drs = ggml_row_size(dst->type, nc);
+
     for (int64_t i03 = 0; i03 < ne03; ++i03) {
         for (int64_t i02 = 0; i02 < ne02; ++i02) {
             for (int64_t i = ir0; i < ir1; ++i) {
@@ -5806,6 +5789,7 @@ static void ggml_compute_forward_set_rows_impl(
                 const int64_t i1 = *(idx_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
                 GGML_ASSERT(i1 >= 0 && i1 < ne1);
+
 
                 if constexpr (std::is_same_v<src_t, float>) {
                     from_float(
@@ -5841,6 +5825,12 @@ static void ggml_compute_forward_set_rows_impl(
                     }
                 } else {
                     GGML_ABORT("src0->type = %d (%s) not supported", src0->type, ggml_type_name(src0->type));
+                }
+
+                // dst->data is replica 0: copy the finished row to the other replicas
+                for (int r = 1; r < n_repl; ++r) {
+                    const size_t off = i1*nb1 + i02*nb2 + i03*nb3;
+                    memcpy(repl[r] + off, repl[0] + off, drs);
                 }
             }
         }
@@ -9263,6 +9253,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
+    // task 055: K/V of a CPU_NUMA_KV cache are read from the thread's node replica (t->data otherwise)
+    const char * k_src = (const char *) ggml_cpu_src_data(params, k);
+    const char * v_src = (const char *) ggml_cpu_src_data(params, v);
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
@@ -9415,7 +9408,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
             float s; // KQ value
 
-            const char * k_data = (const char *) k->data + (ik1*nbk1 + ik2*nbk2 + ik3*nbk3);
+            const char * k_data = k_src + (ik1*nbk1 + ik2*nbk2 + ik3*nbk3);
             kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
 
             s = s*scale; // scale KQ value
@@ -9431,7 +9424,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             float ms = 1.0f; // upon new higher max val, scale VKQ and KQ sum with this value
             float vs = 1.0f; // post-softmax KQ value, expf(s - M)
 
-            const char * v_data = ((const char *) v->data + (ik1*nbv1 + iv2*nbv2 + iv3*nbv3));
+            const char * v_data = (v_src + (ik1*nbv1 + iv2*nbv2 + iv3*nbv3));
 
             if (s > M) {
                 // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
@@ -9545,6 +9538,9 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
+    // task 055: K/V of a CPU_NUMA_KV cache are read from the thread's node replica (t->data otherwise)
+    const char * k_src = (const char *) ggml_cpu_src_data(params, k);
+    const char * v_src = (const char *) ggml_cpu_src_data(params, v);
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
@@ -9748,8 +9744,8 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
                 continue;
             }
 
-            const char * k_data = (const char *) k->data + (ik1*nbk1 + ik2*nbk2 + ik3*nbk3);
-            const char * v_data = (const char *) v->data + (ik1*nbv1 + iv2*nbv2 + iv3*nbv3);
+            const char * k_data = k_src + (ik1*nbk1 + ik2*nbk2 + ik3*nbk3);
+            const char * v_data = v_src + (ik1*nbv1 + iv2*nbv2 + iv3*nbv3);
 
             ggml_fa_q8_0_row_scales((const block_q8_0 *) k_data, nb_k, dk);
             ggml_fa_q8_0_row_scales((const block_q8_0 *) v_data, nb_v, dv);
@@ -9872,6 +9868,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
+    // task 055: K/V of a CPU_NUMA_KV cache are read from the thread's node replica (t->data otherwise)
+    const char * k_src = (const char *) ggml_cpu_src_data(params, k);
+    const char * v_src = (const char *) ggml_cpu_src_data(params, v);
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
@@ -10055,7 +10054,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
             for (int tk = 0; tk < kv_tile; tk++) {
-                const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                const char * k_data = k_src + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                 if (kv_type == GGML_TYPE_F16) {
                     const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
                     for (int64_t dk = 0; dk < DK; dk++) {
@@ -10120,7 +10119,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             // V accumulation: VKQ32 += softmax(KQ) * V
             // Pack V tile to contiguous F32, zero-padded
             for (int tk = 0; tk < kv_tile; tk++) {
-                const char * v_data = (const char *)v->data + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
+                const char * v_data = v_src + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
                 if (kv_type == GGML_TYPE_F16) {
                     ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)v_data, V32 + tk * DV, DV);
                 } else {
@@ -10422,9 +10421,9 @@ static bool ggml_compute_forward_flash_attn_ext_pf_snb(
         u.nh     = nh;
         u.dk     = DK;
         u.dv     = DV;
-        u.k      = (const char *) k->data + ik2*nbk2 + ik3*nbk3;
+        u.k      = (const char *) ggml_cpu_src_data(params, k) + ik2*nbk2 + ik3*nbk3;
         u.k_rs   = nbk1;
-        u.v      = (const char *) v->data + ik2*nbv2 + ik3*nbv3;
+        u.v      = (const char *) ggml_cpu_src_data(params, v) + ik2*nbv2 + ik3*nbv3;
         u.v_rs   = nbv1;
         u.v_is_k = v_is_k;
         u.mask   = (const uint16_t *) ((const char *) mask->data + iq1*mask->nb[1] + (iq3 % mask->ne[3])*mask->nb[3]);
@@ -14706,6 +14705,162 @@ static inline const float * ggml_indexer_tile_row(const char * k_row, float * ds
     return ggml_indexer_row_to_f32(k_row, dst, n, type);
 }
 
+// Decode-only full tiles. Six rows x two heads use all 16 YMM registers
+// (12 accumulators, 2 queries, 1 K vector, 1 product). Aligned scratch/query
+// avoids GCC's Sandy Bridge split unaligned loads; the 4-row path handles tails.
+// Each accumulator still receives exactly the old sequence of 8-lane products.
+#define GGML_INDEXER_TG_ROWS 6
+
+template <int N>
+static inline void ggml_indexer_dots6(
+        const float * k, const float * q0, const float * q1,
+        const float w0, const float w1, __m128 & score, __m128 & score45) {
+    __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+    __m256 a4 = _mm256_setzero_ps(), b4 = _mm256_setzero_ps();
+    __m256 a5 = _mm256_setzero_ps(), b5 = _mm256_setzero_ps();
+
+    for (int j = 0; j < N; j += 8) {
+        const __m256 qv0 = _mm256_load_ps(q0 + j);
+        const __m256 qv1 = _mm256_load_ps(q1 + j);
+        const __m256 kv0 = _mm256_load_ps(k + 0*N + j);
+        a0 = _mm256_add_ps(_mm256_mul_ps(qv0, kv0), a0);
+        b0 = _mm256_add_ps(_mm256_mul_ps(qv1, kv0), b0);
+        const __m256 kv1 = _mm256_load_ps(k + 1*N + j);
+        a1 = _mm256_add_ps(_mm256_mul_ps(qv0, kv1), a1);
+        b1 = _mm256_add_ps(_mm256_mul_ps(qv1, kv1), b1);
+        const __m256 kv2 = _mm256_load_ps(k + 2*N + j);
+        a2 = _mm256_add_ps(_mm256_mul_ps(qv0, kv2), a2);
+        b2 = _mm256_add_ps(_mm256_mul_ps(qv1, kv2), b2);
+        const __m256 kv3 = _mm256_load_ps(k + 3*N + j);
+        a3 = _mm256_add_ps(_mm256_mul_ps(qv0, kv3), a3);
+        b3 = _mm256_add_ps(_mm256_mul_ps(qv1, kv3), b3);
+        const __m256 kv4 = _mm256_load_ps(k + 4*N + j);
+        a4 = _mm256_add_ps(_mm256_mul_ps(qv0, kv4), a4);
+        b4 = _mm256_add_ps(_mm256_mul_ps(qv1, kv4), b4);
+        const __m256 kv5 = _mm256_load_ps(k + 5*N + j);
+        a5 = _mm256_add_ps(_mm256_mul_ps(qv0, kv5), a5);
+        b5 = _mm256_add_ps(_mm256_mul_ps(qv1, kv5), b5);
+    }
+
+    const __m128 zero = _mm_setzero_ps();
+    score = _mm_add_ps(score, _mm_mul_ps(_mm_max_ps(ggml_indexer_reduce4(a0, a1, a2, a3), zero), _mm_set1_ps(w0)));
+    score = _mm_add_ps(score, _mm_mul_ps(_mm_max_ps(ggml_indexer_reduce4(b0, b1, b2, b3), zero), _mm_set1_ps(w1)));
+
+    // Pack rows 4/5 of both heads into one reduction, then add head 0 followed
+    // by head 1, just as for rows 0..3. Only the low two score45 lanes are used.
+    const __m128 dots45 = ggml_indexer_reduce4(a4, a5, b4, b5);
+    const __m128 weighted45 = _mm_mul_ps(_mm_max_ps(dots45, zero), _mm_setr_ps(w0, w0, w1, w1));
+    score45 = _mm_add_ps(score45, weighted45);
+    score45 = _mm_add_ps(score45, _mm_movehl_ps(weighted45, weighted45));
+}
+
+// Same bit operations as the original F16 converter, but do the high and low
+// halves of all 8 results in 16-bit lanes at once. In particular, keep the
+// original sign-before-subnormal-fixup order for bit identity with the fused
+// path (do not substitute a different F16 conversion here).
+static inline __m256 ggml_indexer_tg_f16x8(const __m128i h) {
+    const __m128i mag = _mm_and_si128(h, _mm_set1_epi16(0x7fff));
+    const __m128i lo = _mm_slli_epi16(mag, 13);
+    const __m128i is_inf = _mm_cmpgt_epi16(mag, _mm_set1_epi16(0x7bff));
+    const __m128i is_sub = _mm_cmpgt_epi16(_mm_set1_epi16(0x0400), mag);
+    // (mag << 13) + (112 << 23), then add another (112 << 23)
+    // for exp==31. Only the high 16 bits are affected by those adds.
+    __m128i hi = _mm_add_epi16(_mm_srli_epi16(mag, 3), _mm_set1_epi16(0x3800));
+    hi = _mm_or_si128(hi, _mm_and_si128(is_inf, _mm_set1_epi16(0x3800)));
+    hi = _mm_or_si128(hi, _mm_and_si128(h, _mm_set1_epi16((short) 0x8000)));
+    const __m256 fn = _mm256_set_m128(_mm_castsi128_ps(_mm_unpackhi_epi16(lo, hi)),
+                                      _mm_castsi128_ps(_mm_unpacklo_epi16(lo, hi)));
+    const __m256 sub = _mm256_set_m128(_mm_castsi128_ps(_mm_unpackhi_epi16(is_sub, is_sub)),
+                                       _mm_castsi128_ps(_mm_unpacklo_epi16(is_sub, is_sub)));
+    const __m256 fs = _mm256_sub_ps(_mm256_add_ps(fn, fn), _mm256_set1_ps(0x1p-14f));
+    return _mm256_blendv_ps(fn, fs, sub);
+}
+
+template <int N>
+static inline void ggml_indexer_tg_convert(const char * k, float * dst, ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F16:
+            for (int j = 0; j < N; j += 8) {
+                _mm256_store_ps(dst + j, ggml_indexer_tg_f16x8(_mm_loadu_si128((const __m128i *) (k + j*sizeof(ggml_fp16_t)))));
+            }
+            break;
+        case GGML_TYPE_BF16:
+            for (int j = 0; j < N; j += 8) {
+                _mm256_store_ps(dst + j, ggml_indexer_bf16x8_to_f32(_mm_loadu_si128((const __m128i *) (k + j*sizeof(ggml_bf16_t)))));
+            }
+            break;
+        case GGML_TYPE_Q8_0:
+            {
+                static_assert(N % QK8_0 == 0, "whole Q8_0 blocks");
+                const block_q8_0 * blocks = (const block_q8_0 *) k;
+                for (int b = 0; b < N/QK8_0; ++b) {
+                    const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(blocks[b].d));
+                    for (int j = 0; j < QK8_0; j += 8) {
+                        const __m128i q8 = _mm_loadl_epi64((const __m128i *) (blocks[b].qs + j));
+                        const __m128i lo = _mm_cvtepi8_epi32(q8);
+                        const __m128i hi = _mm_cvtepi8_epi32(_mm_srli_si128(q8, 4));
+                        const __m256i q32 = _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
+                        _mm256_store_ps(dst + b*QK8_0 + j, _mm256_mul_ps(_mm256_cvtepi32_ps(q32), d));
+                    }
+                }
+                break;
+            }
+        default:
+            GGML_ABORT("unsupported decode indexer K type");
+    }
+}
+
+template <int N>
+static int ggml_indexer_tg_tiles(
+        const char * k_data, size_t nbk2, ggml_type type,
+        const char * q_s, size_t nbq1, int n_head, const float * w_row,
+        const ggml_fp16_t * m_row, float * dst_row, int ik, int ik1) {
+    // Only copy Q if required: one copy per visible run, amortized over the
+    // tiles. The 32-head target Q fits in L1 together with the K tile.
+    alignas(32) float qbuf[32*N];
+    if (((uintptr_t) q_s | nbq1) % 32 != 0) {
+        for (int h = 0; h < n_head; ++h) {
+            memcpy(qbuf + h*N, q_s + h*nbq1, N*sizeof(float));
+        }
+        q_s = (const char *) qbuf;
+        nbq1 = N*sizeof(float);
+    }
+
+    alignas(32) float kbuf[GGML_INDEXER_TG_ROWS*N];
+    for (; ik + GGML_INDEXER_TG_ROWS <= ik1; ik += GGML_INDEXER_TG_ROWS) {
+        for (int r = 0; r < GGML_INDEXER_TG_ROWS; ++r) {
+            ggml_indexer_tg_convert<N>(k_data + (size_t) (ik + r)*nbk2, kbuf + r*N, type);
+        }
+
+        __m128 score = _mm_setzero_ps();
+        __m128 score45 = _mm_setzero_ps();
+        for (int h = 0; h < n_head; h += 2) {
+            ggml_indexer_dots6<N>(kbuf, (const float *) (q_s + h*nbq1),
+                    (const float *) (q_s + (h + 1)*nbq1), w_row[h], w_row[h + 1], score, score45);
+        }
+        alignas(16) float scores[8];
+        _mm_store_ps(scores, score);
+        _mm_store_ps(scores + 4, score45);
+        for (int r = 0; r < GGML_INDEXER_TG_ROWS; ++r) {
+            dst_row[ik + r] = scores[r] + GGML_CPU_FP16_TO_FP32(m_row[ik + r]);
+        }
+    }
+    return ik;
+}
+
+// A/B against task 016's four-row fused path, without switching to the
+// differently ordered scalar reference (GGML_INDEXER_REF).
+static bool ggml_indexer_use_tg_tiles(void) {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_INDEXER_TG_TILE");
+        return env == NULL || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 static bool ggml_indexer_use_ref(void) {
     static const bool use_ref = []() {
         const char * env = getenv("GGML_INDEXER_REF");
@@ -14749,7 +14904,8 @@ static void ggml_indexer_row_scan(
         const int ik0,
         const int ik1,
         float * kbuf,
-        float * score4) {
+        float * score4,
+        const bool decode_tiles = false) {
     int ik = ik0;
     while (ik < ik1) {
         // a -inf mask makes the score -inf whatever the dots are: no work for that row
@@ -14765,7 +14921,20 @@ static void ggml_indexer_row_scan(
             ++ik1r;
         }
 
-        for (int r = ik; r < ik1r; r += GGML_INDEXER_ROWS) {
+        int r0 = ik;
+        // Decode-only full tiles; leave prefill and the ragged row-scan tail
+        // on the original four-row path. No changes to thread split or mask.
+        if (decode_tiles && sh.n_head <= 32 && sh.n_head % 2 == 0 &&
+                ik1r - ik >= GGML_INDEXER_TG_ROWS &&
+                (sh.k_type == GGML_TYPE_F16 || sh.k_type == GGML_TYPE_BF16 || sh.k_type == GGML_TYPE_Q8_0)) {
+            switch (sh.n_embd) {
+                case 64:  r0 = ggml_indexer_tg_tiles<64> (sh.k_data, sh.nbk2, sh.k_type, q_s, sh.nbq1, sh.n_head, w_row, m_row, dst_row, ik, ik1r); break;
+                case 96:  r0 = ggml_indexer_tg_tiles<96> (sh.k_data, sh.nbk2, sh.k_type, q_s, sh.nbq1, sh.n_head, w_row, m_row, dst_row, ik, ik1r); break;
+                case 128: r0 = ggml_indexer_tg_tiles<128>(sh.k_data, sh.nbk2, sh.k_type, q_s, sh.nbq1, sh.n_head, w_row, m_row, dst_row, ik, ik1r); break;
+                default: break;
+            }
+        }
+        for (int r = r0; r < ik1r; r += GGML_INDEXER_ROWS) {
             const int nr = MIN(GGML_INDEXER_ROWS, ik1r - r);
 
             const float * kr[GGML_INDEXER_ROWS];
@@ -14853,7 +15022,7 @@ static void ggml_compute_forward_lightning_indexer_fused(
 
     for (int s = 0; s < n_stream; ++s) {
         ggml_indexer_shape sh;
-        sh.k_data = (const char *) k->data + (size_t) s*nbk3;
+        sh.k_data = (const char *) ggml_cpu_src_data(params, k) + (size_t) s*nbk3; // task 055: node replica
         sh.k_type = k->type;
         sh.nbk2   = nbk2;
         sh.nbq1   = nbq1;
@@ -14866,7 +15035,8 @@ static void ggml_compute_forward_lightning_indexer_fused(
             float             * dst_row =       (float *) ((char *) dst->data + (size_t) t*nb1  +        (size_t) s*nb3 );
             const char        * q_s     =                     (char *)   q->data + (size_t) t*nbq2 +        (size_t) s*nbq3;
 
-            ggml_indexer_row_scan(sh, q_s, w_row, m_row, dst_row, ir0, ir1, kbuf, score4);
+            ggml_indexer_row_scan(sh, q_s, w_row, m_row, dst_row, ir0, ir1, kbuf, score4,
+                    n_tokens == 1 && ggml_indexer_use_tg_tiles());
         }
     }
 }
@@ -14915,7 +15085,7 @@ static void ggml_compute_forward_lightning_indexer_prefill(
 
     for (int s = 0; s < n_stream; ++s) {
         ggml_indexer_shape sh;
-        sh.k_data = (const char *) k->data + (size_t) s*nbk3;
+        sh.k_data = (const char *) ggml_cpu_src_data(params, k) + (size_t) s*nbk3; // task 055: node replica
         sh.k_type = k->type;
         sh.nbk2   = nbk2;
         sh.nbq1   = nbq1;
@@ -15055,7 +15225,7 @@ static void ggml_compute_forward_lightning_indexer_ref(
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
             for (int ik = ir0; ik < ir1; ++ik) {
-                char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
+                char * k_row = (char *) ggml_cpu_src_data(params, k) + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
                     k_to_float(k_row, k_row_f32, n_embd);
                 } else {

@@ -6,6 +6,7 @@
 
 #include "platform.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -152,7 +153,42 @@ bool unpin_current_thread(void) {
 #endif
 }
 
+static std::atomic<int> g_pin_failures{0};
+
+int pin_failures(void) {
+    return g_pin_failures.load();
+}
+
+std::vector<int> cpus_outside_affinity(const std::vector<int> & cpus) {
+    std::vector<int> out;
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0 || CPU_COUNT(&set) == 0) {
+        return out;
+    }
+    for (const int c : cpus) {
+        if (c >= 0 && c < CPU_SETSIZE && !CPU_ISSET(c, &set)) {
+            out.push_back(c);
+        }
+    }
+#else
+    (void) cpus;
+#endif
+    return out;
+}
+
+static bool pin_current_thread_impl(int cpu);
+
 bool pin_current_thread(int cpu) {
+    const bool ok = pin_current_thread_impl(cpu);
+    if (!ok) {
+        g_pin_failures.fetch_add(1);
+    }
+    return ok;
+}
+
+static bool pin_current_thread_impl(int cpu) {
     if (cpu < 0) {
         return false;
     }

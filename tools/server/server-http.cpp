@@ -86,6 +86,27 @@ static bool ipv4_is_loopback(const std::string & s) {
     return std::sscanf(s.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 && a == 127 && b < 256 && c < 256 && d < 256;
 }
 
+// API key check in constant time (task 078): std::string == stops at the first differing byte, so
+// over many requests a LAN client could time the server and recover the key one byte at a time.
+// The loop runs over the whole stored key whatever the candidate is, and every key is checked.
+// Only the key length can leak, and the kit's keys all have the same length (64 hex digits).
+static bool api_key_equal_ct(const std::string & key, const std::string & candidate) {
+    unsigned char diff = key.size() == candidate.size() ? 0 : 1;
+    for (size_t i = 0; i < key.size(); ++i) {
+        const unsigned char c = i < candidate.size() ? (unsigned char) candidate[i] : 0;
+        diff |= (unsigned char) key[i] ^ c;
+    }
+    return diff == 0;
+}
+
+static bool api_key_matches(const std::vector<std::string> & keys, const std::string & candidate) {
+    bool ok = false;
+    for (const auto & key : keys) {
+        ok |= api_key_equal_ct(key, candidate);
+    }
+    return ok;
+}
+
 // true if the address is loopback: 127.0.0.0/8, ::1 or an IPv4 mapped 127.0.0.0/8
 static bool addr_is_loopback(const std::string & addr) {
     static const std::string mapped = "::ffff:";
@@ -368,8 +389,8 @@ bool server_http_context::init_listener(const common_params & params) {
             req_api_key = req_api_key.substr(prefix.size());
         }
 
-        // validate the API key
-        if (std::find(api_keys.begin(), api_keys.end(), req_api_key) != api_keys.end()) {
+        // validate the API key: constant time, every key checked (D27, task 078)
+        if (api_key_matches(api_keys, req_api_key)) {
             return true; // API key is valid
         }
 

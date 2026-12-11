@@ -412,6 +412,33 @@ def parse_osrelease(text):
             "pretty_name": unquote(d.get("PRETTY_NAME"))}
 
 
+def cpu_list_len(text):
+    """'0-7,32-39' -> 16; None when it does not parse."""
+    if not text:
+        return None
+    n = 0
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        a, _, b = part.partition("-")
+        try:
+            n += (int(b) - int(a) + 1) if b else 1
+        except ValueError:
+            return None
+    return n
+
+
+def parse_allowed(text):
+    """/proc/self/status Cpus_allowed_list / Mems_allowed_list (task 056)."""
+    res = {}
+    for line in text.splitlines():
+        m = re.match(r"(Cpus|Mems)_allowed_list:\s*(\S+)", line.strip())
+        if m:
+            res["cpus" if m.group(1) == "Cpus" else "mems"] = m.group(2)
+    return res
+
+
 # --------------------------------------------------------------------------- warnings ----
 def warning(wid, severity, what, fix):
     return {"id": wid, "severity": severity, "what": what, "fix": fix}
@@ -530,6 +557,33 @@ def evaluate(probe, raw):
             "THP defrag is %r; madvise is the useful setting." % knobs.get("thp_defrag"),
             "echo madvise > /sys/kernel/mm/transparent_hugepage/defrag"))
 
+    # task 056: a restricted shell (taskset / numactl / cgroup cpuset) silently shrinks the engine to the
+    # allowed nodes and makes the tune stage's per-node pins fail
+    n_allowed = cpu_list_len(knobs.get("cpus_allowed"))
+    n_cpus = cpu.get("cpus")
+    if n_allowed is not None and n_cpus and n_allowed < n_cpus:
+        w.append(warning(
+            "affinity_restricted", "warn",
+            "This shell may use only %d of %d CPUs (Cpus_allowed_list %s): the engine uses only the "
+            "allowed nodes and the tune stage's per-node measurements are unreliable."
+            % (n_allowed, n_cpus, knobs.get("cpus_allowed")),
+            "Run the kit without taskset/numactl, outside a restricted cgroup/container."))
+    n_mems = cpu_list_len(knobs.get("mems_allowed"))
+    if n_mems is not None and nodes and n_mems < nodes:
+        w.append(warning(
+            "mems_restricted", "warn",
+            "Memory is restricted to node(s) %s of %d (cgroup cpuset or numactl --membind): "
+            "per-node weight placement (mbind) to the other nodes fails."
+            % (knobs.get("mems_allowed"), nodes),
+            "Run the kit outside the restricted cgroup/container and without numactl --membind."))
+    mmc = knobs.get("max_map_count")
+    if isinstance(mmc, int) and mmc < 16384:
+        w.append(warning(
+            "max_map_count_low", "warn",
+            "vm.max_map_count=%d: node-sharded experts use one mapping per (tensor, node); "
+            "a big MoE needs a few thousand plus the model mmap." % mmc,
+            "sysctl -w vm.max_map_count=262144"))
+
     zr = knobs.get("zone_reclaim_mode")
     if isinstance(zr, int) and zr != 0:
         w.append(warning(
@@ -628,6 +682,8 @@ def build(raw):
     cstates = parse_cstates(read(raw, "cstates.txt"))
     hugepages = parse_hugepages(read(raw, "hugepages.txt"))
     zone = read(raw, "zone-reclaim.txt").strip()
+    allowed = parse_allowed(read(raw, "self-allowed.txt"))
+    max_map = to_int(read(raw, "max-map-count.txt").strip())
     thp_enabled = parse_bracket_choice(read(raw, "thp-enabled.txt"))
     thp_defrag = parse_bracket_choice(read(raw, "thp-defrag.txt"))
     gov = parse_governors(read(raw, "cpufreq.txt"))
@@ -669,6 +725,9 @@ def build(raw):
         "cpufreq_driver": (read(raw, "cpufreq-driver.txt").strip() or None),
         "cstates": cstates,
         "zone_reclaim_mode": to_int(zone),
+        "cpus_allowed": allowed.get("cpus"),
+        "mems_allowed": allowed.get("mems"),
+        "max_map_count": max_map,
         "modules": read(raw, "modules.txt").strip() or None,
     }
 
