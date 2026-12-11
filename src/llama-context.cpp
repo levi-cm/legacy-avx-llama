@@ -149,6 +149,12 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_comb_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_dsv4_hc_mix_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DSV4_HC_MIX,
+    /*.name             =*/ "fused DeepSeek V4 HC mix",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_POST,
     /*.name             =*/ "fused DeepSeek V4 HC post",
@@ -315,6 +321,8 @@ llama_context::llama_context(
 
     cparams.fused_dsv4_hc_pre  = true;
     cparams.fused_dsv4_hc_comb = true;
+    const char * hc_mix_env = getenv("LLAMA_DSV4_HC_MIX");
+    cparams.fused_dsv4_hc_mix  = !hc_mix_env || strcmp(hc_mix_env, "0") != 0;
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = true;
 
@@ -723,6 +731,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused DeepSeek V4 HC support:\n", func);
         resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
         resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
+        resolve(llm_fused_op_dsv4_hc_mix_probe,  cparams.fused_dsv4_hc_mix);
         resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
         cparams.auto_fhc = false;
     }

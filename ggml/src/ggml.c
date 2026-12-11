@@ -1127,9 +1127,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+    "DSV4_HC_MIX",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1244,9 +1245,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+    "dsv4_hc_mix(x, fn, scale, base)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6737,6 +6739,37 @@ struct ggml_tensor * ggml_dsv4_hc_comb(
     result->src[1] = scale;
     result->src[2] = base;
 
+    return result;
+}
+
+struct ggml_tensor * ggml_dsv4_hc_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * fn,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * base,
+        float                 rms_eps,
+        float                 hc_eps,
+        int32_t               n_iter) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
+    GGML_ASSERT(fn->type == GGML_TYPE_F32 && ggml_is_contiguous(fn));
+    GGML_ASSERT(scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale));
+    GGML_ASSERT(base->type == GGML_TYPE_F32 && ggml_is_contiguous(base));
+    GGML_ASSERT(x->ne[1] == 4 && x->ne[3] == 1);
+    GGML_ASSERT(fn->ne[0] == 4*x->ne[0] && fn->ne[1] == 24 && ggml_n_dims(fn) == 2);
+    GGML_ASSERT(scale->ne[0] >= 3 && ggml_n_dims(scale) == 1);
+    GGML_ASSERT(base->ne[0] == 24 && ggml_n_dims(base) == 1);
+    GGML_ASSERT(rms_eps >= 0.0f && hc_eps > 0.0f && n_iter > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 24, x->ne[2]);
+    result->op = GGML_OP_DSV4_HC_MIX;
+    result->src[0] = x;
+    result->src[1] = fn;
+    result->src[2] = scale;
+    result->src[3] = base;
+    ggml_set_op_params_f32(result, 0, rms_eps);
+    ggml_set_op_params_f32(result, 1, hc_eps);
+    ggml_set_op_params_i32(result, 2, n_iter);
     return result;
 }
 

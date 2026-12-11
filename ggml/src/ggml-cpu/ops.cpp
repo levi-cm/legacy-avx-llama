@@ -12345,15 +12345,16 @@ static void ggml_dsv4_hc_comb_norm_lanes(float * comb, float eps) {
 }
 #endif
 
-static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
+static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps, bool use_ref) {
     constexpr int64_t hc = 4;
 
 #if defined(__AVX__)
-    if (!ggml_cpu_snb_vec_disabled()) {
+    if (!use_ref && !ggml_cpu_snb_vec_disabled()) {
         ggml_dsv4_hc_comb_norm_lanes(comb, eps);
         return;
     }
 #endif
+    GGML_UNUSED(use_ref);
 
     for (int64_t idst = 0; idst < hc; ++idst) {
         float sum = eps;
@@ -12368,11 +12369,11 @@ static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
     }
 }
 
-static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
+static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps, bool use_ref) {
     constexpr int64_t hc = 4;
 
 #if defined(__AVX__)
-    if (!ggml_cpu_snb_vec_disabled()) {
+    if (!use_ref && !ggml_cpu_snb_vec_disabled()) {
         // transpose in, normalize lane-wise, transpose out: row isrc becomes lane isrc
         __m128 r0 = _mm_loadu_ps(comb +  0);
         __m128 r1 = _mm_loadu_ps(comb +  4);
@@ -12398,6 +12399,7 @@ static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
         return;
     }
 #endif
+    GGML_UNUSED(use_ref);
 
     for (int64_t isrc = 0; isrc < hc; ++isrc) {
         float sum = eps;
@@ -12410,6 +12412,44 @@ static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
             comb[idst + hc*isrc] *= inv_sum;
         }
     }
+}
+
+// Shared with HC_MIX: preserve the existing affine/softmax/Sinkhorn arithmetic.
+static void ggml_dsv4_hc_comb_token(const char * mixes, size_t nbm0, const char * base, size_t nbb0,
+        float scale_comb, float eps, int32_t n_iter, float * comb, bool use_ref) {
+    constexpr int64_t hc = 4;
+    for (int64_t isrc = 0; isrc < hc; ++isrc) {
+        float max = -INFINITY;
+        for (int64_t idst = 0; idst < hc; ++idst) {
+            const int64_t idx = idst + hc*isrc;
+            const float xv = *(const float *) (mixes + idx*nbm0);
+            const float bv = *(const float *) (base + idx*nbb0);
+            const float v = xv * scale_comb + bv;
+            comb[idx] = v;
+            max = MAX(max, v);
+        }
+
+        float sum = 0.0f;
+        for (int64_t idst = 0; idst < hc; ++idst) {
+            const int64_t idx = idst + hc*isrc;
+            const float v = expf(comb[idx] - max);
+            comb[idx] = v;
+            sum += v;
+        }
+
+        const float inv_sum = 1.0f / sum;
+        for (int64_t idst = 0; idst < hc; ++idst) {
+            const int64_t idx = idst + hc*isrc;
+            comb[idx] = comb[idx] * inv_sum + eps;
+        }
+    }
+
+    ggml_dsv4_hc_comb_norm_cols(comb, eps, use_ref);
+    for (int32_t i = 1; i < n_iter; ++i) {
+        ggml_dsv4_hc_comb_norm_rows(comb, eps, use_ref);
+        ggml_dsv4_hc_comb_norm_cols(comb, eps, use_ref);
+    }
+
 }
 
 static void ggml_compute_forward_dsv4_hc_comb_f32(
@@ -12458,37 +12498,9 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     for (int64_t it = it0; it < it1; ++it) {
         float comb[hc*hc];
 
-        for (int64_t isrc = 0; isrc < hc; ++isrc) {
-            float max = -INFINITY;
-            for (int64_t idst = 0; idst < hc; ++idst) {
-                const int64_t idx = idst + hc*isrc;
-                const float xv = *(const float *) ((const char *) mixes->data + (comb_offset + idx)*nbm0 + it*nbm1);
-                const float bv = *(const float *) ((const char *) base->data  + (comb_offset + idx)*nbb0);
-                const float v = xv * scale_comb + bv;
-                comb[idx] = v;
-                max = MAX(max, v);
-            }
-
-            float sum = 0.0f;
-            for (int64_t idst = 0; idst < hc; ++idst) {
-                const int64_t idx = idst + hc*isrc;
-                const float v = expf(comb[idx] - max);
-                comb[idx] = v;
-                sum += v;
-            }
-
-            const float inv_sum = 1.0f / sum;
-            for (int64_t idst = 0; idst < hc; ++idst) {
-                const int64_t idx = idst + hc*isrc;
-                comb[idx] = comb[idx] * inv_sum + eps;
-            }
-        }
-
-        ggml_dsv4_hc_comb_norm_cols(comb, eps);
-        for (int32_t i = 1; i < n_iter; ++i) {
-            ggml_dsv4_hc_comb_norm_rows(comb, eps);
-            ggml_dsv4_hc_comb_norm_cols(comb, eps);
-        }
+        ggml_dsv4_hc_comb_token((const char *) mixes->data + comb_offset*nbm0 + it*nbm1, nbm0,
+                (const char *) base->data + comb_offset*nbb0, nbb0,
+                scale_comb, eps, n_iter, comb, params->use_ref);
 
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
             for (int64_t idst = 0; idst < hc; ++idst) {
@@ -12514,6 +12526,143 @@ void ggml_compute_forward_dsv4_hc_comb(
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// ggml_compute_forward_dsv4_hc_mix
+
+static void ggml_dsv4_hc_mix_norm(const float * x, float * y, int k, float eps, bool use_ref) {
+    ggml_float sum = 0.0;
+    if (use_ref) {
+        for (int i = 0; i < k; ++i) {
+            sum += (ggml_float) (x[i]*x[i]);
+        }
+    } else {
+        sum = ggml_vec_sum_sq_f32(k, x);
+    }
+    const float mean = sum/k;
+    const float scale = 1.0f/sqrtf(mean + eps);
+    if (use_ref) {
+        for (int i = 0; i < k; ++i) {
+            y[i] = x[i]*scale;
+        }
+    } else {
+        memcpy(y, x, k*sizeof(float));
+        ggml_vec_scale_f32(k, y, scale);
+    }
+}
+
+static void ggml_dsv4_hc_mix_finish(float * out, const float * scale, const float * base,
+        float eps, int32_t n_iter, bool use_ref) {
+    // Keep the scalar IEEE-exact sigmoid, not an approximate vector exp.
+    for (int i = 0; i < 8; ++i) {
+        out[i] = out[i]*scale[i/4] + base[i];
+    }
+    ggml_vec_sigmoid_f32(8, out, out);
+    for (int i = 0; i < 4; ++i) {
+        out[i] += eps;
+        out[i + 4] *= 2.0f;
+    }
+    ggml_dsv4_hc_comb_token((const char *) (out + 8), sizeof(float),
+            (const char *) (base + 8), sizeof(float), scale[2], eps, n_iter, out + 8, use_ref);
+}
+
+void ggml_compute_forward_dsv4_hc_mix(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * fn = dst->src[1];
+    const float * input = (const float *) x->data;
+    const float * weights = (const float *) ggml_cpu_src_data(params, fn);
+    const float * scale = (const float *) ggml_cpu_src_data(params, dst->src[2]);
+    const float * base = (const float *) ggml_cpu_src_data(params, dst->src[3]);
+    const int k = fn->ne[0];
+    const int64_t nt = dst->ne[1];
+    constexpr int64_t nm = 24;
+    const float rms_eps = ggml_get_op_params_f32(dst, 0);
+    const float hc_eps = ggml_get_op_params_f32(dst, 1);
+    const int32_t n_iter = ggml_get_op_params_i32(dst, 2);
+    const int ith = params->ith;
+    const int nth = params->nth;
+    GGML_ASSERT(params->wsize >= sizeof(float)*MIN(nt, nth)*(k + nm*32));
+    float * norm = (float *) params->wdata;
+    float * out = (float *) dst->data;
+
+    // PP: independent tokens, no intra-op sync. The scalar reference also
+    // executes the original stages separately, with a scalar F32 dot.
+    if (params->use_ref || (nt >= nth && nt > 1)) {
+        for (int64_t t = ith; t < nt; t += nth) {
+            float * y = norm + ith*k;
+            ggml_dsv4_hc_mix_norm(input + t*k, y, k, rms_eps, params->use_ref);
+            for (int64_t r = 0; r < nm; ++r) {
+                const float * w = weights + r*k;
+                if (params->use_ref) {
+                    ggml_float sum = 0.0;
+                    for (int i = 0; i < k; ++i) {
+                        sum += (ggml_float) (w[i]*y[i]);
+                    }
+                    out[t*nm + r] = sum;
+                } else {
+                    ggml_vec_dot_f32(k, out + t*nm + r, 0, w, 0, y, 0, 1);
+                }
+            }
+            ggml_dsv4_hc_mix_finish(out + t*nm, scale, base, hc_eps, n_iter, params->use_ref);
+        }
+        return;
+    }
+
+    // Small batch: normalize once per token, then parallelize the GEMV.
+    for (int64_t t = ith; t < nt; t += nth) {
+        ggml_dsv4_hc_mix_norm(input + t*k, norm + t*k, k, rms_eps, false);
+    }
+    ggml_barrier(params->threadpool);
+
+#if defined(__AVX__) && !defined(__AVX512F__)
+    // Split each dot into two disjoint groups of the four existing AVX
+    // accumulators. There are 48 jobs/token (not just 24 rows), and the
+    // final reduction is identical to ggml_vec_dot_f32, including the tail.
+    // Unlike a contiguous split-K, this does not change the accumulation
+    // order with thread count or batch size (speculative verification).
+    static_assert(GGML_F32_STEP == 32 && GGML_F32_ARR == 4, "AVX dot layout");
+    float * partial = norm + nt*k;
+    const int np = k & ~(GGML_F32_STEP - 1);
+    for (int64_t job = ith; job < nt*nm*2; job += nth) {
+        const int64_t row = job/2;
+        const int group = job%2;
+        const float * w = weights + (row%nm)*k;
+        const float * y = norm + (row/nm)*k;
+        __m256 a = _mm256_setzero_ps();
+        __m256 b = _mm256_setzero_ps();
+        for (int i = group*16; i < np; i += 32) {
+            a = GGML_F32_VEC_FMA(a, _mm256_loadu_ps(w + i),     _mm256_loadu_ps(y + i));
+            b = GGML_F32_VEC_FMA(b, _mm256_loadu_ps(w + i + 8), _mm256_loadu_ps(y + i + 8));
+        }
+        _mm256_storeu_ps(partial + row*32 + group*16, a);
+        _mm256_storeu_ps(partial + row*32 + group*16 + 8, b);
+    }
+    ggml_barrier(params->threadpool);
+    for (int64_t t = ith; t < nt; t += nth) {
+        const float * y = norm + t*k;
+        for (int64_t r = 0; r < nm; ++r) {
+            const float * p = partial + (t*nm + r)*32;
+            __m256 a[4] = { _mm256_loadu_ps(p), _mm256_loadu_ps(p+8),
+                            _mm256_loadu_ps(p+16), _mm256_loadu_ps(p+24) };
+            float sum;
+            GGML_F32_VEC_REDUCE(sum, a);
+            const float * w = weights + r*k;
+            for (int i = np; i < k; ++i) {
+                sum += w[i]*y[i];
+            }
+            out[t*nm + r] = sum;
+        }
+        ggml_dsv4_hc_mix_finish(out + t*nm, scale, base, hc_eps, n_iter, false);
+    }
+#else
+    for (int64_t row = ith; row < nt*nm; row += nth) {
+        ggml_vec_dot_f32(k, out + row, 0, weights + (row%nm)*k, 0, norm + (row/nm)*k, 0, 1);
+    }
+    ggml_barrier(params->threadpool);
+    for (int64_t t = ith; t < nt; t += nth) {
+        ggml_dsv4_hc_mix_finish(out + t*nm, scale, base, hc_eps, n_iter, false);
+    }
+#endif
 }
 
 // ggml_compute_forward_dsv4_hc_pre
