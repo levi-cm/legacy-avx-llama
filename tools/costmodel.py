@@ -1889,10 +1889,83 @@ def expert_union(n_experts: int, topk: int, streams: int) -> float:
     return n_experts * (1.0 - p_miss ** streams)
 
 
+# Task 065 (#45): unique-weight throughput relative to the 30 GB/s/socket ridge
+# at four invariant columns. These are static SNB uiCA margins, not timings.
+BATCH4_MARGIN = {"mxfp4": .95, "q8_0": 1.21, "q4_k": .90,
+                 "q4_0": .92, "iq4_nl": .64, "iq4_xs": .55}
+
+
+def invariant_weight_cycles(typ: str, cols: float, target: dict, compute: dict) -> float:
+    """Cycles per unique weight for a small invariant batch (not per MAC).
+
+    #45 measures n=4. Interpolate n=1..4, and repeat four-column GEMV tiles
+    for n>4 (no PP GEMM on verify batches). Fractional columns estimate a
+    mean expert occupancy; actual distribution/retile costs are field inputs.
+    """
+    if typ not in BATCH4_MARGIN:
+        tc = type_cycles(compute, typ, "lut")
+        return cols*(tc["cycles_per_32w"]+tc["lut_cycles_per_32w"])/32
+    mach = target["machine"]
+    needed = target["memory"]["bw_local_per_socket_gbps"] / mach["cores_per_socket"] / mach["clock_ghz_all_core"] / (type_bits(typ)/8)
+    c1 = 1/M1_R4_TG[typ]
+    c4 = 1/(needed*BATCH4_MARGIN[typ])
+    def integral(n):
+        q,r=divmod(n,4)
+        return q*c4 + (c1 + (r-1)*(c4-c1)/3 if r else 0)
+    lo = math.floor(cols)
+    return integral(lo) + (cols-lo)*(integral(lo+1)-integral(lo))
+
+
+def invariant_batch_roofline(cost: Cost, target: dict, n: int, union: float,
+                              expert_node: float, kv_copies: int) -> dict:
+    """Sum per-op max(memory, compute) for one small batch. Idealized historical placement.
+
+    `expert_node` is the expected busiest node's expert count and `union` is
+    total distinct experts; their ratio also sets the compute load. Independent
+    streams read KV n times, same-sequence verify can reuse KV across queries.
+    """
+    nodes=target["machine"]["nodes"]
+    clock=target["machine"]["clock_ghz_all_core"]*1e9
+    C=nodes*target["machine"]["cores_per_socket"]*clock
+    bw=target["memory"]["bw_local_per_socket_gbps"]*1e9*nodes
+    compute=load_compute()
+    ops=[]
+    for row in cost.rows:
+        typ=cost.profile.get(row["cls"],"bf16")
+        key=row["key"]
+        if key=="experts" and union:
+            distinct=row["params"]*union/cost.model.topk
+            # slowest node expresses load in equivalent all-node weights
+            distinct*=expert_node*nodes/union
+            b=distinct*type_bits(typ)/8
+            cols=n*cost.model.topk/union
+            cyc=distinct*invariant_weight_cycles(typ,cols,target,compute)
+        elif row["params"]:
+            b=row["bytes"]
+            cyc=row["params"]*invariant_weight_cycles(typ,n,target,compute)
+        else:
+            b=row["bytes"]*kv_copies
+            # Preserve actual indexer 32-head dot cost and FA rate for Q8 cache.
+            macs=row["macs"]
+            rate=8.0
+            if key=="indexer_scan" and cost.model.extra.get("cfg"):
+                macs*=cost.model.extra["cfg"].get("index_n_heads",32)
+                rate=load_prefill()["indexer"]["mac_per_cycle"]
+            elif key=="attn_core":
+                rate=5.0
+            cyc=n*macs/rate
+        a,btime=cyc/C,b/bw
+        ops.append(dict(key=key,t_comp=a,t_mem=btime,t=max(a,btime)))
+    random=cost.totals["random_bytes"]*n/bw
+    return dict(t=sum(o["t"] for o in ops)+random,t_comp=sum(o["t_comp"] for o in ops),
+                t_mem=sum(o["t_mem"] for o in ops)+random,components=ops)
+
+
 def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dict | None,
                     replicas: int = 1, policy: str = "owner", prior: str = "uniform",
                     zipf: float = 1.0, samples: int = 100_000, seed: int = 1,
-                    ram_budget_bytes: float | None = None, streams: int = 1) -> dict:
+                    ram_budget_bytes: float | None = None, streams: int = 1,
+                    use_batch_roofline: bool = False) -> dict:
     """TG for 'every node holds the dense weights (row-split) + each expert on `replicas`
     nodes', with the routing policy, the per-token sync budget and the per-type compute cost.
 
@@ -1904,9 +1977,8 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
     `streams` = tokens of different sequences decoded in ONE ubatch (task 036, D1: 1-3 parallel
     streams). Such a step reads the dense weights once, the KV/indexer/random bytes once per
     stream, and the routed experts once per *distinct* active expert (expert_union). FLOPs scale
-    with `streams` (every token column runs its own dot products), so the aggregate compute
-    ceiling stays put while the aggregate memory time improves. streams = 1 reproduces the
-    per-token numbers bit for bit.
+    with `streams` (every token column runs its own dot products), so compute cost grows by task 065 invariant-GEMV per-op rates while memory time improves. A single-stream
+    historical placement row remains available; the stream grid uses the same per-op roof for n=1.
     """
     nodes = int(target["machine"]["nodes"])
     bw_node = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9
@@ -1941,7 +2013,7 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
         e_load = n_uniq / nodes
     else:
         e_load = n_uniq / nodes * (est.mean * nodes / topk)
-    per_node = (D + streams * K) / nodes + e_load * per_expert
+    per_node = (D + streams * K + (streams-1)*R) / nodes + e_load * per_expert
     qpi_bytes = streams * ((2 * L * 2 * hidden * 4) + L * nodes * hidden * 4)
     t_mem = per_node / bw_node
     t_qpi = qpi_bytes / qpi_bw
@@ -1953,18 +2025,24 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
         t_qpi = streams * ((2 * L * 2 * hidden * 4) + act * (nodes - 1) / nodes) / qpi_bw
     t_sync = (sync.ms / 1e3) if (sync is not None and sync.modelled) else 0.0
     t_total = t_mem + t_qpi + t_sync
+    batch_roof = None
+    if (streams > 1 or use_batch_roofline) and comp:
+        batch_roof = invariant_batch_roofline(cost,target,streams,n_uniq,e_load,streams)
+        t_total = batch_roof["t"] + t_qpi + t_sync
     # FLOPs grow with the number of token columns, so the *step* compute time grows and the
     # aggregate compute ceiling is the one-token one (a step of `streams` tokens does the work of
     # `streams` tokens; only the bytes are amortized).
-    compute_tps = comp["compute_tps"] if comp else None
+    compute_tps = (streams/batch_roof["t_comp"] if batch_roof and batch_roof["t_comp"] else (comp["compute_tps"] if comp else None))
     tps_step = 1.0 / t_total if t_total else float("inf")
     tps_agg = streams * tps_step
-    if compute_tps:
+    if compute_tps and batch_roof is None:
         tps_step = min(tps_step, compute_tps / streams)
         tps_agg = min(tps_agg, compute_tps)
     tps = tps_agg
     bound = "memory"
-    if compute_tps and compute_tps / streams < 1.0 / t_total:
+    if batch_roof is not None and batch_roof["t"] > batch_roof["t_mem"]:
+        bound = "mixed compute/memory"
+    elif compute_tps and compute_tps / streams < 1.0 / t_total:
         bound = "compute"
     elif t_sync > t_mem:
         bound = "sync"
@@ -1981,6 +2059,7 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
                     + kv_store / nodes)
     return {
         "placement": "expert-rows" if policy == "rows" else "repl-dense",
+        "batch_roofline": batch_roof,
         "streams": streams,
         "expert_replicas": replicas,
         "routing": policy,
@@ -1990,7 +2069,7 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
         "e_max_ci": est.ci95,
         "e_max_method": est.describe(),
         "bytes_per_node": per_node,
-        "bytes_dense_per_node": (D + streams * K) / nodes,
+        "bytes_dense_per_node": (D + streams * K + (streams-1)*R) / nodes,
         "bytes_experts_per_node": e_load * per_expert,
         "qpi_bytes_per_token": qpi_bytes,
         "sync_ms": t_sync * 1e3,
@@ -2187,6 +2266,10 @@ def union_max_load(n_experts: int, topk: int, n_tokens: float, nodes: int, repli
     two integer union sizes around E[union], linearly interpolated (n_tokens = 1 -> exactly the
     batch-1 value)."""
     u = reuse * topk + (1.0 - reuse) * expected_union(n_experts, topk, n_tokens)
+    if policy == "rows":
+        if replicas != 1:
+            raise SystemExit("rows routing requires one expert copy")
+        return u, u/nodes
     lo = max(1, min(n_experts, int(math.floor(u + 1e-9))))
     frac = u - lo
     e_lo = max_load_per_layer(n_experts, lo, nodes, replicas, policy, "uniform", 1.0,
@@ -2234,7 +2317,7 @@ def spec_verify_step(cost: Cost, target: dict, sync: SyncBudget | None, comp: di
         2.5 MB/core L3 share between the queries. Engram rows (random, per token): n x;
       * cross-socket activation exchange: n x;
       * barriers: once per step (one graph, the barrier count does not depend on n);
-      * compute: n x the per-token cycles (compute_profile), overlapped with memory as in v2.
+      * compute: per-op invariant GEMV rates from task 065 for every n, summed competing rooflines.
     """
     nodes = int(target["machine"]["nodes"])
     bw_node = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9
@@ -2253,13 +2336,21 @@ def spec_verify_step(cost: Cost, target: dict, sync: SyncBudget | None, comp: di
     qpi_bytes = n * ((2 * L * 2 * model.hidden * 4) + L * nodes * model.hidden * 4)
     t_mem = per_node / bw_node
     t_qpi = qpi_bytes / qpi_bw
+    if policy == "rows":
+        t_qpi = n*(2*L*2*model.hidden*4 + swiglu_act_bytes(cost)*(nodes-1)/nodes)/qpi_bw
     t_sync = (sync.ms / 1e3) if (sync is not None and sync.modelled) else 0.0
     t_comp = n / comp["compute_tps"] if (comp and comp.get("compute_tps")) else 0.0
-    t = max(t_mem + t_qpi + t_sync, t_comp)
-    return {"n": n, "union_experts": u, "e_max": emax, "bytes_per_node": per_node,
+    roof = None
+    if comp:
+        roof = invariant_batch_roofline(cost,target,n,u,emax,1)
+        t_comp = roof["t_comp"]
+        t = roof["t"] + t_qpi + t_sync
+    else:
+        t = max(t_mem + t_qpi + t_sync, t_comp)
+    return {"batch_roofline": roof, "n": n, "union_experts": u, "e_max": emax, "bytes_per_node": per_node,
             "bytes_total": D + K + n * R + u * per_expert,
             "t_mem": t_mem, "t_qpi": t_qpi, "t_sync": t_sync, "t_comp": t_comp, "t": t,
-            "bound": "compute" if t_comp > t_mem + t_qpi + t_sync else "memory+sync"}
+            "bound": "mixed compute/memory" if roof is not None and roof["t"] > roof["t_mem"] else ("compute" if t_comp > t_mem + t_qpi + t_sync else "memory+sync")}
 
 
 def spec_draft_step(cost: Cost, target: dict, sync: SyncBudget | None, comp: dict | None,
@@ -2293,18 +2384,23 @@ def spec_draft_step(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
     bits = cost.bits
     head = model.vocab * h * bits("head") / 8
     t_sync_layer = ((sync.ms / 1e3) / L) if (sync is not None and sync.modelled) else 0.0
-    per_tok_macs = cost.totals["macs"] or 1.0
-    tps_comp = comp["compute_tps"] if (comp and comp.get("compute_tps")) else None
     qpi_layer_col = (2 * 2 * h * 4) + nodes * h * 4
 
+    cc = load_compute()
+    C = nodes*target["machine"]["cores_per_socket"]*target["machine"]["clock_ghz_all_core"]*1e9
+    def wop(cls, params, cols):
+        typ=cost.profile.get(cls,"bf16")
+        return (params*bits(cls)/8,params*invariant_weight_cycles(typ,cols,target,cc))
+
     def pass_time(dense_bytes: float, expert_bytes_node: float, layers: float, cols: float,
-                  macs: float) -> tuple[float, float, float, float, float]:
+                  ops: list[tuple[float,float]]) -> tuple[float, float, float, float, float, float]:
         per_node = dense_bytes / nodes + expert_bytes_node
         t_mem = per_node / bw_node
         t_qpi = cols * layers * qpi_layer_col / qpi_bw
         t_sync = layers * t_sync_layer
-        t_comp = (macs / per_tok_macs) / tps_comp if tps_comp else 0.0
-        return per_node, t_mem, t_qpi, t_sync, max(t_mem + t_qpi + t_sync, t_comp)
+        t_comp = sum(cyc/C for _,cyc in ops)
+        t_ops = sum(max(b/(nodes*bw_node),cyc/C) for b,cyc in ops)
+        return per_node, t_mem, t_qpi, t_sync, t_ops+t_qpi+t_sync, t_comp
 
     if method == "dspark":
         st = int(sp.get("stages") or 3)
@@ -2323,11 +2419,14 @@ def spec_draft_step(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
         u = reuse * dk + (1.0 - reuse) * expected_union(de, dk, cols)
         ex_total = st * u * expert * bits("experts") / 8
         ex_node = ex_total / nodes                      # x4 replicated: least-loaded splits evenly
-        macs = cols * (st * (attn_l + shared_l + dk * expert + de * h) + vocab * h + rank * vocab)
-        per_node, t_mem, t_qpi, t_sync, t = pass_time(dense, ex_node, st + 1, cols, macs)
+        ops=[wop("attn",st*attn_l+ntl*h*h,cols),wop("shared",st*shared_l,cols),
+             wop("gate",st*de*h,cols),wop("mhc",st*mhc_l,cols),
+             wop("attn",cols*rank*vocab,1),wop("head",vocab*h,cols),
+             wop("experts",st*u*expert,cols*dk/u)]
+        per_node, t_mem, t_qpi, t_sync, t, t_comp = pass_time(dense, ex_node, st + 1, cols, ops)
         return {"bytes_total": dense + ex_total, "bytes_per_node": per_node, "t": t,
                 "t_mem": t_mem, "t_qpi": t_qpi, "t_sync": t_sync, "passes": 1,
-                "t_comp": (macs / per_tok_macs) / tps_comp if tps_comp else 0.0}
+                "t_comp": t_comp}
     if method == "mtp":
         topk = model.topk or 1
         moe_l = model.n_moe_layers or L
@@ -2343,12 +2442,14 @@ def spec_draft_step(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
             u, emax = union_max_load(model.n_experts or topk, topk, cols, nodes, replicas,
                                      policy, samples, seed, reuse)
             dense = dense_layer + head
-            macs = cols * (attn_l + shared_l + topk * expert / max(bits("experts") / 8, 1e-9)
-                           + 2 * h * h) + vocab * h
-            per_node, t_mem, t_qpi, t_sync, t = pass_time(dense, emax * expert, 2, cols, macs)
+            ex_params=emax*nodes*expert/(bits("experts")/8)
+            ops=[wop("attn",attn_l+2*h*h,cols),wop("shared",shared_l,cols),
+                 wop("gate",gate_l,cols),wop("head",vocab*h,1),
+                 wop("experts",ex_params,cols*topk/u)]
+            per_node, t_mem, t_qpi, t_sync, t, t_comp = pass_time(dense, emax * expert, 2, cols, ops)
             tot["bytes_total"] += dense + u * expert
             tot["bytes_per_node"] += per_node
-            for k_, v_ in (("t", t), ("t_mem", t_mem), ("t_qpi", t_qpi), ("t_sync", t_sync)):
+            for k_, v_ in (("t", t), ("t_mem", t_mem), ("t_qpi", t_qpi), ("t_sync", t_sync), ("t_comp",t_comp)):
                 tot[k_] += v_
             tot["passes"] += 1
         return tot
@@ -2399,9 +2500,9 @@ def spec_break_even(cost: Cost, target: dict, sync, comp, method: str, n_draft: 
 
 
 def _recommended_setup(model_key: str, preset: str, ctx: int, target: dict):
-    """The task-021 target configuration: dense x4, experts x2 least-loaded, hier barrier, fp32."""
+    """The historical all-local placement comparison, using runtime Q8 KV."""
     model = load_model(model_key, None, None)
-    profile = build_profile(model, preset, {}, None, None)
+    profile = build_profile(model, preset, {}, "q8_0", None)
     kv_path = "sparse" if model.kv.kind != "dense" else "dense"
     cost = compute_cost(model, profile, ctx, kv_path)
     cost.profile_name = preset
@@ -2447,6 +2548,8 @@ def spec_op_ratios(compute: dict, target: dict, scales: str = "lut", n_max: int 
         tc = type_cycles(compute, typ, scales)
         c1 = tc["cycles_per_32w"] + tc["lut_cycles_per_32w"]
         r = {"op": op, "type": typ, "mem_cyc_32w": mem, "note": note, "ratios": []}
+        if typ in BATCH4_MARGIN:
+            cyc_fn = lambda cols: 32*invariant_weight_cycles(typ,cols,target,compute)
         base = max(mem, cyc_fn(1) if cyc_fn else c1)
         for n in range(1, n_max + 1):
             cols = ncols_fn(n)
@@ -2455,15 +2558,15 @@ def spec_op_ratios(compute: dict, target: dict, scales: str = "lut", n_max: int 
         rows.append(r)
 
     ident = lambda n: n  # noqa: E731
-    add("dense GEMV (attn, shared expert, head, indexer wq_b) - vec_dot", "q8_0", ident,
-        "weights once from DRAM (16x16 tiles), n x vec_dot compute")
+    add("dense GEMV (attn, shared expert, head, indexer wq_b) - R4", "q8_0", ident,
+        "weights once from DRAM, task 065 invariant R4 cycles")
     add("routed experts, 1 column per expert (typical)", "mxfp4", lambda n: 1,
         "tokens rarely share an expert: bytes scale with the expert union, see the MoE row",
         cyc_fn=lambda c: mx_cycles(c))
     add("MXFP4 R4 GEMV, all n columns on one weight (shared expert as MXFP4, worst case)",
         "mxfp4", ident, "n <= 4: one call; n = 5: 4 + 1 columns, 2nd pass from L2",
         cyc_fn=lambda c: mx_cycles(c))
-    add("dense GEMV - vec_dot", "q4_k", ident, "GLM q4k; compute-bound from n = 3 until task 025")
+    add("dense GEMV - R4", "q4_k", ident, "GLM q4k; task 065 invariant R4 cycles")
     add("LM head GEMV - vec_dot", "q6_k", ident, "GLM q4k head")
     add("router / gate GEMV - vec_dot", "bf16", ident, "")
     add("mHC hc_*_fn GEMV - vec_dot", "f32", ident, "DSV4.1")
@@ -2477,8 +2580,8 @@ def render_spec(target: dict, samples: int, seed: int, ctxs: tuple[int, ...] = (
     comp = load_compute()
     w("## Speculative decoding (task 031)")
     w("")
-    w("Target configuration of task 021: dense x4 row-split, routed experts x2 `least-loaded`, "
-      "hierarchical barrier, fp32 scales (D4 repack). Acceptance `a` = per-position probability "
+    w("Projected all-local D26-note placement: dense x4 row-split, routed experts x1 `rows`, "
+      "hierarchical barrier, Q8 runtime KV; invariant-GEMV rates from task 065. Acceptance `a` = per-position probability "
       "that a draft token is accepted (i.i.d.), E[tokens/step] = 1 + a + ... + a^d. Verify step "
       "= one target forward over n = 1 + d tokens (spec_verify_step), drafter per step = "
       "spec_draft_step. Expert union per layer = uniform independent routing (upper bound).")
@@ -2486,7 +2589,7 @@ def render_spec(target: dict, samples: int, seed: int, ctxs: tuple[int, ...] = (
     for model_key, preset, method, drafts, alphas in grid:
         for ctx in ctxs:
             cost, sync, cp = _recommended_setup(model_key, preset, ctx, target)
-            base = spec_tg(cost, target, sync, cp, method, 0, 0.0, samples=samples, seed=seed)
+            base = spec_tg(cost, target, sync, cp, method, 0, 0.0, 1, "rows", samples=samples, seed=seed)
             for reuse in reuses:
                 w(f"### {model_key} `{preset}` + {method}, ctx {ctx:,}, expert reuse {reuse:g}: "
                   f"batch-1 {base['base_tps']:.2f} t/s ({base['base_bytes_per_token'] / GB:.2f} "
@@ -2499,11 +2602,11 @@ def render_spec(target: dict, samples: int, seed: int, ctxs: tuple[int, ...] = (
                     cells = []
                     r0 = None
                     for a in alphas:
-                        r = spec_tg(cost, target, sync, cp, method, d, a, samples=samples,
+                        r = spec_tg(cost, target, sync, cp, method, d, a, 1, "rows", samples=samples,
                                     seed=seed, reuse=reuse)
                         r0 = r0 or r
                         cells.append(f"{r['tps']:.2f} ({r['speedup']:.2f}x)")
-                    be = spec_break_even(cost, target, sync, cp, method, d, 2, "least-loaded",
+                    be = spec_break_even(cost, target, sync, cp, method, d, 1, "rows",
                                          samples, seed, reuse)
                     w(f"| {d} | {d + 1} | {r0['verify']['union_experts']:.1f} | "
                       f"{r0['verify']['t'] * 1e3:.1f} | {r0['draft']['t'] * 1e3:.1f} | "
@@ -2907,7 +3010,7 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
             info["streams_config"] = {"expert_replicas": rec_reps, "routing": rec_policy}
         rows_s = [tg_placement_v2(cost, target, sb[barrier], cp, replicas=rec_reps,
                                   policy=rec_policy, samples=samples, seed=seed,
-                                  streams=s) for s in streams]
+                                  streams=s, use_batch_roofline=True) for s in streams]
         base = rows_s[0]["tg_tps"] or float("inf")
         w(f"`llama-server -np N` batches one token of every active slot into a single ubatch, so a"
           f" decode step of `s` streams reads the dense weights once, the KV/indexer/Engram bytes"
@@ -2915,7 +3018,7 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
         w(f"(`{cost.model.n_experts or 0}` experts, top-`{topk}`: "
           + ", ".join(f"s={s}: {expert_union(cost.model.n_experts or topk, topk, s):.2f}" for s in streams)
           + f" of at most {topk * max(streams)}). FLOPs are per token column and do not amortize, so the"
-          f" aggregate compute ceiling is unchanged.")
+          f" per-op compute is charged at the invariant-GEMV batch rates (task 065).")
         w("")
         w("| streams | experts/layer | bytes/node/step | mem t/s (step) | sync share | "
           "aggregate t/s | per-stream t/s | vs 1 stream | bound |")
@@ -3405,12 +3508,22 @@ def selftest(args) -> int:
 
     structural.extend(prefill_selftest(target))
     structural.extend(m1_selftest(target))
+    for typ, margin in BATCH4_MARGIN.items():
+        cycles=invariant_weight_cycles(typ,4,target,load_compute())
+        ridge=30/8/2.9/(type_bits(typ)/8)
+        structural.append((f"batch4 {typ}: rate matches task 065 margin", math.isclose(1/cycles/ridge,margin)))
+        structural.append((f"batch8 {typ}: two invariant 4-column tiles", math.isclose(invariant_weight_cycles(typ,8,target,load_compute()),2*cycles)))
+    cc,ss,cp=_recommended_setup("dsv41","d26",131072,target)
+    batch=spec_verify_step(cc,target,ss,cp,4,1,"rows",2000,1)
+    structural.append(("batch4: spec sum per-op rooflines > memory-only", batch["batch_roofline"]["t"]>batch["t_mem"]))
+    streams=tg_placement_v2(cc,target,ss,cp,1,"rows",streams=4)
+    structural.append(("batch4: streams use separate per-op roofs", streams["batch_roofline"]["t"]>=streams["batch_roofline"]["t_mem"]))
     fails += selftest_v2(target, structural)
 
     # --- speculative decoding (task 031) -------------------------------------------
     for key, preset, method in (("dsv41", "d26", "dspark"), ("glm53", "q4k", "mtp")):
         cost, sb, cp = _recommended_setup(key, preset, 8192, target)
-        v2 = tg_placement_v2(cost, target, sb, cp, replicas=2, policy="least-loaded")
+        v2 = tg_placement_v2(cost, target, sb, cp, replicas=2, policy="least-loaded",use_batch_roofline=True)
         s0 = spec_tg(cost, target, sb, cp, method, 0, 0.0, samples=2000)
         structural.append((f"{key}: spec d=0 == v2 recommended TG ({s0['tps']:.3f} vs {v2['tg_tps']:.3f})",
                            abs(s0["tps"] - v2["tg_tps"]) < 1e-9))
@@ -4171,7 +4284,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--spec", metavar="D,A",
                     help="speculative decoding (task 031): draft length D, per-position acceptance A "
                          "-> verify + drafter bytes/token and t/s at the task-021 target config "
-                         "(experts x2 least-loaded, hier barrier, fp32 scales)")
+                         "(experts x1 rows, hier barrier, Q8 KV; all-local projection)")
     ap.add_argument("--spec-method", default="auto", choices=list(SPEC_METHODS),
                     help="drafter for --spec: dspark (DSV4.1), mtp (GLM-5.3), ngram; auto = per model")
     ap.add_argument("--spec-expert-reuse", type=float, default=0.0, metavar="R",
@@ -4228,7 +4341,7 @@ def main(argv: list[str] | None = None) -> int:
         preset = args.profile or ("d26" if key == "dsv41" else "q4k")
         ctx = args.ctx if args.ctx is not None else int(target["defaults"]["ctx"])
         cost, sync, cp = _recommended_setup(key, preset, ctx, target)
-        r = spec_tg(cost, target, sync, cp, args.spec_method, n_draft, alpha,
+        r = spec_tg(cost, target, sync, cp, args.spec_method, n_draft, alpha, 1, "rows",
                     samples=min(args.mc_samples, 20_000), seed=args.seed,
                     reuse=args.spec_expert_reuse)
         if args.json:
@@ -4346,7 +4459,7 @@ def main(argv: list[str] | None = None) -> int:
                                          replicas=(v2_info["streams_config"]["expert_replicas"]),
                                          policy=v2_info["streams_config"]["routing"],
                                          prior=args.prior, zipf=args.zipf_s,
-                                         samples=args.mc_samples, seed=args.seed, streams=n)
+                                         samples=args.mc_samples, seed=args.seed, streams=n, use_batch_roofline=True)
                          for n in streams] if len(streams) > 1 else []),
             "streams_config": v2_info.get("streams_config", {}),
         }

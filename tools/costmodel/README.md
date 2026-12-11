@@ -74,7 +74,10 @@ compute/DRAM/QPI ceilings, non-NUMA R4 fallback, 32-head indexer compute,
 FA repeated-row bounds and the old (default) PP attention path. The default
 projection is conditional on #42, with pre-42 alternatives also emitted.
 `m1_tg` and `m1_pp` expose explicit placement and throughput sensitivities;
-`--selftest` checks these independently. No target timing is implied.
+`--selftest` checks these independently. The #45 four-column margins also drive
+`--spec` and `--streams` per-op compute/DRAM roofs (rather than one aggregate
+compute ceiling); use `--kv q8_0` for the stream grid. The speculative CLI uses
+rows x1 and Q8 runtime KV, conditional on all-local placement. No target timing is implied.
 
 ## What it reports
 
