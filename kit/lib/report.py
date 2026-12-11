@@ -589,8 +589,10 @@ def build_report(args):
     L += ["## 11. How to run the server", "",
           "```", "bash kit/serve.sh /path/to/model.gguf", "```", "",
           "The kit never starts it. Clients send `Authorization: Bearer <key from "
-          "kit/server.env>`. KV cache is Q8_0; edit `kit/server.env` to change context, "
-          "port or thread count, then restart.", ""]
+          "kit/server.env>`. The slots, the context per slot, the KV cache type (Q8_0) and the "
+          "speculation preset for this model's family are in section 7; edit `kit/server.env` "
+          "(`LLAMA_SLOTS`, `LLAMA_CTX_PER_SLOT`, `LLAMA_DRAFT`, `LLAMA_EXTRA_ARGS`) and restart "
+          "to change them. `serve.sh` prints what it decided before the server starts.", ""]
     return "\n".join(L) + "\n"
 
 
