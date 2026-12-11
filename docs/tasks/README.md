@@ -137,7 +137,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
 | 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | merged #36 |
 | 039 | long-prefill | M3 | — Opus lane | merged #34 |
-| 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | PR #42 |
+| 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | merged #42 |
 | 041 | fa-decode-kv-split | M3 | (026) | open |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
 | 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
@@ -150,15 +150,15 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 055 | kv-placement | M2 | (018, 029, 041) — Opus | open |
 | 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | open |
 | 058 | upstream-scan | B | — Opus | merged #41 |
-| 059 | mhc-mix-fusion | M2 | (050, 013/020) — Codex | open |
-| 060 | r4-numa-opt-in | M2 | (040 #42, 025, 033, 045) | spec, after #42 |
-| 061 | tbo-subset-trim | infra | (011, 023) — Codex | PR #44 (gating) |
-| 062 | mla-kshift | B | (049) — Codex | open |
+| 059 | mhc-mix-fusion | M2 | (050, 013/020) — Codex | PR #47 (gating) |
+| 060 | r4-numa-opt-in | M2 | (040 #42, 025, 033, 045) — Codex | open |
+| 061 | tbo-subset-trim | infra | (011, 023) — Codex | merged #44 |
+| 062 | mla-kshift | B | (049) — Codex | merged #46 |
 | 063 | router-topk-fusion | M2 | (017, 022, 028) — Codex | open |
 | 064 | perf-budget-audit | analysis | (002, 021, all merged) — Codex | open |
 | 065 | kernel-margin-audit | analysis | (008…045) — Codex | merged #45 |
 | 066 | rmsnorm-quant-fusion | M2 | (018, 019) — Codex | open |
-| 067 | numa-plan-at-load | M2 | (010, 024, 040 #42) — Codex | spec, after #42 |
+| 067 | numa-plan-at-load | M2 | (010, 024, 040 #42) — Codex | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
