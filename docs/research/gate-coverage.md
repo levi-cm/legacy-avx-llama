@@ -47,7 +47,7 @@ export LLAMA_OP_DUMP=1 GGML_KERNEL_PATH=1 GGML_FA_HC_DEBUG=1 GGML_FA_PREFILL_SNB
 # same log so kernel events can be matched with the preceding graph header.
 MODEL="$TINY/tiny-deepseek41-f32-mxfp4-moe.gguf"
 bash scripts/oracle-run.sh --timeout 120 -- "$BIN/llama-cli.exe" -m "$MODEL" -p "$PROMPT" \
-    -n 4 -t 2 -tb 2 -c 256 --temp 0 --ignore-eos --no-warmup -no-cnv -st
+    -n 4 -t 2 -tb 2 -c 256 --temp 0 --ignore-eos --no-warmup -st
 bash scripts/oracle-run.sh --timeout 120 -- "$BIN/test-spec-batch-invariance.exe" -m "$MODEL" \
     -t 2 --n-max 5 --steps 5 --prompt 36 --one-batch --layer-inp 1,3
 # Use --nextn in place of --layer-inp 1,3 for the GLM verification trace.
@@ -64,6 +64,37 @@ node executed independently. Internal branches excluded from these traces
 can be inferred from dimensions and dispatch predicates where the inputs
 are known.
 
+### Observed traces
+
+The 12 native runs on PCAlina exited 0. Both fixtures gave bit-identical
+verification logits at n=2–5 with NUMA off and with two fake nodes. The
+73-token DeepSeek prompt had 348 compute-marked nodes, and its steady
+single-token decode graphs had 379. GLM's 78-token prompt and steady
+single-token graphs each had 193. The verification harness used a separate
+35-token prefill before each n=2–5 test. Counts are before CPU graph fusion.
+
+| Model and shape class | Observed types and dispatch | Fake-node execution trace |
+|---|---|---|
+| DeepSeek TG, SV, PP dense | F32 plain plus Q8_0 R4, including `attn_wo_a` with two groups and 32 output rows per group. | `CPU_NUMA_REPL_PACKED q8_0_r4_snb` for MUL_MAT and GET_ROWS. |
+| DeepSeek TG, SV, PP routed | MXFP4 × F32, ordinary repack and `repack+glu` both reported. | `CPU_NUMA_SHARD mxfp4_r4_snb` ran MUL_MAT_ID and SWIGLU_CLAMP. |
+| GLM TG, SV, PP dense | F32, Q5_0, Q5_K plain; Q4_K plain and R4; Q6_K and Q8_0 R4. These are the tensor types in the mixed Q4_K fixture. | `CPU_NUMA_REPL_PACKED` Q4_K, Q6_K and Q8_0 layouts ran MUL_MAT. |
+| GLM TG, SV, PP routed | Q4_K and Q6_K × F32, ordinary repack. | `CPU_NUMA_SHARD` Q4_K and Q6_K layouts ran MUL_MAT_ID. |
+| Both indexers | F32 Q, Q8_0 cache, F32 scores, with 256 candidate columns in the sample. Inferred from dispatch: singleton row scan can use six-row tiles when the visible run is long enough; verification uses row scan; prompts use the prefill tile. | The operator was present in both modes. The NUMA extra-buffer summary does not identify the indexer's inner loop. |
+| DeepSeek flash attention | Q8_0 K=V, DK/DV 64/64, four query heads. Direct FA after upstream row gathering at decode sizes. `fa-hc` reported singleton and short-query execution, including a 264-column gathered cache. `fa-prefill-snb` reported n=73 and 256/512 cache rows. | Same attention paths in both modes. The trace's `kv_rows=-1` is consistent with the separate graph gather. |
+| GLM flash attention | Q8_0 shared K backing, DK/DV 64/32, four query heads, 256 cache rows. `fa-hc` reported n=1–4; n=5 is past its dispatch limit. `fa-prefill-snb` reported n=78 in the CLI and n=35 in the test. | Same attention paths in both modes. The graph supplies a TOP_K_MASK and a column bound, with `kv_rows=-1`. |
+
+The native speculative CLI runs also loaded the random-weight fixtures from
+`gen_spec_tiny.py --src-dir "$TINY" --out-dir tmp/coverage/drafters`. DeepSeek
+used `--spec-type draft-dspark -md tmp/coverage/drafters/tiny-dspark-dsv41-f32.gguf`.
+The trace showed the F32 drafter/Markov graphs and four-token target
+verification. GLM used the generated `tiny-glm-dsa-mtp-f32.gguf` with
+`--spec-type draft-mtp` and showed the `mtp_*` layer, including the F32
+embedding gather, concatenation and `eh_proj` matmul. Both were run at
+`-n 12 -t 2 -tb 2 -td 2 -tbd 2 --spec-draft-n-max 3 --spec-draft-p-min 0`,
+with the CLI flags above and each NUMA setting. The F32 GLM draft run
+supplements the Q4_K trunk trace. These draft runs establish path execution,
+while the separate fixed verification batches provide the bitwise oracle.
+
 ## Model graph coverage matrix
 
 The shape classes below describe the graph paths. Quantized inputs generally
@@ -74,7 +105,8 @@ combination.
 | Op and types | Shape and CPU path | SDE coverage and gaps |
 |---|---|---|
 | MUL_MAT, Q8_0 × F32 | DeepSeek dense and shared projections, including grouped 3-D `wo_a`. R4 and plain fallbacks, singleton, small batch and PP. | **Kernel** TBO Q8 repack including grouped/permuted A/B shapes, the dedicated Q8 unit, packed NUMA probes and mixed-DSV4.1 NUMA **graph** check. |
-| MUL_MAT, Q4_K/Q6_K × F32 | GLM K-quant dense, gate/shared projections and output, subject to shape eligibility. R4 per-column and PP or plain fallback. | **Kernel** TBO K-quant R4/standard groups. DSV4.1 mixed fixture also uses these in NUMA; no GLM Q4_K whole-graph check under SDE. |
+| MUL_MAT, Q4_K/Q6_K × F32 | GLM K-quant dense, shared FFN and output projections, subject to shape eligibility. R4 per-column and PP or plain fallback. | **Kernel** TBO K-quant R4/standard groups. DSV4.1 mixed fixture also uses these in NUMA; no GLM Q4_K whole-graph check under SDE. |
+| MUL_MAT, Q5_0/Q5_K × F32 | GLM Q4_K fixture's mixed-weight projections. Plain dispatch in TG, SV and PP. | **Native** TBO cases, omitted by the routine TBO type set. Native model traces cover execution. |
 | MUL_MAT, F32/BF16/F16 × F32 | Plain router, light projections and GLM absorbed MLA. Includes strided per-head and small-output classes as well as regular projections. | **Kernel** canonical plain TBO and tiled/FP conversion units. **Graph** reference variants for model projections; other strided/type combinations are **native**. |
 | MUL_MAT, Hadamard hint, F32 × F32 | Cache rotations in DeepSeek Q8 attention and GLM indexer. A power-of-two transform lowered to FWHT inside the CPU matmul dispatcher. | **Graph** default Q8 KV and GLM indexer formulas. Canonical TBO MUL_MAT alone does not test the Hadamard hint. |
 | MUL_MAT_ID / GLU, MXFP4 × F32, I32 IDs | DeepSeek expert gate/up/down, singleton, small batches and PP. Fused clamp SwiGLU when the graph and buffer permit; R4 or plain fallback for routed projections. | **Kernel** MXFP4 matmul-ID and fused-GLU unit; **graph** bitwise DSV4.1 verification with ordinary and fake-NUMA buffers. |
@@ -87,7 +119,7 @@ combination.
 | DSV4_HC_MIX/PRE/COMB/POST, F32 | DeepSeek only, four residual streams; fused F32 mix versus matmul plus explicit combine, 20 Sinkhorn iterations, per-token reduction and mix. | **Kernel** tiny-ops and TBO HC_MIX. **Graph** F32 mHC and D26 alternative, including planted formula errors. |
 | ROPE, ROPE_BACK, F32; RMS_NORM, NORM, F32 | Both models use interleaved RoPE and F32 activations. DeepSeek uses partial tail rotation, inverse attention rotation and compressed RoPE bases. GLM uses input/indexer and distinct MLA latent normalization. | **Kernel** rope layouts, offsets/inverse and norm units; **graph** architecture-specific formula stress. The tiny variants have no DeepSeek long-context YaRN. |
 | ADD, MUL, DIV, SUM_ROWS, SCALE, CLAMP, SQRT, UNARY, SOFT_MAX, F32 | Per-token broadcast/output operations, routing, mHC, compressor and Engram branches; masked/softmax rows in the compressor. | **Kernel** arithmetic and reductions in tiny-ops and filtered TBO. **Graph** routing, mHC, compressor and Engram; individual layout/path combinations vary. |
-| CONT, CONCAT, DUP, REPEAT, FILL | F32 activation and state tensors, F16 masks, Q8 cache rows. DeepSeek uses quantized concatenation to broadcast the window in short verification batches and gather compressed rows. | **Kernel** canonical CONT; **graph/exercise** cache and feature assembly. Quantized/strided CONCAT and other noncanonical copies have **native** cases where supported. |
+| CONT, CONCAT, REPEAT, FILL | F32 activation/state tensors, I32 contiguous indices, F16 masks, Q8 cache rows. DeepSeek uses quantized concatenation to broadcast the window in short verification batches and gather compressed rows. | **Kernel** canonical CONT, **graph/exercise** cache and feature assembly. Quantized/strided CONCAT and other noncanonical copies have **native** cases where supported. |
 
 ## Gate steps
 
@@ -163,7 +195,7 @@ therefore establish SDE coverage only.
    coverage.
 4. **GLM Q4_K with NUMA and drafting.** Q4_K R4 kernel cases and the mixed
    DeepSeek NUMA fixture cover the arithmetic and placement components; the
-   gate has no same-arch GLM Q4_K NUMA model oracle. Other native shape
-   coverage includes the full TBO suite, wider expert routing maps, grouped
-   mask selection and noncanonical copies. Those cases are independent of
-   the SDE subset.
+   gate has no same-arch GLM Q4_K NUMA model oracle. The native verification
+   passed, while plain Q5_0/Q5_K projections in that fixture remain outside the
+   routine SDE filters. Other native shape coverage includes wider expert
+   routing maps, grouped mask selection and noncanonical copies.
