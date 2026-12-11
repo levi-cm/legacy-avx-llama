@@ -2,6 +2,15 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)
 
+# Sandy Bridge (AVX1) is the only target ISA of this fork. MSVC's x64 default is /arch:SSE2, which
+# allows the compiler to auto-vectorize one of our TUs with AVX2 behind a runtime __isa_available
+# guard -- AVX2 bytes inside our own object files, which the ISA scan cannot tell from an ISA bug
+# (task 001 F1/F2). Compile every translation unit of this tree for AVX1 and nothing above it.
+if (MSVC AND (CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x86_64h|i[3-6]86)$"))
+    add_compile_options(/arch:AVX)
+    message(STATUS "Sandy Bridge target ISA: /arch:AVX for all targets")
+endif()
+
 ### llama.cpp version
 set(LLAMA_VERSION_MAJOR 1)
 set(LLAMA_VERSION_MINOR 1)

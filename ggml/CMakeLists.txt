@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 
 project("ggml" C CXX ASM)
 
+# Sandy Bridge (AVX1) is the only target ISA of this fork (see the top-level CMakeLists.txt and
+# task 001 F1/F2). Repeating the flag here keeps standalone ggml builds honest: MSVC's default
+# /arch:SSE2 lets the compiler emit AVX2 into our objects behind an __isa_available guard.
+if (MSVC AND (CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x86_64h|i[3-6]86)$"))
+    add_compile_options(/arch:AVX)
+endif()
+
 ### GGML Version
 set(GGML_VERSION_MAJOR 1)
 set(GGML_VERSION_MINOR 2)
