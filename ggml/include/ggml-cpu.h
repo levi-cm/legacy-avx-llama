@@ -70,6 +70,21 @@ extern "C" {
     // layout of a tensor in a NUMA buffer (replicas or shards): the repack traits' layout name (e.g. "q8_0_r4_snb"),
     // "standard" for the GGUF layout, NULL if the tensor is not in a NUMA buffer (tests/diagnostics)
     GGML_BACKEND_API const char *               ggml_backend_cpu_numa_tensor_layout(const struct ggml_tensor * tensor);
+    // task 055: KV caches replicated per node (on by default with REPLICATE, GGML_NUMA_REPL_KV=0 turns it off):
+    // buffer type for llama's KV caches / recurrent-free memory; NULL unless on. Graph writes (SET_ROWS) go to
+    // every replica, other writing ops are mirrored; reads use the thread's node replica.
+    GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_kv_buffer_type(void);
+    // task 055/076: single-copy GET_ROWS tables (the DSV4.1 Engram table, chosen by llama's load planner; with an
+    // explicit GGML_NUMA_REPL_MAX_MIB the tables above it) row-sharded by node (GGML_NUMA_ROWS=0 turns it off):
+    // standard layout, node k's row range mbind-ed to node k; NULL unless on
+    GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_rows_buffer_type(void);
+    // bytes of node `node`'s part of a row-sharded tensor incl. the last node's tail page (metadata-only tensors too)
+    GGML_BACKEND_API size_t                     ggml_backend_cpu_numa_rows_alloc_size(const struct ggml_tensor * tensor, int node);
+    // node `node`'s rows [*row0, *row1) of a row-sharded tensor and their address; NULL if not row-sharded (tests)
+    GGML_BACKEND_API void *                     ggml_backend_cpu_numa_rows_part(const struct ggml_tensor * tensor, int node,
+                                                                                int64_t * row0, int64_t * row1);
+    // test hook: GET_ROWS on a row-sharded tensor calls fn(ith, row) for every row it fetches (NULL: off)
+    GGML_BACKEND_API void                       ggml_backend_cpu_numa_rows_set_trace(void (*fn)(int ith, int64_t row));
 
     GGML_BACKEND_API struct ggml_tensor * ggml_new_i32(struct ggml_context * ctx, int32_t value);
     GGML_BACKEND_API struct ggml_tensor * ggml_new_f32(struct ggml_context * ctx, float value);

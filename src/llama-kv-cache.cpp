@@ -221,6 +221,9 @@ llama_kv_cache::llama_kv_cache(
             dev_name = ggml_backend_dev_name(dev);
         }
 
+        // task 055: with `--numa replicate` a CPU cache gets one replica per NUMA node (CPU_NUMA_KV)
+        buft = llama_numa_kv_buft(buft);
+
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
         ggml_context * ctx = ctx_for_buft(buft);
