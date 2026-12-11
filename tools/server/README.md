@@ -72,6 +72,12 @@ Two things to know:
   `llama_kv_cache_dsv4::get_can_shift()` / `llama_kv_cache_dsa::get_can_shift()` return false and the
   request is answered from a full re-prefill. `ctx_shift` is off by default for the same family.
 
+### Waiting for a router model to unload
+
+`POST /models/unload` returns after requesting shutdown. Use `POST /models/unload?wait=1`
+or `?wait=true` to wait until the stopped process exits and releases its slot. A subsequent
+load can then use that slot under `--models-max`.
+
 ### Threads
 
 The thread defaults are unchanged (physical cores). They are *not* tuned for the target: the field

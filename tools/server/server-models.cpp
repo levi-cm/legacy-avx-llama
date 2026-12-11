@@ -1595,7 +1595,7 @@ void server_models::on_child_log(const std::string & name, const std::string & l
     }
 }
 
-void server_models::unload(const std::string & name) {
+void server_models::unload(const std::string & name, bool wait_for_exit) {
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
     if (it != mapping.end()) {
@@ -1616,7 +1616,14 @@ void server_models::unload(const std::string & name) {
                 it->second.subproc->terminate();
             }
             request_stop(name, !loading);
-            // status change will be handled by the monitor
+            if (wait_for_exit) {
+                // Identify the stopped child under the same lock as request_stop.
+                auto proc = it->second.subproc;
+                cv.wait(lk, [this, &name, &proc]() {
+                    auto current = mapping.find(name);
+                    return current == mapping.end() || current->second.subproc != proc || !current->second.meta.is_running();
+                });
+            }
         } else {
             SRV_WRN("model instance name=%s is not running\n", name.c_str());
         }
@@ -2626,7 +2633,8 @@ void server_models_routes::init_routes() {
             res_err(res, format_error_response("model is not running", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        models.unload(model->name);
+        const std::string wait = req.get_param("wait");
+        models.unload(model->name, wait == "1" || wait == "true");
         res_ok(res, {{"success", true}});
         return res;
     };
