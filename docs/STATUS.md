@@ -28,6 +28,10 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **User request: many Astra lanes** — 14 lanes on Codex `gpt-6.2-astra`, reasoning xhigh, serviceTier priority (fast),
+  tasks 082–095 (FA decode V accumulators, Q4_K GCC spills, GLM MTP indexer, threadpool stress, long-context KV tests, Linux gate on the
+  Athlon, kit calibration, gate wall time, upstream scan 2, GLM sparse prefill, HT policy, serving determinism, drafter NUMA plan, owner run
+  guide). PCAlina limits unchanged (≤ 2 builds, ≤ 4 runs, 1–2 threads).
 - 2026-12-11 · **027 merged (#70)**: merge-gate item 2 enforced on Windows — `snb_scan.py --objs BUILD_DIR` scans the project's own
   objects with per-function attribution (dumpbin COMDAT symbols); new gate stage `scan-objects` FAILs on any hit not in the reviewed
   `docs/toolchain/scan-allow.txt` (`object:function:mnemonic # reason`); the binary scan stays WARN and says why (CRT/STL only).
@@ -504,6 +508,20 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 | 076 numa-plan-kv-engram (Opus) | claude | #62 | **merged** |
 | 077 graph-reference-review (Opus) | claude | #67 | **merged** |
 | 078 server-lan-review (Opus) | claude | #64 | **merged** |
+| 082 fa-decode-vacc (Astra xhigh, priority) | codex | – | running |
+| 083 q4k-gemv-gcc (Astra xhigh, priority) | codex | – | running |
+| 084 glm-mtp-indexer (Astra xhigh, priority) | codex | – | running |
+| 085 threadpool-stress (Astra xhigh, priority) | codex | – | running |
+| 086 kv-long-context (Astra xhigh, priority) | codex | – | running |
+| 087 linux-gate-athlon (Astra xhigh, priority) | codex | – | running |
+| 088 kit-calibration (Astra xhigh, priority) | codex | – | running |
+| 089 gate-wall-time (Astra xhigh, priority) | codex | – | running |
+| 090 upstream-scan-2 (Astra xhigh, priority) | codex | – | running |
+| 091 glm-prefill-sparse (Astra xhigh, priority) | codex | – | running |
+| 092 ht-thread-policy (Astra xhigh, priority) | codex | – | running |
+| 093 serving-determinism (Astra xhigh, priority) | codex | – | running |
+| 094 drafter-numa (Astra xhigh, priority) | codex | – | running |
+| 095 owner-run-guide (Astra xhigh, priority) | codex | – | running |
 | 056 numa-review (Opus) | claude | #63 | **merged** |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
