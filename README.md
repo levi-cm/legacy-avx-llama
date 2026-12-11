@@ -36,11 +36,15 @@ of the target.
 
 ```bash
 cmake -B build -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF \
+      -DGGML_OPENMP=OFF \
       -DCMAKE_C_FLAGS=-march=sandybridge -DCMAKE_CXX_FLAGS=-march=sandybridge
 cmake --build build -j 4
 ```
 
-On the target itself the field kit (coming in M1) does this plus tuning and tests.
+`GGML_OPENMP=OFF` is required: with OpenMP, `ggml_barrier` is `#pragma omp barrier` and the engine's own
+threadpool (NUMA-aware hierarchical barrier, per-node thread pinning, `--numa replicate`) never runs.
+
+On the target itself the field kit (`kit/run.sh`, see `kit/README.md`) does this plus tuning and tests.
 
 ## Gate (is this tree mergeable from the ISA side?)
 
@@ -55,14 +59,15 @@ It runs three stages and prints one table (also written to `tmp/gate/<timestamp>
 with one log per step):
 
 1. **build** — SNB flags. Windows: `scripts/snb-build.sh` (MSVC, `/arch:AVX`, build-slot lock).
-   Linux: `cmake -march=sandybridge` with `GGML_AVX2=FMA=F16C=BMI2=AVX512=OFF`, `-j2`, `nice`.
+   Linux: `cmake -march=sandybridge` with `GGML_AVX2=FMA=F16C=BMI2=AVX512=OPENMP=OFF`, `-j2`, `nice`.
 2. **scan** — `docs/toolchain/snb_scan.py` over every `bin/*.exe`, `bin/*.dll` (Windows) or
 executable/`.so` (Linux): forbidden mnemonics, 256-bit integer (AVX2) forms, AVX-512 masks,
 reported per binary with the enclosing function where the disassembler provides symbols.
 3. **tests** — each test binary under the ISA oracle (Intel SDE `-snb` on Windows,
    `qemu-x86_64 -cpu SandyBridge` on Linux), with a timeout per test; exit codes decide,
-   not log text. `test-backend-ops` is reported SKIPPED while there is no reference backend
-   (it skips the CPU backend and would otherwise "pass" without testing anything).
+   not log text. `test-backend-ops` runs as `scripts/tbo.sh --sde-subset` on Windows (CPU vs the
+   CPU `use_ref` reference path; plain `test-backend-ops` without `-b CPU` skips the CPU backend
+   and would "pass" without testing anything).
    Tools get a `--version` smoke test.
 
 Exit 0 only when build, scan and every test pass. On Windows the static scan is advisory
