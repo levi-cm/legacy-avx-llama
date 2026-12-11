@@ -421,7 +421,9 @@ void common_apply_tune_profile(common_params & params) {
 
     llama_tune_profile profile;
     if (!llama_tune_profile_load(path, profile)) {
-        LOG_WRN("%s: ignoring machine profile %s: %s\n", __func__, path.c_str(), profile.error.c_str());
+        // unconditional: a profile the user asked for that cannot be read must not be silent
+        std::fprintf(stderr, "%s: ignoring machine profile %s: %s\n", __func__, path.c_str(),
+                     profile.error.c_str());
         return;
     }
 
