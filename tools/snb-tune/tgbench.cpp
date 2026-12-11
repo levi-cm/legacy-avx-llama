@@ -585,6 +585,8 @@ TgResults run_tg_benchmarks(const Topology & topo, const TgParams & params,
     // --- synthetic weights, one buffer per node, bound to that node -----------------------
     std::vector<uint8_t *> node_w(nn, nullptr);
     int bind_ok = 0;
+    int bind_failed = 0;
+    int bind_errno = 0;
     int bind_unavailable = 0;
     for (std::size_t i = 0; i < nn; ++i) {
         uint8_t * w = static_cast<uint8_t *>(alloc_bytes(weights_bytes));
@@ -599,9 +601,22 @@ TgResults run_tg_benchmarks(const Topology & topo, const TgParams & params,
             ++bind_ok;
         } else if (rc < 0) {
             ++bind_unavailable;
+        } else {
+            ++bind_failed;
+            if (bind_errno == 0) {
+                bind_errno = rc;
+            }
         }
+        // First touch decides placement when mbind did not work: do it from a thread pinned to the
+        // node, otherwise every buffer lands on whichever node the main thread runs on and the
+        // per-node points would measure remote reads.
+        const bool touch_pinned = rc != 0 && !topo.nodes[i].cpus.empty() &&
+                                  platform::pin_current_thread(topo.nodes[i].cpus.front());
         std::uint64_t seed = params.seed + 1000 * (i + 1);
         fill_weights(w, (std::size_t) ngroups, k_nb, seed);  // also makes the pages resident
+        if (touch_pinned) {
+            platform::unpin_current_thread();
+        }
         node_w[i] = w;
     }
     bool have_weights = nn > 0 && node_w[0] != nullptr;
@@ -614,6 +629,12 @@ TgResults run_tg_benchmarks(const Topology & topo, const TgParams & params,
             free_bytes(w);
         }
         return res;
+    }
+    if (bind_failed > 0) {
+        warnings.push_back("TG benchmark: mbind failed for " + std::to_string(bind_failed) +
+                           " node buffer(s) (errno " + std::to_string(bind_errno) +
+                           "); the buffers were first-touched on their node instead, but expect some "
+                           "remote reads - check the thread counts against the bandwidth matrix");
     }
     if (bind_unavailable > 0) {
         warnings.push_back("TG benchmark: no memory binding on this platform, the weights are local by "

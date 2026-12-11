@@ -920,12 +920,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
-    // task 033: fill the gaps from the machine profile before the cpu params are resolved, so the
-    // profile's thread counts take part in the cpumask/role-model postprocessing below
-    common_apply_tune_profile(params);
-
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
+
+    // task 033: fill the gaps from the machine profile *after* the batch pool inherited the CPU
+    // parameters (mask/prio/poll) from the generation pool - a profile that only supplies a batch
+    // thread count must not cost the user's -C/-Cr/--poll/--prio batch inheritance.
+    common_apply_tune_profile(params);
 
     postprocess_cpu_params(params.speculative.draft.cpuparams,       &params.cpuparams);
     postprocess_cpu_params(params.speculative.draft.cpuparams_batch, &params.cpuparams_batch);

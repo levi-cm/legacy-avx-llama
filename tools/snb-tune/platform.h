@@ -18,6 +18,10 @@ double now_seconds(void);
 // Pins the calling thread to one logical CPU. Returns false if the OS refused.
 bool pin_current_thread(int cpu);
 
+// Restores the affinity the process started with (after a pin_current_thread() for a first-touch
+// fill). Returns false when nothing was pinned or the OS refused.
+bool unpin_current_thread(void);
+
 // Binds an anonymous memory range to a NUMA node.
 // Returns 0 on success, >0 on OS error (errno / GetLastError), -1 if the
 // platform or the build has no memory binding (Windows dev fallback).
