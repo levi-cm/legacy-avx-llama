@@ -101,7 +101,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | open |
 | 033 | autotune-apply | M1 | (006, 015, 009) | open |
 | 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
-| 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | open |
+| 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | PR |
 | 036 | multi-stream-serving | B | (008, 013) | open |
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
 
