@@ -21,14 +21,14 @@ test run, **[M]** cost model (`tools/costmodel.py`), **[I]** reasoning.
   holds one byte-identical copy of the **repacked** bytes per node. `CPU_NUMA_SHARD` (#29) now uses the same generic
   lookup instead of CPU_REPACK only. Plain `CPU_NUMA_REPL` stays *after* the layout types for standard-layout weights.
 * **Done for** MXFP4 R4 (dense MUL_MAT, experts sharded or replicated, fused MoE GLU) and Q8_0 R4 (dense MUL_MAT TG/PP,
-  GET_ROWS, the tied-output view). #32's guard is removed. Q4_K / Q6_K / IQ4 repacks (025b/034/035) plug in by
+  GET_ROWS, the tied-output view). #32's guard is removed. Q4_K (#25), Q4_0/IQ4 (#33) and Q6_K (034) repacks plug in by
   implementing 5 virtuals (§5, protocol in `docs/tasks/README.md`).
 * **Bit-exact by construction**, verified: replicas = the layout buffer's bytes, outputs = the x1 kernel's outputs, and
   logits are byte-identical NUMA off vs on, with repack on and off, on 8 tiny models.
 * **Cost model [M]:** DSV4.1 d26 keeps 9.24 t/s (v1 `expert_rows`; v2 grid 8.84 t/s with the hier barrier) **and**
   drops the Q8_0 fp16 LUT from the dense path. The compute ceiling moves from 39.5 t/s (LUT) to 55.8 t/s (fp32
   scales) when every format has a repack. The "kernel wins" branch of the old either/or (dense x1 repacked,
-  interleaved) is 8.02 … 5.56 t/s (overlap … no-overlap). GLM-5.3 q4k gets the same once 025b/034 adopt the hook:
+  interleaved) is 8.02 … 5.56 t/s (overlap … no-overlap). GLM-5.3 q4k gets the same once #25's Q4_K R4 (and 034) adopt the hook:
   5.03 t/s vs 5.10 … 3.49 t/s. §6.
 
 ## 1. What was there (main @ e8debe5 + #32 fd1a181)
@@ -111,7 +111,8 @@ Measured probe results (2 fake nodes, `test-numa-repack`) [V]:
 | MXFP4 rows % 4 != 0 | MUL_MAT | CPU_NUMA_REPL | standard |
 | MXFP4 experts | MUL_MAT_ID | CPU_NUMA_SHARD | mxfp4_r4_snb |
 | Q8_0 experts | MUL_MAT_ID | CPU_NUMA_SHARD | standard (#32 has no MUL_MAT_ID) |
-| Q4_K dense | MUL_MAT | CPU_NUMA_REPL | standard (no SNB Q4_K repack yet) |
+| Q4_K / Q4_0 dense | MUL_MAT | CPU_REPACK (x1: #25 / #33 R4 layouts do not opt in yet) | q4_K / q4_0 R4 |
+| Q6_K dense | MUL_MAT | CPU_NUMA_REPL | standard (no SNB Q6_K repack yet) |
 
 On the tiny DSV4.1 MXFP4-MoE model (`GGML_NUMA_TRACE=1`): 49 Q8_0 weights in CPU_NUMA_REPL_PACKED/q8_0_r4_snb, all 12
 MXFP4 expert tensors in CPU_NUMA_SHARD/mxfp4_r4_snb, and in CPU_NUMA_REPL 4 F32 router weights plus the 4 Q8_0
@@ -164,7 +165,7 @@ follow-up, only if a model's dense part stops fitting x4.
   Q8_0), Qwen3-MoE, GLM-DSA (MXFP4-MoE, Q4_K), DeepSeek2, Llama Q8_0 and an MXFP4-dense Llama: all byte-identical
   within each repack setting. Non-NUMA logits are also byte-identical to the pre-040 build. Details in the PR.
 
-## 5. Plugging in a new repack format (Q4_K 025b, Q6_K 034, IQ4/Q4_0 035)
+## 5. Plugging in a new repack format (Q4_K #25, IQ4/Q4_0 #33, Q6_K 034)
 
 1. Its buffer type's `extra_buffer_type` implements `layout_traits(t)` = what its `init_tensor` installs for `t`.
 2. Its traits implement `layout_name`, `repack` (standard → layout into `t->data`), `repacked_size`, and
@@ -194,9 +195,9 @@ and the v2 grid with `--routing rows --barrier hier --scales {lut,fp32}`:
 
 | GLM-5.3 q4k | placement | TG t/s (v1) | v2 hier | compute ceiling |
 |---|---|---:|---:|---:|
-| placement wins (today: no SNB Q4_K/Q6_K repack yet) | `expert_rows` | 5.03 | 4.88 | 11.2 (lut) |
-| kernel wins (if 025b/034 had no NUMA hook) | `dense_x1` | 5.10 overlap … 3.49 no-overlap | – | – |
-| 040 hook + 025b/034 | `expert_rows` | 5.03 | 4.88 | 15.8 (fp32) |
+| placement wins (main before #25: Q4_K plain replicas) | `expert_rows` | 5.03 | 4.88 | 11.2 (lut) |
+| **kernel wins = main today** (#25 Q4_K R4 not NUMA-aware: dense Q4_K x1 in CPU_REPACK) | `dense_x1` | 5.10 overlap … 3.49 no-overlap | – | – |
+| 040 hook adopted by #25 (+ 034) | `expert_rows` | 5.03 | 4.88 | 15.8 (fp32) |
 
 TG on the target is memory-bound in every row, so the cost model's TG does not move with the kernel. The kernel moves
 the compute ceiling: the Q8_0 share of DSV4.1 compute drops from 1.06 G to 0.71 G cycles/token, and the 802 M fp16-LUT
