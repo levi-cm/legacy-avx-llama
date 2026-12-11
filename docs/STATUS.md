@@ -378,7 +378,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 049 prefix-cache | pi | #38 | **merged** |
 | 050 dsv41-drift (Opus) | claude | #43 | **merged** (not a bug) |
 | 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
-| 055 kv-placement (Opus) | – | – | starting |
+| 055 kv-placement (Opus) | claude | #57 | done; conflicts with #53 → task 076 reconciles |
+| 076 numa-plan-kv-engram (Opus) | – | – | spec; after #53 |
 | 056 numa-review (Opus) | – | – | starting |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
