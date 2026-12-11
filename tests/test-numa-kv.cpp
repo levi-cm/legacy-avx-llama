@@ -25,6 +25,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -407,6 +408,51 @@ static void test_read(ggml_backend_t be, ggml_backend_buffer_type_t kv_buft, con
     ggml_free(ctx_a);
 }
 
+// Q=K=0: attention is the mean of the visible V rows. Only one visible
+// row is nonzero (exactly representable in q8_0), so losing it, skipping a
+// partial chunk or counting a masked column changes the answer.
+static void test_long_attention(ggml_backend_t be, ggml_backend_buffer_type_t kv_buft,
+                                int n_kv, int visible, int hint, int marker_col) {
+    constexpr int width = 32;
+    ggml_init_params ip = { 12 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * cache = ggml_init(ip);
+    ggml_context * graph = ggml_init(ip);
+    ggml_tensor * k = ggml_new_tensor_2d(cache, GGML_TYPE_Q8_0, width, n_kv);
+    ggml_tensor * v = ggml_dup_tensor(cache, k);
+    ggml_tensor * q = ggml_new_tensor_3d(graph, GGML_TYPE_F32, width, 1, 2);
+    ggml_tensor * mask = ggml_new_tensor_1d(graph, GGML_TYPE_F16, n_kv);
+    ggml_tensor * out = ggml_flash_attn_ext(graph, q, k, v, mask, 1.0f, 0.0f, 0.0f);
+    ggml_flash_attn_ext_set_n_kv_max(out, hint);
+
+    ggml_backend_buffer_t cb = ggml_backend_alloc_ctx_tensors_from_buft(cache, kv_buft);
+    ggml_backend_buffer_t gb = ggml_backend_alloc_ctx_tensors_from_buft(graph, ggml_backend_cpu_buffer_type());
+    GGML_ASSERT(cb && gb);
+    ggml_backend_buffer_clear(cb, 0);
+    ggml_backend_buffer_clear(gb, 0);
+    const std::vector<float> marker(width, 127.0f);
+    std::vector<uint8_t> row(v->nb[1]);
+    ggml_quantize_chunk(v->type, marker.data(), row.data(), 0, 1, width, nullptr);
+    ggml_backend_tensor_set(v, row.data(), marker_col * v->nb[1], row.size());
+    std::vector<ggml_fp16_t> m(n_kv, ggml_fp32_to_fp16(-INFINITY));
+    std::fill_n(m.begin(), visible - 1, ggml_fp32_to_fp16(0.0f));
+    m.at(marker_col) = ggml_fp32_to_fp16(0.0f);
+    ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
+
+    compute(be, out);
+    std::vector<float> result(ggml_nelements(out));
+    ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
+    const float want = 127.0f / visible;
+    for (float val : result) {
+        CHECK(std::fabs(val - want) <= want * 2e-7f,
+              "n_kv=%d visible=%d hint=%d marker_col=%d: got %.9g, expected %.9g",
+              n_kv, visible, hint, marker_col, val, want);
+    }
+    ggml_backend_buffer_free(gb);
+    ggml_backend_buffer_free(cb);
+    ggml_free(graph);
+    ggml_free(cache);
+}
+
 // --- 4: row-sharded table --------------------------------------------------------------------------
 
 static std::mutex g_trace_mu;
@@ -577,6 +623,23 @@ int main() {
     for (const auto & c : cases) {
         test_read(be, kv_buft, c, rng);
     }
+
+    printf("long attention (512-row grid, 65536-column sparse list):\n");
+    // Two query heads sharing one KV head give one unit. With two workers
+    // the production grid splits after each 512 rows (no forced chunk count).
+    for (int n : { 511, 512, 513, 16383, 16384, 16385 }) {
+        test_long_attention(be, kv_buft, n, n - 1, n - 1, n - 1);
+    }
+    // A fully masked trailing chunk must contribute neither weight nor NaNs.
+    test_long_attention(be, kv_buft, 1025, 512, 512, 511);
+    // A single worker scans the entire mask into one list. Test the hint
+    // below/at/above the list cap and a caller that undercounts by one.
+    ggml_backend_cpu_set_n_threads(be, 1);
+    for (int hint : { 65535, 65536, 65537 }) {
+        test_long_attention(be, kv_buft, 65538, hint, hint, 65537);
+    }
+    test_long_attention(be, kv_buft, 65538, 65537, 65536, 65537);
+    ggml_backend_cpu_set_n_threads(be, g_threads);
 
     printf("row-sharded tables:\n");
     test_rows(be, rows_buft, GGML_TYPE_F32,   64,  1000, 96,  rng);
