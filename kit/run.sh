@@ -46,6 +46,8 @@ usage: bash kit/run.sh [options]
   --bench-timeout SEC   hard limit per llama-bench run with --model (default: 900)
   --bench-threads LIST  thread counts for llama-bench (default: nproc/8,nproc/4,nproc/2,nproc)
   --bench-preset P      quick (pp512/tg32) or full (pp4096/tg128), default: quick
+  --profile-tokens N    decode tokens per per-op profile run (default: 32)
+  --no-profile          skip the per-op profile runs (stage 7)
   --no-sudo             never use sudo (dmidecode and apt are skipped)
   -h, --help            this text
   --version             print the kit version
@@ -71,6 +73,8 @@ TEST_TIMEOUT=1800
 BENCH_TIMEOUT=900
 BENCH_THREADS=""
 BENCH_PRESET=quick
+PROFILE_TOKENS=32
+PROFILE_RUNS=1
 NO_SUDO=0
 
 while [ $# -gt 0 ]; do
@@ -102,6 +106,9 @@ while [ $# -gt 0 ]; do
         --bench-threads=*) BENCH_THREADS=${1#*=} ;;
         --bench-preset) BENCH_PRESET=${2:-}; shift ;;
         --bench-preset=*) BENCH_PRESET=${1#*=} ;;
+        --profile-tokens) PROFILE_TOKENS=${2:-}; shift ;;
+        --profile-tokens=*) PROFILE_TOKENS=${1#*=} ;;
+        --no-profile) PROFILE_RUNS=0 ;;
         --no-sudo) NO_SUDO=1 ;;
         --version) printf 'field kit %s\n' "$KIT_VERSION"; exit 0 ;;
         -h|--help) usage; exit 0 ;;
@@ -490,6 +497,33 @@ stage_scan() {
     fi
 }
 
+# Threads for the per-op profile runs (task 038): the tuned figure from the autotune profile when
+# there is one (the thread count of the node-0 bandwidth point, times the number of nodes, capped
+# by its own max_threads), else empty so the caller falls back to the largest --bench-threads entry.
+profile_threads() {
+    local f=$OUT/profile.json
+    [ -n "$PY" ] && [ -f "$f" ] || return 0
+    "$PY" - "$f" <<'EOF' 2>/dev/null
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+topo = d.get("topology") or {}
+nodes = topo.get("nodes") or []
+local = ((d.get("bw_gbs") or {}).get("local") or [])
+per = 0
+if local:
+    per = max([int(r.get("threads") or 0) for r in (local[0].get("results") or [])] or [0])
+total = per * max(len(nodes), 1)
+cap = int(((d.get("config") or {}).get("max_threads")) or 0)
+if cap and total > cap:
+    total = cap
+if total > 0:
+    print(total)
+EOF
+}
+
 test_ops_filter() {
     # Op types that matter for M1; test-backend-ops -o takes exact op names.
     printf 'MUL_MAT,MUL_MAT_ID,GET_ROWS,RMS_NORM,MUL,ADD,SOFT_MAX,ROPE,FLASH_ATTN_EXT,CPY,GLU'
@@ -623,6 +657,27 @@ stage_bench() {
         else
             say "[dry-run] (no tiny-model generator in this tree: tiny smoke would be skipped)"
         fi
+        if [ "$PROFILE_RUNS" = 1 ]; then
+            for _numa in distribute replicate; do
+                for _barrier in flat hier; do
+                    _thr=$(profile_threads)
+                    [ -z "$_thr" ] && _thr=${bench_threads##*,}
+                    run env GGML_CPU_PROFILE=1 "LLAMA_PROFILE_OUT=$OUT/op-profile/tiny-$_numa-$_barrier" \
+                        "GGML_BARRIER=$_barrier" "$BIN/llama-cli" \
+                        -m "${tiny:-$OUT/tiny/<generated>.gguf}" -t "$_thr" \
+                        -n "$PROFILE_TOKENS" -c 512 --temp 0 --no-warmup -st --numa "$_numa" \
+                        -p "The quick brown fox jumps over the lazy dog."
+                done
+            done
+            if [ -n "$MODEL" ]; then
+                _thr=$(profile_threads)
+                [ -z "$_thr" ] && _thr=${bench_threads##*,}
+                run env GGML_CPU_PROFILE=1 "LLAMA_PROFILE_OUT=$OUT/op-profile/real-distribute-flat" \
+                    GGML_BARRIER=flat "$BIN/llama-cli" -m "$MODEL" -t "$_thr" \
+                    -n "$PROFILE_TOKENS" -c 2048 --temp 0 --no-warmup -st --numa distribute \
+                    -p "The quick brown fox jumps over the lazy dog."
+            fi
+        fi
         if [ -n "$MODEL" ]; then
             run "${real_cmd[@]}"
             run numactl --interleave=all "${real_cmd[@]}"
@@ -694,9 +749,66 @@ stage_bench() {
         notes+=("no --model: real-model bench skipped")
     fi
 
+    # per-op profile: one short decode run per NUMA x barrier mode (task 038)
+    if [ "$PROFILE_RUNS" = 1 ]; then
+        local prof_out prof_ok prof_bad
+        prof_out=$(bench_op_profile "$tiny" "$bench_threads")
+        prof_ok=${prof_out%% *}
+        prof_bad=${prof_out##* }
+        if [ "${prof_bad:-0}" -gt 0 ]; then
+            warn=1
+            notes+=("op profile: ${prof_ok:-0} ok, ${prof_bad} failed (see report/op-profile/)")
+        elif [ "${prof_ok:-0}" -gt 0 ]; then
+            notes+=("op profile: ${prof_ok} runs in report/op-profile/")
+        fi
+    else
+        notes+=("op profile skipped (--no-profile)")
+    fi
+
     if [ "$warn" = 1 ]; then st WARN "$(join_detail '; ' "${notes[@]}")"
     else st OK "$(join_detail '; ' "${notes[@]}")"
     fi
+}
+
+# task 038: per-op profile for every NUMA x barrier mode, at the tuned thread count. Runs on the
+# tiny model always and on the real model when --model was given; each run writes
+# report/op-profile/<tag>-<numa>-<barrier>.json (+ .md), which kit/lib/report.py summarises.
+bench_op_profile() {
+    local tag mp numa barrier pname thr tmo_s ok=0 bad=0
+    local -a tags=()
+    local tiny=$1
+    local bench_list=${2:-}
+    [ -n "$tiny" ] && tags+=(tiny)
+    [ -n "$MODEL" ] && tags+=(real)
+    [ ${#tags[@]} -eq 0 ] && return 0
+
+    thr=$(profile_threads)
+    if [ -z "$thr" ]; then
+        thr=${bench_list##*,}   # the largest --bench-threads entry
+    fi
+    [ -z "$thr" ] && thr=1
+
+    mkd "$OUT/op-profile"
+    for tag in "${tags[@]}"; do
+        if [ "$tag" = tiny ]; then mp=$tiny; tmo_s=300; else mp=$MODEL; tmo_s=$BENCH_TIMEOUT; fi
+        for numa in distribute replicate; do
+            for barrier in flat hier; do
+                pname=$tag-$numa-$barrier
+                if tmocap "$OUT/op-profile/$pname.log" "$tmo_s" \
+                        env GGML_CPU_PROFILE=1 "LLAMA_PROFILE_OUT=$OUT/op-profile/$pname" \
+                        "GGML_BARRIER=$barrier" "$BIN/llama-cli" \
+                        -m "$mp" -t "$thr" -n "$PROFILE_TOKENS" \
+                        -c "$([ "$tag" = tiny ] && echo 512 || echo 2048)" \
+                        --temp 0 --no-warmup -st --numa "$numa" \
+                        -p "The quick brown fox jumps over the lazy dog."; then
+                    if [ -s "$OUT/op-profile/$pname.json" ]; then ok=$((ok + 1)); else bad=$((bad + 1)); fi
+                else
+                    bad=$((bad + 1))
+                fi
+            done
+        done
+    done
+    printf '%s %s\n' "$ok" "$bad"
 }
 
 stage_server() {
