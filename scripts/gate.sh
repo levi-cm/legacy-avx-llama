@@ -529,17 +529,34 @@ elif [ "$QUICK" = 0 ]; then
 
     # Task 093: exercise all serving features together in three slots. On
     # Windows the 60 s execution budget starts after the run slot is acquired.
+    # The DSpark fixture generator (scripts/tiny-models/gen_spec_tiny.py) needs numpy. PCAlina's default python has
+    # none, so the project-local venv C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/pyenv (Python 3.12 + numpy,
+    # AGENTS.md) is used when present; LAVX_NUMPY_PY overrides. The first train-C gate failed here on ModuleNotFoundError.
+    SERVING_PY=${LAVX_NUMPY_PY:-}
+    if [ -z "$SERVING_PY" ]; then
+        for cand in "$PY" C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/pyenv/Scripts/python.exe; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import numpy' >/dev/null 2>&1; then
+                SERVING_PY=$cand
+                break
+            fi
+        done
+    fi
     if [ ! -f "$LAN_BIN" ] || [ "${#ORACLE[@]}" -eq 0 ]; then
         record "test:serving-determinism" SKIP 0 "no server binary or ISA oracle"
     elif [ ! -f "$SPEC_MODEL" ] || [ ! -f "$NUMA_SPEC_SOURCE" ]; then
         record "test:serving-determinism" SKIP 0 "no tiny DSV4.1 fixtures (set LAVX_TINY_DIR)"
+    elif [ -z "$SERVING_PY" ]; then
+        record "test:serving-determinism" FAIL 0 "no python with numpy (create .dev/pyenv, see AGENTS.md, or set LAVX_NUMPY_PY)"
+        say "test:serving-determinism ${C_RED}FAIL${C_OFF} (no python with numpy for the DSpark fixture)"
     else
         SERVING_RUN=()
         if [ "$PLATFORM" = windows ]; then
-            SERVING_RUN=(bash scripts/oracle-run.sh --timeout 60 --)
+            # Per-process limit after the run slot is acquired. 60 s was tight once fixture generation and the SDE
+            # server start share it on a loaded host (same lesson as numa-spec-invariance, 52f5948).
+            SERVING_RUN=(bash scripts/oracle-run.sh --timeout "${SERVING_DET_TIMEOUT:-300}" --)
         fi
         run_logged "$OUT/test-serving-determinism.log" "$STEP_TIMEOUT" "${SERVING_RUN[@]}" \
-            "$PY" -B scripts/serving-determinism.py --smoke --bin "$LAN_BIN" \
+            "$SERVING_PY" -B scripts/serving-determinism.py --smoke --bin "$LAN_BIN" \
             --tiny-dir "$TINY_DIR" --oracle "${ORACLE[*]}" --log-dir "$OUT/serving-determinism"
         if [ "$RC" -eq 0 ]; then
             record "test:serving-determinism" PASS "$MS" "3 slots, DSpark, checkpoint reuse, 2 fake NUMA nodes"
