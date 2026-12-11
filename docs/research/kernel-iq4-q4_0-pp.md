@@ -6,7 +6,8 @@ Code:
   entry points `ggml_gemm_{q4_0,iq4_nl,iq4_xs}_r4_snb`.
 - `ggml/src/ggml-cpu/repack.cpp`: per-format `gemm()` / `gemm_ncols` in the policies, `select_gemm()`, the dispatch in
   `q4_r4_snb_run()`.
-- `tests/test-iq4-q4_0-repack.cpp` (m = 17..512 cases), `scripts/tbo.sh` (`mul_mat[_id]_repack_iq4_pp` groups).
+- `tests/test-iq4-q4_0-repack.cpp` (m = 17..512 cases); the existing `mul_mat_repack_iq4` / `mul_mat_id_repack_iq4`
+  groups of `scripts/tbo.sh` already run the n > 16 shapes in the gate.
 Follow-up of #33 (`docs/research/kernel-iq4-q4_0-tg.md`), protocol item 6b. Active only in `__AVX__ && !__AVX2__`
 builds, on the unchanged #33 layouts and activation buffers.
 
@@ -142,8 +143,11 @@ with `uiCA 6ebeeab -arch SNB`. All numbers assume L1 hits. "w·c" = weight × co
   above), CPU_REPACK `use_ref` (scalar kernel on the same repacked layout → the GEMM's reference). Max NMSE 1e-14.
 * A build with a temporary print in the three GEMM entry points shows the dispatch really is taken: 750 calls over the
   suite, at `ncols = 2/4/6/8` (733 × 8) for all three formats — so the PP tile and the odd tails are all exercised.
-* `test-backend-ops -b CPU --repack` (Gate 3) covers the same shapes against the ggml reference, incl.
-  `mul_mat_repack_iq4_pp` / `mul_mat_id_repack_iq4_pp` (`scripts/tbo.sh`).
+* `test-backend-ops -b CPU --repack` (Gate 3) covers the same shapes against the ggml reference through the existing
+  `mul_mat_repack_iq4` / `mul_mat_id_repack_iq4` groups (`scripts/tbo.sh`), which select n = 21/32/33/64/512 MUL_MAT and
+  n = 17/32/33/64/300/600 MUL_MAT_ID cases. No separate PP group: the `--sde-subset` budget is 600 s and main already
+  fills it to ~90 % (the two iq4 groups alone are 308 s + 171 s under SDE), so added groups only push the gate to
+  `verdict=BUDGET`.
 
 ## 7. KLD (GEMM vs GEMV, repack vs `--no-repack`)
 
