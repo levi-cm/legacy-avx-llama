@@ -572,6 +572,7 @@ int main() {
         { "FA f16 MLA prefill V=view(K) n_q=8",  R_FA_VK,   GGML_TYPE_F16,  192, 128, 8, 8,  1,  128, false },
         { "FA q8_0 sparse rows decode",          R_FA_ROWS, GGML_TYPE_Q8_0, 128, 128, 1, 16, 1,  256, true  },
         { "LIGHTNING_INDEXER f16 K",             R_INDEXER, GGML_TYPE_F16,  128, 0,   2, 8,  1,  256, true  },
+        { "LIGHTNING_INDEXER f16 K prefill n_q=40", R_INDEXER, GGML_TYPE_F16, 128, 0, 40, 8, 1,  256, false },
     };
     for (const auto & c : cases) {
         test_read(be, kv_buft, c, rng);
