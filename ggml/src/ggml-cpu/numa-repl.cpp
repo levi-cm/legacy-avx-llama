@@ -23,6 +23,13 @@
 // D26 profile does not fit x4 with experts, PLAN 2.1); weights above GGML_NUMA_REPL_MAX_MIB (default
 // 4096, keeps the ~200 GB DSV4.1 Engram table x1) are never replicated. Everything else stays in the
 // plain CPU buffer. Task 010's per-tensor plan replaces this policy when it lands.
+//
+// Task 032 (M2): with REPLICATE, routed experts (MUL_MAT_ID weights) are row-sharded by node instead of
+// staying x1 in the plain buffer: buffer type CPU_NUMA_SHARD (registered first, so it is offered before
+// CPU_REPACK), node k holds rows R_k of every expert, node-major, mbind-ed per node part; the MUL_MAT_ID
+// kernels split rows with ggml_cpu_mmid_work_init so node k's threads compute exactly R_k (see the
+// "routed experts row-sharded by node" section below and ggml-cpu-impl.h). GGML_NUMA_SHARD_EXPERTS=0
+// restores the task-015 behaviour (experts x1 plain); GGML_NUMA_REPL_EXPERTS=1 replicates them instead.
 
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
