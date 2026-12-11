@@ -252,6 +252,18 @@ static inline void ggml_fa_pf_pv_block(const float * P, int64_t hp, int64_t nk, 
     }
 }
 
+// Debug switches (task 046), all off in production: kq_mode reproduces main's KQ arithmetic step by
+// step so that the per-node diff can be attributed (see ops.cpp for the env vars and the report).
+enum ggml_fa_pf_kq_mode {
+    GGML_FA_PF_KQ_F32  = 0, // production: fp32 Q against the dequantized K row
+    GGML_FA_PF_KQ_Q8   = 1, // Q rounded to main's q8_0 grid, dot still fp32
+    GGML_FA_PF_KQ_MAIN = 2, // additionally the dot is main's q8_0 x q8_0 vec_dot (bit-exact scores)
+};
+
+// main's ggml_vec_dot_t, so that a debug unit can call the per-row path's own dot
+typedef void (*ggml_fa_pf_vec_dot_t)(int n, float * s, size_t bs, const void * vx, size_t bx,
+                                     const void * vy, size_t by, int nrc);
+
 // One work unit: one query row, nh (<= GGML_FA_PF_HMAX) query heads sharing one q8_0 K/V head.
 struct ggml_fa_pf_unit {
     const float     * q;      // Q row of the first head (f32, dk values)
@@ -270,7 +282,21 @@ struct ggml_fa_pf_unit {
     const float     * sinks;  // sinks of the first head (nh values) or nullptr
     float           * out;    // output row of the first head (dv floats)
     size_t            out_hs; // byte stride between heads' output rows
+    // debug (task 046), all off in production: a unit that leaves them alone behaves exactly like
+    // the production path, so callers (tests included) do not have to know about them
+    const block_q8_0        * q8q     = nullptr; // main's quantized Q rows, nh rows of dk/32 blocks
+    ggml_fa_pf_vec_dot_t      q8_dot  = nullptr; // main's q8_0 x q8_0 vec_dot
+    int                       kq_mode = GGML_FA_PF_KQ_F32; // enum ggml_fa_pf_kq_mode
+    float                     kq_pert = 0.0f;    // relative score perturbation (sensitivity control)
+    float                     out_pert = 0.0f;   // zero-mean per-element output perturbation (noise floor)
 };
+
+// one q8_0 value of a quantized row (debug: main's Q after quantize_row_q8_0)
+static inline float ggml_fa_pf_q8_get(const block_q8_0 * row, int64_t d) {
+    const block_q8_0 * b = row + d/QK8_0;
+    const uint16_t     h = *(const uint16_t *)(const void *) &b->d;
+    return (float) b->qs[d % QK8_0] * ggml_fa_pf_f16(h);
+}
 
 static inline int64_t ggml_fa_pf_pad8(int64_t n) { return (n + 7) & ~(int64_t) 7; }
 
@@ -296,14 +322,26 @@ static inline void ggml_fa_pf_run(const ggml_fa_pf_unit & u, float * wbuf) {
     float * MV   = MS + hp;
     int32_t * ID = (int32_t *) (MV + T);
 
-    // QT[d][h] = scale * Q[h][d], pad lanes 0
-    for (int64_t d = 0; d < dk; ++d) {
-        float * qt = QT + d*hp;
-        for (int64_t h = 0; h < nh; ++h) {
-            qt[h] = u.scale * ((const float *) ((const char *) u.q + h*u.q_hs))[d];
+    // QT[d][h] = scale * Q[h][d], pad lanes 0 (debug: from main's quantized Q when u.q8q is set)
+    if (u.q8q == nullptr) {
+        for (int64_t d = 0; d < dk; ++d) {
+            float * qt = QT + d*hp;
+            for (int64_t h = 0; h < nh; ++h) {
+                qt[h] = u.scale * ((const float *) ((const char *) u.q + h*u.q_hs))[d];
+            }
+            for (int64_t h = nh; h < hp; ++h) {
+                qt[h] = 0.0f;
+            }
         }
-        for (int64_t h = nh; h < hp; ++h) {
-            qt[h] = 0.0f;
+    } else {
+        for (int64_t d = 0; d < dk; ++d) {
+            float * qt = QT + d*hp;
+            for (int64_t h = 0; h < nh; ++h) {
+                qt[h] = u.scale * ggml_fa_pf_q8_get(u.q8q + h*(dk/QK8_0), d);
+            }
+            for (int64_t h = nh; h < hp; ++h) {
+                qt[h] = 0.0f;
+            }
         }
     }
     memset(O, 0, (size_t) (nh*dv)*sizeof(float));
@@ -334,13 +372,37 @@ static inline void ggml_fa_pf_run(const ggml_fa_pf_unit & u, float * wbuf) {
         }
 
         // scores
-        for (int kb = 0; kb < ntp; kb += GGML_FA_PF_KB) {
-            int64_t h0 = 0;
-            for (; h0 + 16 <= hp; h0 += 16) {
-                ggml_fa_pf_kq_block<2>(Kt + kb*dk, dk, QT + h0, hp, Sc + kb*hp + h0);
+        if (u.kq_mode == GGML_FA_PF_KQ_MAIN) {
+            // debug: main's per-(key, head) score, bit-exact: one q8_0 x q8_0 vec_dot and s = s*scale
+            for (int k = 0; k < ntp; ++k) {
+                float * sr = Sc + k*hp;
+                for (int64_t h = 0; h < hp; ++h) {
+                    float s = 0.0f;
+                    if (k < nt && h < nh) {
+                        u.q8_dot((int) dk, &s, 0, u.k + (size_t) ID[k]*u.k_rs, 0, u.q8q + h*(dk/QK8_0), 0, 1);
+                        s *= u.scale;
+                    }
+                    sr[h] = s;
+                }
             }
-            if (h0 < hp) {
-                ggml_fa_pf_kq_block<1>(Kt + kb*dk, dk, QT + h0, hp, Sc + kb*hp + h0);
+        } else {
+            for (int kb = 0; kb < ntp; kb += GGML_FA_PF_KB) {
+                int64_t h0 = 0;
+                for (; h0 + 16 <= hp; h0 += 16) {
+                    ggml_fa_pf_kq_block<2>(Kt + kb*dk, dk, QT + h0, hp, Sc + kb*hp + h0);
+                }
+                if (h0 < hp) {
+                    ggml_fa_pf_kq_block<1>(Kt + kb*dk, dk, QT + h0, hp, Sc + kb*hp + h0);
+                }
+            }
+            if (u.kq_pert != 0.0f) { // debug: model-sensitivity control, not a correctness mode
+                const __m256 kp = _mm256_set1_ps(1.0f + u.kq_pert);
+                for (int k = 0; k < ntp; ++k) {
+                    for (int64_t h = 0; h < hp; h += 8) {
+                        float * sr = Sc + k*hp + h;
+                        _mm256_store_ps(sr, _mm256_mul_ps(_mm256_load_ps(sr), kp));
+                    }
+                }
             }
         }
 
@@ -438,6 +500,16 @@ static inline void ggml_fa_pf_run(const ggml_fa_pf_unit & u, float * wbuf) {
         const __m256 vinv = _mm256_set1_ps(inv);
         for (int64_t i = 0; i < dv; i += 8) {
             _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_load_ps(o + i), vinv));
+        }
+        if (u.out_pert != 0.0f) {
+            // debug (task 046): zero-mean relative perturbation of the same magnitude as the fp32
+            // ordering noise between two equivalent kernels - measures what the model makes of it
+            uint32_t hsh = (uint32_t) (((uintptr_t) u.out >> 5) + (uint32_t) h*(uint32_t) 2654435761u);
+            for (int64_t i = 0; i < dv; ++i) {
+                hsh = hsh*1664525u + 1013904223u;
+                const float r = (float) (hsh >> 8)*(1.0f/8388608.0f) - 1.0f; // [-1, 1)
+                dst[i] *= 1.0f + u.out_pert*r;
+            }
         }
     }
 }
