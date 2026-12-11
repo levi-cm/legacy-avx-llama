@@ -165,7 +165,8 @@ SUBSET=(
     "flash_attn_bf16;FLASH_ATTN_EXT;^hsk=64,hsv=64,nh=4,nr23=\[1,1\],kv=113,nb=(1|3),mask=1,sinks=(0|1),max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=bf16,type_V=bf16,"
     # Sparse and indexed Q8_0 flash attention and the indexer's 16/17-query boundary.
     "sparse_attention;FLASH_ATTN_EXT,LIGHTNING_INDEXER;,snb_gate=1\$"
-    "flash_attn_edges;FLASH_ATTN_EXT;.*,fa_edge=cheap_"
+    # regex_search: avoid a leading .* (quadratic retries on nonmatching FA cases under SDE).
+    "flash_attn_edges;FLASH_ATTN_EXT;fa_edge=cheap_(empty_hc|hint_under|pf_boundary16|pf_offset),"
     # GGML_OP_GET_ROWS: embedding lookup, one canonical row lookup per type
     "get_rows;GET_ROWS;^type=($TYPES),n=256,m=5,r=4,be1=1,be2=1,v=0,vs0=0,offset_cols=0\$"
     # norm / rope (per token, TG-critical)
