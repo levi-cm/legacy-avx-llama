@@ -828,7 +828,9 @@ void common_params_print_info(const common_params & params, bool print_devices =
 std::string common_params_get_system_info(const common_params & params);
 
 // Which cpu/numa settings the user set explicitly (task 033): the machine profile must not
-// override any of them.
+// override any of them. The batch / draft model affinity options (-Cb, -Crb, --cpu-strict-batch,
+// -Cd, -Crd, --cpu-strict-draft, ...) set the same bits: their threadpools are pinned by the NUMA
+// strategy exactly like the generation pool, so a profile must not install one then either.
 #define COMMON_TUNE_FLAG_THREADS        (1u << 0)
 #define COMMON_TUNE_FLAG_THREADS_BATCH  (1u << 1)
 #define COMMON_TUNE_FLAG_NUMA           (1u << 2)

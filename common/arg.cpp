@@ -1598,6 +1598,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-Cb", "--cpu-mask-batch"}, "M",
         "CPU affinity mask: arbitrarily long hex. Complements cpu-range-batch (default: same as --cpu-mask)",
         [](common_params & params, const std::string & mask) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK; // batch placement is an explicit request too
             params.cpuparams_batch.mask_valid = true;
             if (!parse_cpu_mask(mask, params.cpuparams_batch.cpumask)) {
                 throw std::invalid_argument("invalid cpumask");
@@ -1608,6 +1609,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-Crb", "--cpu-range-batch"}, "lo-hi",
         "ranges of CPUs for affinity. Complements --cpu-mask-batch",
         [](common_params & params, const std::string & range) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.cpuparams_batch.mask_valid = true;
             if (!parse_cpu_range(range, params.cpuparams_batch.cpumask)) {
                 throw std::invalid_argument("invalid range");
@@ -1618,6 +1620,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cpu-strict-batch"}, "<0|1>",
         "use strict CPU placement (default: same as --cpu-strict)",
         [](common_params & params, int value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPU_STRICT;  // also a placement request
             params.cpuparams_batch.strict_cpu = value;
         }
     ));
@@ -4156,6 +4159,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-cpu-mask", "-Cd", "--cpu-mask-draft"}, "M",
         "Draft model CPU affinity mask. Complements cpu-range-draft (default: same as --cpu-mask)",
         [](common_params & params, const std::string & mask) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.speculative.draft.cpuparams.mask_valid = true;
             if (!parse_cpu_mask(mask, params.speculative.draft.cpuparams.cpumask)) {
                 throw std::invalid_argument("invalid cpumask");
@@ -4166,6 +4170,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-cpu-range", "-Crd", "--cpu-range-draft"}, "lo-hi",
         "Ranges of CPUs for affinity. Complements --cpu-mask-draft",
         [](common_params & params, const std::string & range) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.speculative.draft.cpuparams.mask_valid = true;
             if (!parse_cpu_range(range, params.speculative.draft.cpuparams.cpumask)) {
                 throw std::invalid_argument("invalid range");
@@ -4176,6 +4181,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-cpu-strict", "--cpu-strict-draft"}, "<0|1>",
         "Use strict CPU placement for draft model (default: same as --cpu-strict)",
         [](common_params & params, int value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPU_STRICT;
             params.speculative.draft.cpuparams.strict_cpu = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -4200,6 +4206,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-cpu-mask-batch", "-Cbd", "--cpu-mask-batch-draft"}, "M",
         "Draft model CPU affinity mask. Complements cpu-range-draft (default: same as --cpu-mask)",
         [](common_params & params, const std::string & mask) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.speculative.draft.cpuparams_batch.mask_valid = true;
             if (!parse_cpu_mask(mask, params.speculative.draft.cpuparams_batch.cpumask)) {
                 throw std::invalid_argument("invalid cpumask");
