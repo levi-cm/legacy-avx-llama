@@ -24,8 +24,9 @@ Marks as in `target-hardware.md`: **[V]** read in the code / tool output, **[I]*
   split in `mul_mat`/`mul_mat_id`. That reaches the cost model's `ideal`/`replicate` bytes
   (DSV4.1 9.3 t/s) without A's all-reduces and without x4 expert RAM. §5.
 * This PR: dense weights replicated per node (`CPU_NUMA_REPL` buffer type, mbind per node on Linux,
-  fake-node mode for dev hosts), experts x1. Modelled DSV4.1 D26 TG: **5.2 → 6.8–9.3 t/s**
-  (no-overlap … overlap bound), cross-socket weight bytes **9.63 → 3.38 GB/token**. §6.
+  fake-node mode for dev hosts), experts x1. Modelled DSV4.1 D26 TG: **5.2 → 6.8–9.3 t/s** memory-only
+  (no-overlap … overlap bound), **5.1 → 6.6–8.9 t/s** with the v2 sync term (hierarchical barrier);
+  cross-socket weight bytes **9.63 → 3.38 GB/token**. §6.
 
 ## 1. Inputs
 
@@ -131,11 +132,12 @@ Cost per token (DSV4.1, 40 layers):
 
 | | barriers | cost |
 |---|---:|---:|
-| today / B, flat barrier over 4 sockets (≈ 5 µs) | 4 005 | ≈ 20 ms (19 %) |
-| B + hierarchical barrier (task 009, ≈ 1.25 µs) | 4 005 | ≈ 5.0 ms (4.7 %) |
-| B + hierarchical + tiny-node fusion (op-inventory §8) | ≈ 1 330 | ≈ 1.7 ms (1.6 %) |
+| today / B, flat barrier, 32 threads (v2: 32 × 140 ns) | 4 004 | 17.9 ms |
+| B + hierarchical barrier (task 009, 1.25 µs) | 4 004 | 5.0 ms (4.7 %) |
+| B + hierarchical + src1 pack reuse (018) + tiny-node fusion | 1 205 | 1.5 ms (1.4 %) |
 | A: in-socket barriers (≈ 0.4 µs [I]) + 80 all-reduces (2 steps × (copy ≈ 5 µs + sync 1.25 µs) [I]) + 324 launches (≈ 5 µs [I]) | 4 005 + 80 | ≈ 1.6 + 1.0 + 1.6 ≈ 4.2 ms (≈ 4 %) |
 
+Rows 1–3 are `python tools/costmodel.py --model dsv41 --profile d26` §7 (cost model v2, #10).
 A's barrier advantage over B+009 is ≈ 1 ms/token (≈ 1 %) and disappears with node fusion; the
 cross-socket activation traffic is similar in both (B: consumers read producers' vectors from
 shared memory, ≈ 3/4 of each intermediate crosses QPI; A: explicit 13 MB/token all-reduce copies).
@@ -166,9 +168,23 @@ inside B too:
   node k's row range (per-node chunk counters instead of the global `current_chunk`). Output rows
   are complete per thread → **no reduce**, same barriers. Expected: cost model `replicate` bytes
   (3.21 GB/node all local) at x1 expert RAM → DSV4.1 ≈ 9.3 t/s, GLM-5.3 ≈ 5.1 t/s, minus barriers.
-* Planner (task 010) output maps 1:1: `replicate` → `CPU_NUMA_REPL`, `shard` → node rows (or
-  expert-id ownership if measured routing skew favours it), `interleave` → plain CPU buffer under an
-  interleave policy. Until 010 merges, this PR's policy is the env switches in §3.1.
+* **Experts ×2, least-loaded routing** (cost model v2's recommended target, DSV4.1 7.80 t/s at
+  205 GB/node; planner v2 = task 024) is also a B executor feature: each expert's rows live on its 2
+  holder nodes, and the `mul_mat_id` dispatch gives each (token, expert) to the less-loaded holder's
+  threads. Node rows (x1 RAM, no imbalance) and ×2 least-loaded are alternatives for the same kernel
+  hook (node-aware expert dispatch); the M2 lane should take whichever measures better per D25/D12.
+* Planner (task 010, merged #12, `src/llama-numa-plan.h`) → executor mapping:
+  `LLAMA_NUMA_PLACE_REPLICATE` → `CPU_NUMA_REPL` (this PR); `LLAMA_NUMA_PLACE_SHARD_EXPERTS` → x1
+  today (plain CPU buffer), node-owned experts in M2 (`expert_owner[]` gives the node);
+  `LLAMA_NUMA_PLACE_SHARD_ROWS` → node-row buffer (M2, `first_row[]`/`n_rows[]`);
+  `LLAMA_NUMA_PLACE_INTERLEAVE` → plain CPU buffer under an interleave policy. The planner is not yet
+  called from model load; until it is, this PR's placement is the env policy in §3.1 (it equals the
+  planner's default for DSV4.1 D26: hot tensors replicated, experts and Engram x1).
+* Note for cost model v2: its sync section assumes "the per-node worker-group design of task 015
+  replaces these 4 000 counts with ≤ layers cross-node reduces" (`costmodel.py` §7 footnote). With
+  decision B that is **not** the case: the count stays at ≈ 4 004 and is reduced by task 009
+  (hierarchical), 018 (src1 pack reuse) and node fusion; §3.3 shows why per-node worker groups (= A)
+  do not pay for themselves.
 
 ## 6. Modelled effect (cost model, `--numa ideal,replicate,shard,repl_dense,naive`)
 
@@ -184,18 +200,22 @@ them.
 | cross-socket weight bytes/token | 9.63 GB | **3.38 GB** | ≈ 0 (activations only, MB) |
 | graph barriers/token | ≈ 4 005 | ≈ 4 005 | ≈ 4 005 (task 009 / fusion reduce cost) |
 | TG t/s (memory model, 2 syncs/layer) | 5.19 | **9.33 (overlap) … 6.82 (no overlap)** | 9.27 |
+| TG t/s + v2 sync term, hierarchical (5.0 ms) | 5.06 | **8.91 … 6.60** | 8.86 |
+| TG t/s + v2 sync term, flat 32 thr (17.9 ms, mainline barrier) | 4.75 | **7.99 … 6.08** | 7.95 |
 | RAM/node | ≈ 125 GB | ≈ 132 GB | ≈ 132 GB |
 
 | GLM-5.3 Q4_K | `naive` | **`repl_dense`** | `replicate`/node rows |
 |---|---:|---:|---:|
 | cross-socket weight bytes/token | 17.65 GB | **9.56 GB** | ≈ 0 |
-| TG t/s | 2.83 | **5.10 (overlap) … 3.25 (no overlap)** | 5.05 |
+| TG t/s (memory model) | 2.83 | **5.10 (overlap) … 3.25 (no overlap)** | 5.05 |
+| TG t/s + v2 sync, hierarchical (6.4 ms) / flat 32 thr (22.9 ms) | 2.78 / 2.66 | **4.94–3.18 / 4.57–3.02** | 4.89 / 4.53 |
 | RAM/node (dense ≈ 12.2 GB ×4, experts 407.7 GB ×1) | ≈ 105 GB | ≈ 114 GB | ≈ 114 GB |
 
 Experts ×4 (`GGML_NUMA_REPL_EXPERTS=1`) does not fit either model on the target (DSV4.1: 9.6 +
 288.8 + 50.7 ≈ 349 GB/node; GLM-5.3: ≈ 420 GB/node; usable 243 GB) — it is for small models and tests.
-The barrier column is identical in all B variants; none of these numbers include the ≈ 4 005
-barriers (cost in §3.3), which is why task 009 is the companion to this one.
+The barrier count is identical in all B variants (≈ 4 004 DSV4.1 / 5 120 GLM per token); the "+ v2
+sync term" rows add `barriers × cost` to the memory time (v2 convention: a barrier serialises, no
+overlap). Task 009 (hierarchical barrier) is the companion to this one.
 
 ## 7. Verification (this PR)
 
@@ -214,7 +234,9 @@ barriers (cost in §3.3), which is why task 009 is the companion to this one.
 ## 8. Follow-ups
 
 1. M2 node-rows split buffer + node-aware static work split in `mul_mat_id`/`mul_mat` (§5).
-2. Wire task 010's plan (replicate/shard/interleave per tensor) in place of the env policy.
+2. Call the merged planner (#12) at model load (tensor list from the loader, node sizes from the
+   snb-tune profile or sysfs) and install its per-tensor decision as the replica filter, replacing
+   the env policy; consume planner v2 (024) holder lists for experts ×2 + least-loaded dispatch.
 3. Explicit interleave (or node-row) placement for x1 tensors instead of relying on
    `numactl --interleave=all`; KV-cache placement (positions per node, SWA ring replicated).
 4. Replicas of repacked layouts once task 008 adds SNB repack types.
