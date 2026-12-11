@@ -5,6 +5,12 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **070 closed unmerged (#55)**, 1 % rule: decode indexer 6-row × 2-head tiling is bit-identical (180/180) but only 1.20×
+  (Q8_0) / 1.27× (F16, GCC) per row — #16's dot was already near the 8 MAC/c FP peak — ≈ 0.9 % GLM / 0.45 % DS TG at 128K per #48.
+  Branch `task/070-indexer-tg-tiling` kept; revive if the kit's op profile shows the indexer above the model.
+- 2026-12-11 · **#53 (067) gate on PR + main caught an interaction** with #52: under `--numa replicate` #53 makes every weight resident
+  (lazy loading off, single-copy tensors interleaved), so #52's NUMA phase no longer saw lazy prefetch. Design accepted (no page
+  faults on Engram rows; DSV4.1 plan 131 GB/node of ≈ 243 GB); test expectation fixed on the #53 branch (60f69c1), re-gating.
 - 2026-12-11 · **046 merged (#51) — #34's SNB FA prefill path back ON by default.** Lane: per-node diff to the per-row path is fp32
   ordering noise (max 7.7e-7 abs / 3.8e-7 rel over 131 072 elements; ≤ 1.6e-7 over all test-backend-ops FA nodes). The M1 "further
   from f32 KV" result was a random-weight tiny-model artefact: there a ±5e-4 random perturbation of one FA node already "beats" main
@@ -378,15 +384,15 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 064 perf-budget-audit (Codex) | codex | #48 | **merged** |
 | 065 kernel-margin-audit (Codex) | codex | #45 | **merged** |
 | 066 rmsnorm-quant-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
-| 067 numa-plan-at-load (Sol) | codex | #53 | gating (orchestrator) |
+| 067 numa-plan-at-load (Sol) | codex | #53 | re-gating with test fix |
 | 068 q4k-pp-gemm (Sol) | codex | – | starting |
 | 069 q6k-numa-opt-in (Sol) | codex | #54 | **merged** |
-| 070 indexer-tg-tiling (Sol) | codex | – | starting |
+| 070 indexer-tg-tiling (Sol) | codex | #55 | closed unmerged (< 1 %) |
 | 071 numa-spec-invariance (Sol) | codex | – | starting |
 | 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | #52 | **merged** |
 | 073 perf-budget-v2 (Sol) | codex | – | starting |
 | 074 fa-edge-review (Sol) | codex | – | starting |
-| 075 mmid-edge-review (Sol) | codex | – | starting |
+| 075 mmid-edge-review (Sol → orchestrator) | codex | – | gating (Sol run killed by OpenAI filter; spec-batch MUL_MAT_ID fix) |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
