@@ -271,6 +271,8 @@ void ggml_mxfp4_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_R
 void ggml_gemv_mxfp4_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #if defined(__AVX__) && !defined(__AVX2__)
 void ggml_gemv_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+// prompt processing: 1..8 columns per weight pass (task 030), same layout and activation buffer
+void ggml_gemm_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #endif
 
 #if defined(__cplusplus)
