@@ -175,6 +175,7 @@ fallback; GLM-5.3 `positions = min(2048, ctx)` / `ctx`.
 | `naive` | `Bt/4` issued, `1/4` local, `3/4` remote | `max(local/120 GB/s, per-source remote/12.5 GB/s)` | 2 / layer |
 | `repl_dense` (#18) | dense + KV `/4` local, experts x1 interleaved (`3/4` remote) | `max(node DRAM, per-source remote/12.5 GB/s)`; no-overlap bound in the detail | 2 / layer |
 | `expert_rows` (task 032) | `Bt/4`, all local (dense replicated, experts x1 row-sharded by node) | `(Bt/4) / 30 GB/s` + QPI (per-node share of the SwiGLU exchange) + barrier | 2 / layer |
+| `dense_x1` (task 040 baseline) | `Bt/4` (experts row-sharded local, dense x1 repacked on interleaved pages, 3/4 of the dense bytes remote) | max(local DRAM, remote per source) like `repl_dense` with dense and experts swapped; no-overlap bound in the detail line | 2 / layer |
 
 * `E[max]` is the **exact** expectation of the largest bin when `top-k` distinct experts are drawn
   uniformly into 4 nodes from a balanced placement (DSV4.1 `k=6` -> 2.807, GLM-5.3 `k=8` -> 3.512).

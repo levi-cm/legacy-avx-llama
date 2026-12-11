@@ -13501,7 +13501,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // 1..4 GEMV specializations, 5..16 small batches, 17/19 odd PP tails, and 64-column PP.
         // MXFP4 also dispatches GEMM for even chunks of 2/4/6/8 columns; 9/11/13/15 exercise
         // every final chunk of an 8-column tile, while the other formats use 4-column chunks.
-        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 19, 64}) {
+        // 21/23: the Q4_0/IQ4 PP GEMM (task 045, n > 16) with 4- and 6-column final tiles.
+        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 19, 21, 23, 64}) {
             test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 20, n, k, {1, 1}, {1, 1}));
         }
         // Single block, batched src1 (flattened columns for CPU_REPACK), and >64 KiB row tiling
@@ -13519,7 +13520,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         // n_used == n_mats: each expert gets exactly n columns, so coverage does not depend
         // on random routing. Exercise both activation layouts and the same chunk boundaries.
-        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 19, 64}) {
+        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 19, 21, 23, 64}) {
             test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 2, 2, n % 2 == 0, 20, n, k));
         }
         // Unused experts, negative/strided IDs, and repeated IDs exceeding n_tokens per expert:
@@ -14268,6 +14269,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 16, 3 }, { 3, 3, 16, 33 }, GGML_TYPE_F16, 2, 3, 4, 2, 2, 1));
     test_cases.emplace_back(new test_conv_2d({ 13, 11, 16, 3 }, { 1, 1, 16, 33 }, GGML_TYPE_F16, 1, 1, 0, 0, 1, 1));
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 8, 2 }, { 3, 3, 8, 17 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, false, 1));
+    // short output rows: 32 output pixels span more than 4 rows
+    for (int64_t W : { 2, 3, 5, 7, 9, 10, 11, 12, 20 }) {
+        test_cases.emplace_back(new test_conv_2d({ W, 8, 3, 2 }, { 3, 3, 3, 32 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, false));
+        test_cases.emplace_back(new test_conv_2d({ W, 8, 3, 2 }, { 3, 3, 3, 32 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, true));
+    }
 
     // Small versions of diffusion model convolutions (UNet and VAE blocks):
     // channel counts that are multiples of 16, odd spatial sizes and output
