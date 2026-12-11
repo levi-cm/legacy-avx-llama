@@ -5,6 +5,15 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **056 merged (#63)**, NUMA multi-socket review (Opus): thread→node mapping, pinning, shards and barrier groups are
+  consistent (ith % nodes, per-node CPU lists, HT siblings fine). **Fixed for restricted runs** (numactl / taskset / cgroups): threads
+  were pinned to whole nodes regardless (the kit's "node0" bench actually ran on 4 nodes), CPU-less nodes got replicas/rows/barrier
+  groups, the main thread was reset to all CPUs after each graph, profile threads clamped to the total not the allowed CPUs;
+  llama-snb-tune's per-node bandwidth buffers all landed on one node when binding failed. Engine node k → sysfs node via
+  `ggml_backend_cpu_numa_node_id()` inside `numa_mbind_range` (covers #62's KV / Engram rows too). New `NUMA-CHECK OK/WARN/FAIL`
+  self-checks (thread placement, sampled page placement via `move_pages`, MPOL_BIND OOM warning, leftover test env, uneven splits) in
+  stderr + the kit's `report/numa-check.log` and REPORT.md table. QEMU 4-node + memory-only node guest: 448/448 pages on their node,
+  8/8 threads pinned; `taskset -c 0-3` uses nodes 0–1 only. Gate on #63 + main (incl. #62) PASS + `numa-load-check.sh` PASS.
 - 2026-12-11 · **076 merged (#62)**, supersedes #57 (055, closed): one NUMA placement policy under `--numa replicate` — **KV caches
   replicated per node** (`CPU_NUMA_KV`, all cache classes incl. DSA indexer / DSV4 SWA + compressed + indexer + compressor state;
   writes fan out; `GGML_NUMA_REPL_KV=0` off), **Engram/PLE table row-split** (`CPU_NUMA_ROWS`, rows fetched on their node; required:
@@ -413,8 +422,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 055 kv-placement (Opus) | claude | #57 | closed, landed via #62 |
 | 076 numa-plan-kv-engram (Opus) | claude | #62 | **merged** |
 | 077 graph-reference-review (Opus) | claude | – | running (retry after start failure) |
-| 078 server-lan-review (Opus) | claude | – | running (retry after start failure) |
-| 056 numa-review (Opus) | claude | #63 | gating (orchestrator merged main incl. #62) |
+| 078 server-lan-review (Opus) | claude | #64 | gating |
+| 056 numa-review (Opus) | claude | #63 | **merged** |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
 | 060 r4-numa-opt-in (Sol) | codex | #49 | **merged** |
