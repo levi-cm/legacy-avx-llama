@@ -88,7 +88,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | open |
 | 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | open |
 | 027 | scan-object-attribution | B | (001) | open |
-| 028 | tiny-ops-round2 | B | (017) | open |
+| 028 | tiny-ops-round2 | B | (017) | merged #20 |
 | 029 | kit-e2e-qemu | B | (011, 001, 007) | open |
 | 030 | mxfp4-pp-gemm | M3 | (008) | open |
 | 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | open |
