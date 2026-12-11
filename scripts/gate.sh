@@ -126,7 +126,7 @@ ms_human() {  # ms -> "12.3s"
 }
 
 # ---------------------------------------------------------------- build targets
-TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize llama-snb-tune)
+TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize llama-snb-tune llama-eval-callback)
 TESTS=(test-quantize-fns test-tiled-mulmat test-backend-ops test-moe-cache-ops
        test-backend-tensor test-sleep test-gguf
        test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-q4k-repack test-iq4-q4_0-repack
@@ -342,6 +342,21 @@ if [ "$QUICK" = 0 ]; then
     else
         record "test:test-engram-mxfp8" SKIP 0 "no tiny model ($ENGRAM_BASE)"
         say "test:test-engram-mxfp8 SKIP (no tiny model, set LAVX_TINY_DIR)"
+    fi
+    # graph nodes vs the published reference formulas, tiny DSV4.1 / GLM-5.3 (task 077), under the ISA oracle
+    if [ -f "$TINY_DIR/tiny-deepseek41-f32.gguf" ] && [ -f "$TINY_DIR/tiny-glm-dsa-f32.gguf" ]; then
+        run_logged "$OUT/graph-ref-check.log" "$(( STEP_TIMEOUT > 1800 ? STEP_TIMEOUT : 1800 ))"             bash scripts/graph-ref-check.sh --bin "$BIN" --tiny "$TINY_DIR" --out "$OUT/graph-ref" --oracle "${ORACLE[*]}" --gate-controls
+        if [ "$RC" -eq 0 ]; then
+            record "test:graph-ref-check" PASS "$MS" "$(grep -c ' PASS (' "$OUT/graph-ref-check.log") variants, $(grep -c ' caught (' "$OUT/graph-ref-check.log") planted faults caught"
+            say "test:graph-ref-check ${C_GRN}PASS${C_OFF} ($(ms_human "$MS"))"
+        else
+            record "test:graph-ref-check" FAIL "$MS" "exit $RC"
+            say "test:graph-ref-check ${C_RED}FAIL${C_OFF} (exit $RC) — see $OUT/graph-ref-check.log"
+            grep -E 'FAIL|NOT CAUGHT' "$OUT/graph-ref-check.log" | head -8 | sed 's/^/      /'
+        fi
+    else
+        record "test:graph-ref-check" SKIP 0 "no tiny deepseek41/glm-dsa model in $TINY_DIR"
+        say "test:graph-ref-check ${C_DIM}SKIP (no tiny models, set LAVX_TINY_DIR)${C_OFF}"
     fi
     for t in "${SMOKE[@]}"; do
         run_test "$t" --version
