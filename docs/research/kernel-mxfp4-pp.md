@@ -126,7 +126,11 @@ Loop bodies extracted from clang 22 `-O2 -march=sandybridge` output (no trailing
 | GEMM `NCP=3` | 6 | 1536 | 140 | 158.25 | 105.50 | 140.0 | 9.71 |
 | **GEMM `NCP=4` (dispatch)** | **8** | 2048 | 184 | 206.00 | **103.00** | 184.0 | **9.94** |
 | GEMM, 2 row groups in the ymm (rejected) | 8 | 2048 | 192 | 248.50 | 124.25 | — | 8.24 |
+| GEMM `NCP=4`, **gcc 14 -O3** (target-style build) | 8 | 2048 | 184 | 202.00 | 101.00 | 184.0 | 10.14 |
 
+* gcc 14 `-O3` produces the same loop shape for `NCP=4` (184 p0 uops, 82 stack words) and uiCA gives
+  202.00 cycles, i.e. 10.14 MAC/cycle — slightly better than clang's 9.94, so the dispatch does not
+  depend on clang codegen.
 * llvm-mca's resource bound equals the p0 count exactly (96 / 140 / 184), which confirms the loops are
   p0-bound by construction; uiCA's extra cycles are issue/scheduling residue: 94.8 % p0 utilisation for
   `NCP=4` (184/206 → 195.2 expected p0 with the flexible `pand` uops on p0), 85 % for the GEMV (96/113.5).
