@@ -43,6 +43,13 @@ path (≤ 32 queries), compressor state restore, Engram history from the cache, 
 GEMV/repack kernels against the prefill GEMM path. Measured: DSV4.1 1.8e-5 (F32 weights) and 0 (D26
 weights); GLM 4.7e-6.
 
+GLM with Q8_0 weights is the exception. It is bit-identical for every ubatch ≤ 16 tokens, but `-ub 17` /
+`-ub 512` differ from `-ub 4` by 1e-2 at the logits. This is the `GGML_CPU_BATCH_INVARIANT_N = 16` kernel
+switch (#27). The first difference is 3e-4 in layer 1's attention output; q8 activation rounding and routing
+on the random weights amplify it. Both sides are reference-equivalent: the single-ubatch prefill (51 tokens)
+and a single 13-token ubatch (per-column kernels) each pass the reference check at quantization noise
+(variants `*-n13`). So this is two roundings of the same formula, not a graph difference.
+
 With the default q8_0 KV cache, decode and prefill each land about 2-3e-2 from the F32-KV result on the tiny
 random DSV4.1 model: prefill 2.3e-2, decode (`-ub 4`) 3.3e-2. Decode is 1.5× noisier because the q8_0 FA
 decode kernel (#28, as upstream) also rounds Q to q8_0, while the prefill path (#34) keeps Q in fp32. This is
