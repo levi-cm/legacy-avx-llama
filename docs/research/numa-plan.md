@@ -523,3 +523,51 @@ with `copies = 1` unless `--expert-replicas >= 2`.
   falls back to interleaving, which is correct but not fast, and says so in `warnings`.
 - **`--chexps`** and other archs' expert-like 3-D tensors are replicated with a warning until their
   naming is confirmed.
+
+## Load-time Design B plan (task 067)
+
+`--numa replicate` uses the executor-supported subset of the planner during
+weight metadata creation, before mapping or allocating model data:
+
+- Dense weights choose replica buffers, with the existing layout and operation
+  probes deciding whether repacked replicas are valid. Non-NUMA-aware repacks
+  stay single-copy rather than changing the numerical kernel.
+- Routed experts choose the existing row-shard buffer (including the actual
+  aligned per-node row boundaries); unsupported layouts fall back to x1.
+- Engram, token embeddings and the output head stay x1. Small unsupported
+  tensors (norms, biases, etc.) also stay x1. On real Linux NUMA the loading
+  thread uses an interleave memory policy for x1 allocations and the existing
+  NUMA buffers bind replicas/shards. KV/state allocation uses the same scoped
+  interleave policy. Model files may be mapped as input, but weight storage is
+  allocated rather than using file-backed pages as the actual weights.
+- Explicit `GGML_NUMA_REPL_MAX_MIB`, `GGML_NUMA_REPL_EXPERTS`,
+  `GGML_NUMA_SHARD_EXPERTS` and `GGML_NUMA_REPACK` remain overrides. Setting
+  `GGML_NUMA_REPL_MAX_MIB=4096` reproduces the old size-cap policy for A/B.
+  `GGML_NUMA_REPL_MAX_MIB=0` is the memory-reduced x1 dense fallback; dense
+  row sharding is not implemented.
+
+Before allocation, the planner accounts for the chosen buffers' allocation
+sizes (including repack and shard padding), aliases only once, and conservative
+page/THP striping overhead for x1 weights. It uses per-node Linux sysfs free
+RAM, capped by a matching tune profile if supplied, and leaves 5% of that RAM
+plus a conservative KV estimate from the model hparams and requested context.
+The KV storage is single-copy; for the check, reserve the whole estimate on
+each node to allow for uneven placement. The allocation estimate is not a
+reservation against other processes, nor does it model every scratch buffer.
+If any node exceeds its budget the loader errors rather than silently falling
+back to a plan the executor cannot implement.
+
+`--numa-plan-dry-run` prints the actual metadata/buffer plan and exits without
+mapping or reading data. It implies `--numa replicate`. With fake nodes, a
+matching tune profile supplies simulated capacity for a dry-run; real loads
+still check actual available RAM. `GGML_NUMA_TRACE=1` additionally prints the
+chosen buffer and per-node charged bytes for each allocation. Compare to the
+existing `numa-trace:` lines from real loads with
+`scripts/numa-load-check.sh` (tiny generated models only).
+
+The original standalone `llama-numa-plan` retains its hypothetical
+expert-holder/row-table alternatives for research; the load planner never
+selects these unsupported executor layouts. For the field kit's model-shape
+estimate without any large GGUF, run
+`python tools/numa-plan/shape-load-plan.py`. It derives ideal byte totals from
+the costmodel configs and quantization presets, not a measurement of the box.

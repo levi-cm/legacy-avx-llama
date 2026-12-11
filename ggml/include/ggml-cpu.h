@@ -46,6 +46,9 @@ extern "C" {
     // buffer type holding one copy of each tensor per node, NULL unless replication is on
     GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_repl_buffer_type(void);
     GGML_BACKEND_API int                        ggml_backend_cpu_numa_repl_n_replicas(void);
+    // Exact allocation size of a node part, including page padding (also valid on metadata-only tensors).
+    GGML_BACKEND_API size_t ggml_backend_cpu_numa_shard_alloc_size(const struct ggml_tensor * tensor, int node);
+    GGML_BACKEND_API bool ggml_backend_cpu_numa_is_fake(void);
     // address of a tensor's copy on node `node`, NULL if the tensor is not in a replica buffer (tests/diagnostics)
     GGML_BACKEND_API void *                     ggml_backend_cpu_numa_repl_replica_data(const struct ggml_tensor * tensor, int node);
     // routed experts row-sharded by node (task 032; on by default with REPLICATE, GGML_NUMA_SHARD_EXPERTS=0 turns it off):

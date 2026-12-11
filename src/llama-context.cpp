@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-numa-load.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -547,6 +548,7 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        numa_load_interleave interleave(model.no_alloc() ? 0 : ggml_backend_cpu_numa_repl_n_replicas());
         memory.reset(model.create_memory(params_mem, cparams));
     }
 
