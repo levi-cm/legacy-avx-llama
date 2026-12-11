@@ -135,6 +135,28 @@ Gain = baseline latency / alternative latency - 1; do not add percentages. Confi
 
 **Stop/scope:** 051 expert prefetch remains <=0.48% per its existing optimistic analysis; no code. Q6_K head alone <1% TG as long as compute stays under 6.5 ms DRAM; PP one output row per prompt. Q8/other TG kernel arithmetic-only tuning is <1% in fully local memory-bound GEMVs, but offers headroom for fewer cores/HT/spec and 065 correctness of margins. 043 only PP, not TG. Router/mHC/RMSNorm fusions may save unmodeled tiny-op/straggler time; barrier-only ceiling is not enough to prioritize them without profile evidence. 056 is correctness/placement review, 067 loader planning/RAM safety, 029/038 field-kit validation, 037 sparse long-context quality/correctness, 062 K-shift safety: do not cancel on a speed estimate. 049 prefix reuse, #27 MTP/DSpark and #30 multi-stream can be large workload-dependent wins, not single-stream base TG/empty-prefix PP claims. Draft acceptance/overlap measured only on box. No disk streaming levers.
 
+## Small-batch correction after task 065 (#45)
+
+The orchestrator supplied the merged #45 `kernel-margins.md` section 1 four-column margins (unique weights/cycle relative to the DRAM ridge): MXFP4 .95, Q8_0 1.21, Q4_K .90, Q4_0 .92, IQ4_NL .64, IQ4_XS .55; one-column margins 2.7-3.9x. This checkout's main ref still precedes #45, so the values are the orchestrator's reported uiCA results, not independent new measurements. In `invariant_weight_cycles`, the ridge is `30/8/2.9/(bpw/8)` weights/cycle; four-column cycles per unique weight = `1/(ridge*margin)`; n=1 uses M1 R4 uiCA w/cycle, n=2/3 interpolate cycles, and n>4 uses repeated 4-column tiles. This is an optimistic effective rate (weights reused in cache between tiles); the exact per-type rates and expert occupancy distribution should refine it when #45 is integrated. Plain types use the older type_cycles model. No extra physical cores for HT.
+
+`invariant_batch_roofline` charges each dense weight once, per-expert union weights once at mean columns/expert `n*k/union` and slowest-node load, `n` query dots for KV/indexer with 32 indexer heads, and KV bytes once for same-sequence verify or n times for independent streams. Time = sum per-op max(bytes/BW, cycles/(32*2.9e9)) + QPI + barrier; DSpark/MTP draft passes likewise use per-class rates, including repeated Markov GEMV and shared head. `--spec` now uses D26-note rows x1, runtime Q8 cache, and the same per-op model for n=1. `--streams` uses per-op roof even at n=1 in the stream grid (explicit historical placement reports remain unchanged). This keeps gains comparable within the batch model; it assumes all-local placement, **not** current GLM #25 x1 remote path, and has not calibrated long-context FA masking/HT, so values differ from M1 TG above. Use `--kv q8_0` with `--streams` for runtime KV. #45 also finds Q8_0 PP fails protocol 6b (0.96x tinyBLAS): task 043 owns the fix. The Q8 PP baseline remains 4.44 MAC/cycle rather than pretending it is already faster.
+
+| All-local, Q8 KV at 128K | n=1 aggregate | n=2 aggregate / each | n=3 aggregate / each | n=4 aggregate / each |
+|---|---:|---:|---:|---:|
+| DSV4.1 d26 | 8.42 | 12.28 / 6.14 | 14.55 / 4.85 | 16.06 / 4.01 |
+| GLM-5.3 q4k (needs 060) | 4.04 | 5.01 / 2.51 | 5.47 / 1.82 | 5.67 / 1.42 |
+
+| spec (a=.7, expert reuse=.5, all-local 128K) | draft d | verify ms | drafter ms | t/s | speedup vs same batch model n=1 |
+|---|---:|---:|---:|---:|---:|
+| DSV4.1 / DSpark | 1 | 144.3 | 14.5 | 10.71 | 1.27x |
+| DSV4.1 / DSpark | 2 | 169.5 | 15.6 | 11.83 | 1.41x |
+| DSV4.1 / DSpark | 3 | 194.4 | 16.7 | 12.00 | 1.43x |
+| GLM-5.3 / MTP | 1 | 347.6 | 10.0 | 4.75 | 1.18x |
+| GLM-5.3 / MTP | 2 | 447.5 | 19.9 | 4.69 | 1.16x |
+| GLM-5.3 / MTP | 3 | 555.7 | 29.7 | 4.33 | 1.07x |
+
+**Re-rank workload-specific levers:** DSpark d=2-3 at assumed .7 acceptance is +41-43% conditional TG (L/M, #27/031, opt-in only); MTP d=1 +18% (L/M, #27/031, after 060), deeper MTP diminishing returns. For 2-3 streams, aggregate not per-user latency rises: DS +46/+73%, GLM +24/+35% (L/S, #30/036, after 060). Never claim 4 columns free; at n=4 dense R4 compute is near or below the ridge. Field kit must determine acceptance, expert overlap, per-op batching and memory reuse. These are separate workload modes, not additive to the five primary M1 engine levers above. #45 margin audit and 043 increase the priority of small-batch GEMV/GEMM margins, not batch-1 weight throughput alone.
+
 ## What only field kit 029/038 can settle
 
 1. `numactl -H`, DIMM population/speed, memory channels, turbo and measured IMC read BW by node, hop matrix/QPI payload, autobalancing/THP; replace target memory/remote constants. If balanced source BW substantially >12.5 GB/s, 060 gain shrinks, but still removes remote reads. If below or first-touch concentrates, 060/055 move up.
@@ -145,7 +167,6 @@ Gain = baseline latency / alternative latency - 1; do not add percentages. Confi
 
 ## Limitations / follow-ups
 
-- Historical costmodel `--scenarios`/`--spec` still use checkpoint KV and ideal placement/one-head index scan: kept for regression; use `--m1-budget` for current per-op forecasts. Next calibrate scenario/spec/streams with actual field kit profile rather than pretend they are the current engine baseline. #42 adds `dense_x1` legacy placement, independent of this mode.
+- Historical costmodel `--scenarios` and v1/v2 single-token placement tables still use checkpoint KV and ideal placement/one-head index scan: kept for regression; use `--m1-budget` for current per-op forecasts. `--spec` and `--streams` now use the per-op small-batch roofs below. Next calibrate scenario/spec/streams with actual field kit profile rather than pretend they are the current engine baseline. #42 adds `dense_x1` legacy placement, independent of this mode.
 - Full tensors/build flags can vary; logical bytes are not LLC/IMC/QPI counters. The TG per-class sum still omits actual activation SRAM/DRAM traffic (except v2 activation exchange), scalar graph time, nonuniform expert routing, page padding, and per-layer overlap. PP is a throughput estimate using #39's CED and binomial expert assumptions and optimistic kernel rates (065). HT model is fixed physical cores, not a calibrated HT slowdown/boost. Actual timings belong in kit report only.
 - Repeated KV head blocks have physical DRAM lower and cold bounds; row split changes accumulation order, must pass 041's quality and batch-invariance gates. GLM scans full mask in present graph; sparse gather/row-list mask plus exact ordering should be evaluated with 037/041 as appropriate.
-
