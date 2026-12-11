@@ -13,6 +13,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **First full gate on main** (`9fd90df`, all merged work through #14): `bash scripts/gate.sh` → PASS —
+  build 301 s, scan WARN (MSVC runtime-dispatched AVX2 only), 15 tests PASS under SDE `-snb` incl. `tbo.sh --sde-subset`
+  (125 s) and the new unit tests, smoke runs of llama-cli/bench/server. gate.sh now runs tbo + the new tests.
 - 2026-12-11 · **019 merged (#15)**: AVX1 `quantize_row_q8_K` (was the only scalar activation packer), bit-exact vs
   `_ref` on 451 adversarial/fuzz cases under SDE; uiCA 2 259 → 238 cycles per 256-block (≈ 9.5×); logits byte-identical;
   inventory `docs/research/activation-quantizers.md`.
@@ -147,7 +150,6 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 - NUMA planner v2: expert replication factor r=2 with least-loaded routing (costmodel v2 recommendation; 109 GB/node
   free under the ×1 plan). Costmodel: r=4 row reports row-split semantics (E[max] 1.50); also model r=2 with experts
   split across both holders.
-- Wire `scripts/tbo.sh --sde-subset` into `scripts/gate.sh` when 001 lands.
 - MXFP4 (#8): `test-backend-ops` mode that places weights in the repack buffer (fits 007); dedicated MXFP4 PP kernel;
   up/gate quantize the same input twice (018 covers); prefetch distance + HT on the target; NUMA placement of
   repacked experts (015); activation scratch 5 B/value (≈ 18 MB at ubatch 512, K=7168).
