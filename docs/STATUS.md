@@ -18,7 +18,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `GGML_BARRIER=flat|hier` (default hier when > 1 node), `GGML_BARRIER_FAKE_NODES` for tests; flat path = mainline code.
   Modelled flat 4.3/8.1 µs vs hier 1.3/1.7 µs at 32/64 threads → 12–26 ms saved per DSV4.1 token. **Finding:** with the
   default `GGML_OPENMP=ON` (Linux *and* our MSVC builds) `ggml_barrier` is `#pragma omp barrier` — the engine's threadpool
-  never ran → orchestrator switches all builds to `GGML_OPENMP=OFF` (gate re-run in progress).
+  never ran → all builds now `GGML_OPENMP=OFF` (`190832c`); full gate on main with OpenMP off PASS (17 tests under SDE)
+  + `test-numa-repl` / `test-barrier-hier` under SDE PASS; both added to gate.sh.
 - 2026-12-11 · **015 merged (#18)** (Opus lane): NUMA execution design **B** (`docs/research/numa-exec-design.md`):
   meta-backend design A rejected (CPU graph_compute is blocking, meta backend launches devices serially → 4 nodes would
   run one after another, ≈ 2.3 t/s; plus 80 all-reduces/token). New opt-in `--numa replicate`: `CPU_NUMA_REPL` buffer type
