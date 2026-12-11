@@ -3985,9 +3985,10 @@ struct ggml_cplan ggml_graph_plan(
                         // task 039: SNB prefill path for shared q8_0 K/V rows (fa-prefill-snb.h)
                         const size_t pf_snb = sizeof(float)*ggml_fa_pf_wsize(DK, DV)*n_tasks;
 
-                        // task 037: sparse K/V set - one int32 column list of the visible mask columns per
-                        // task, placed after the decode / heads-as-columns scratch of both kernels
-                        const int64_t n_kv_max = ggml_get_op_params_i32(node, 4);
+                        // Sparse K/V set: each task can collect one mask row's visible columns.
+                        // The list follows the kernel's scratch.
+                        const int64_t hint = ggml_get_op_params_i32(node, 4);
+                        const int64_t n_kv_max = hint <= GGML_FA_COLS_MAX ? hint : 0;
                         const size_t  cols     = n_kv_max > 0 ? sizeof(int32_t)*(n_kv_max + CACHE_LINE_SIZE_F32)*n_tasks : 0;
 
                         // Q8_0 K/V decode with heads as columns (task 026): per-thread Q pack,
@@ -4020,7 +4021,7 @@ struct ggml_cplan ggml_graph_plan(
                             }
                         }
 
-                        cur += MAX(prefill, MAX(pf_snb, MAX(decode + cols, hc)));
+                        cur += MAX(prefill, MAX(MAX(pf_snb, decode) + cols, hc));
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
