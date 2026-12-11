@@ -5,6 +5,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **073 merged (#56)**: `docs/research/perf-budget-v2.md` + cost model matched to main (#42/#49/#31/#35/#47/#50/#51/#45).
+  **Modelled (D30): DSV4.1 d26 8.43 t/s TG @128K/32T (91 % of the 9.31 byte ideal), GLM-5.3 q4k 3.79 t/s (75 %, was 2.40 before
+  #49); cold PP @128K: 62.1 / 13.6 t/s → TTFT 35 min / 2.7 h.** 64 threads (HT) is slower in the model (FA head split). Next levers:
+  PP 043 (+30 % DS), 068 (+14 % GLM); TG 041 (+4 % GLM), Q6_K head replicas (#54, +2 % GLM, merged). Workload: DSpark d2–3 +41–43 %
+  DS TG at 0.7 acceptance, MTP d1 +18 % GLM; 2–3 streams +46–73 % aggregate DS. TG is now mostly DRAM-bound by design.
 - 2026-12-11 · **070 closed unmerged (#55)**, 1 % rule: decode indexer 6-row × 2-head tiling is bit-identical (180/180) but only 1.20×
   (Q8_0) / 1.27× (F16, GCC) per row — #16's dot was already near the 8 MAC/c FP peak — ≈ 0.9 % GLM / 0.45 % DS TG at 128K per #48.
   Branch `task/070-indexer-tg-tiling` kept; revive if the kit's op profile shows the indexer above the model.
@@ -390,7 +395,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 070 indexer-tg-tiling (Sol) | codex | #55 | closed unmerged (< 1 %) |
 | 071 numa-spec-invariance (Sol) | codex | – | starting |
 | 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | #52 | **merged** |
-| 073 perf-budget-v2 (Sol) | codex | – | starting |
+| 073 perf-budget-v2 (Sol) | codex | #56 | **merged** |
 | 074 fa-edge-review (Sol) | codex | – | starting |
 | 075 mmid-edge-review (Sol → orchestrator) | codex | – | gating (Sol run killed by OpenAI filter; spec-batch MUL_MAT_ID fix) |
 
