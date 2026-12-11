@@ -109,32 +109,48 @@ static inline int64_t ggml_fa_q8_0_hc_kv_chunks(int64_t n_kv_cols, int64_t chunk
 // Per-thread work buffer of that path, in bytes: n_q*n_h VKQ accumulators of DV floats, the same
 // number of quantized Q rows and their fp32 block scales, one K row and up to four V rows of block
 // scales. ggml_compute_forward_flash_attn_ext_q8_0_hc in ops.cpp lays its scratch out the same way.
-static inline size_t ggml_fa_q8_0_hc_thread_size(int64_t nb_k, int64_t nb_v, int64_t n_q, int64_t n_h) {
+static inline size_t ggml_fa_q8_0_hc_thread_size(int64_t nb_k, int64_t nb_v, int64_t n_q, int64_t n_h, bool shared_q) {
     const int64_t n_state  = n_q*n_h;
-    const int64_t n_floats = n_state*(nb_v*32) + n_state*nb_k + nb_k + GGML_FA_HC_V_KEYS*nb_v;
-    const int64_t q_bytes  = n_state*nb_k*ggml_type_size(GGML_TYPE_Q8_0);
+    const int64_t n_floats = n_state*(nb_v*32) + nb_k + GGML_FA_HC_V_KEYS*nb_v;
+    const size_t q_bytes   = shared_q ? 0 : n_state*nb_k*(sizeof(float) + ggml_type_size(GGML_TYPE_Q8_0));
     // + 2*32: the VKQ accumulators are 32-byte aligned (one load instead of a 128-bit load plus an
     // insert per accumulator), the Q pack follows at a 16-byte boundary
     return sizeof(float)*n_floats + q_bytes + 2*32;
 }
 
-// Offset of the KV-chunk partials inside that shared work buffer: after one `thread_size` block per
-// thread and task 037's per-thread sparse-column lists (`cols_bytes` per thread, 0 for none),
-// 32-byte aligned. Layout: [unit][chunk][state][M, S, pad, VKQ[DV]] floats.
-static inline size_t ggml_fa_q8_0_hc_partials_off(int64_t nb_k, int64_t nb_v, int64_t n_q, int64_t n_h,
-                                                  int64_t nth, int64_t cols_bytes) {
-    const size_t thread = ggml_fa_q8_0_hc_thread_size(nb_k, nb_v, n_q, n_h);
-    const size_t cols   = ((size_t) nth*thread + 3) & ~(size_t) 3;   // ggml_flash_attn_ext_cols_scan()
-    return (cols + (size_t) nth*(size_t) cols_bytes + 31) & ~(size_t) 31;
+// Planner and kernel must agree on when the mask is common to all heads.
+static inline int32_t ggml_fa_sparse_cols_cap(const struct ggml_tensor * dst, int64_t n_kv_cols) {
+    const struct ggml_tensor * mask = dst->src[3];
+    const int32_t hint = ggml_get_op_params_i32(dst, 4);
+    return mask && mask->ne[2] == 1 && ggml_get_op_params_f32(dst, 1) == 0.0f &&
+           !ggml_flash_attn_ext_has_bias(dst) &&
+           hint > 0 && hint <= GGML_FA_COLS_MAX && hint < n_kv_cols && n_kv_cols <= INT32_MAX ? hint : 0;
 }
 
-// Total work buffer of the path in bytes, threads plus partials; ggml_graph_plan (ggml-cpu.c) sizes
-// GGML_OP_FLASH_ATTN_EXT with it.
-static inline size_t ggml_fa_q8_0_hc_scratch_size(int64_t nb_k, int64_t nb_v, int64_t n_q, int64_t n_h,
-                                                  int64_t n_units, int64_t n_chunks, int64_t nth,
-                                                  int64_t cols_bytes) {
-    const size_t partials = sizeof(float)*(size_t) (n_units*n_chunks*n_q*n_h*(GGML_FA_HC_PARTIAL_HDR + nb_v*32));
-    return ggml_fa_q8_0_hc_partials_off(nb_k, nb_v, n_q, n_h, nth, cols_bytes) + partials;
+struct ggml_fa_hc_scratch {
+    size_t thread_size;
+    size_t partials_off;
+    size_t setup_off;   // align the absolute address up to 64 B here
+    size_t cols_stride; // [count, columns relative to chunk start], one slot per mask row/chunk
+    size_t q_stride;    // [scales, padding, Q8_0 blocks], one slot per head block, or 0
+    size_t qp_off;      // Q8_0 blocks within a Q slot
+    size_t size;
+};
+
+static inline struct ggml_fa_hc_scratch ggml_fa_q8_0_hc_scratch(
+        int64_t nb_k, int64_t nb_v, int64_t n_q, int64_t n_h, int64_t n_units, int64_t n_chunks,
+        int nth, int64_t n_lists, int32_t col_cap) {
+    struct ggml_fa_hc_scratch s;
+    const bool shared_q = n_lists > 0 && n_chunks > 1;
+    s.thread_size  = ggml_fa_q8_0_hc_thread_size(nb_k, nb_v, n_q, n_h, shared_q);
+    s.partials_off = (nth*s.thread_size + 31) & ~(size_t) 31;
+    // Partials layout: [unit][chunk][state][M, S, pad, VKQ[DV]] floats.
+    s.setup_off = s.partials_off + sizeof(float)*n_units*n_chunks*n_q*n_h*(GGML_FA_HC_PARTIAL_HDR + nb_v*32);
+    s.cols_stride = n_lists > 0 ? (sizeof(int32_t)*(1 + col_cap) + 63) & ~(size_t) 63 : 0;
+    s.qp_off = (sizeof(float)*n_h*nb_k + 15) & ~(size_t) 15;
+    s.q_stride = shared_q ? (s.qp_off + n_h*nb_k*ggml_type_size(GGML_TYPE_Q8_0) + 63) & ~(size_t) 63 : 0;
+    s.size = s.setup_off + (n_lists > 0 ? 63 + n_lists*s.cols_stride + n_units*s.q_stride : 0);
+    return s;
 }
 
 #ifdef __cplusplus
