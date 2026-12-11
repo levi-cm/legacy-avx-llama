@@ -171,8 +171,9 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | merged #62 |
 | 077 | graph-reference-review | review | (all graph/fusion work) — Opus | merged #67 |
 | 078 | server-lan-review | review | (011, 013, 036, 042) — Opus | merged #64 |
-| 079 | server-request-limits | serving | (078 #64) — Codex | open |
-| 080 | glm-latent-norm-eps | model | (077 #67) — Codex | open |
+| 079 | server-request-limits | serving | (078 #64) — Opus | open |
+| 080 | glm-latent-norm-eps | model | (077 #67) — Opus | open |
+| 081 | q8_0-r4-3d-wo-a | M3 | (020 #32, 043 #69, 040 #42) — Codex | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
