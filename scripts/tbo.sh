@@ -163,7 +163,8 @@ SUBSET=(
     "flash_attn_kv;FLASH_ATTN_EXT;^hsk=256,hsv=256,nh=2,nr23=\[16,1\],kv=(113|1024|1025),nb=(1|64),mask=1,sinks=0,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=(f16|q8_0),type_V=(f16|q8_0),"
     "flash_attn_prefill;FLASH_ATTN_EXT;^hsk=64,hsv=64,nh=8,nr23=\[4,1\],kv=1024,nb=32,mask=1,sinks=0,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=(f16|q8_0),type_V=(f16|q8_0),"
     "flash_attn_bf16;FLASH_ATTN_EXT;^hsk=64,hsv=64,nh=4,nr23=\[1,1\],kv=113,nb=(1|3),mask=1,sinks=(0|1),max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=bf16,type_V=bf16,"
-    "flash_attn_edges;FLASH_ATTN_EXT;.*,fa_edge=cheap_(empty_hc|hint_under|pf_boundary16|pf_offset),"
+    # regex_search: avoid a leading .* (quadratic retries on nonmatching FA cases under SDE).
+    "flash_attn_edges;FLASH_ATTN_EXT;fa_edge=cheap_(empty_hc|hint_under|pf_boundary16|pf_offset),"
     # GGML_OP_GET_ROWS: embedding lookup, one canonical row lookup per type
     "get_rows;GET_ROWS;^type=($TYPES),n=256,m=5,r=4,be1=1,be2=1,v=0,vs0=0,offset_cols=0\$"
     # norm / rope (per token, TG-critical)
