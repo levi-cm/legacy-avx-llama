@@ -2325,7 +2325,7 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
                 if (i02 == -1) {
                     memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
@@ -2868,6 +2868,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_dsv4_hc_comb(params, tensor);
             } break;
+        case GGML_OP_DSV4_HC_MIX:
+            {
+                ggml_compute_forward_dsv4_hc_mix(params, tensor);
+            } break;
         case GGML_OP_DSV4_HC_PRE:
             {
                 ggml_compute_forward_dsv4_hc_pre(params, tensor);
@@ -3067,6 +3071,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_DSV4_HC_COMB:
+        case GGML_OP_DSV4_HC_MIX:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
@@ -3661,6 +3666,11 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         cur = ggml_type_size(node->type)*n_tasks;
                     } break;
+                case GGML_OP_DSV4_HC_MIX:
+                    {
+                        // Normalized inputs and (at small batches) the 32 AVX dot accumulator lanes per row.
+                        cur = sizeof(float)*MIN(node->ne[1], n_tasks)*(node->src[1]->ne[0] + 24*32);
+                    } break;
                 case GGML_OP_MUL_MAT:
                     {
                         const enum ggml_type vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
@@ -3798,7 +3808,12 @@ struct ggml_cplan ggml_graph_plan(
                                     MIN(node->src[0]->ne[1], GGML_FA_HC_MAX_Q), GGML_FA_HC_MAX_HEADS)*n_tasks;
                         }
 
-                        cur += MAX(MAX(prefill, decode), MAX(pf_snb, hc));
+                        // task 037: sparse K/V set - one int32 column list of the visible mask columns per
+                        // task, placed after the decode / heads-as-columns scratch of both kernels
+                        const int64_t n_kv_max = ggml_get_op_params_i32(node, 4);
+                        const size_t  cols     = n_kv_max > 0 ? sizeof(int32_t)*(n_kv_max + CACHE_LINE_SIZE_F32)*n_tasks : 0;
+
+                        cur += MAX(prefill, MAX(pf_snb, MAX(decode + cols, hc + cols)));
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {

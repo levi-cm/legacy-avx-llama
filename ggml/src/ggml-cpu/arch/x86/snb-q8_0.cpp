@@ -16,6 +16,10 @@
 // n <= 4 columns use the GEMV, n > 4 (PP) uses a dequantize-to-fp32 fallback; see the header.
 //
 // Only SNB-legal code: SSE2..SSE4.1 integer (128-bit), AVX1 float. No AVX2/FMA/F16C/AVX-512.
+//
+// NUMA (task 040, docs/research/numa-repack-design.md): the traits describe the layout (layout_traits, repack,
+// repacked_size, layout_supports_op) and read the weight through ggml_cpu_src_data, so under `--numa replicate`
+// CPU_NUMA_REPL_PACKED holds a Q8_0_R4 copy per node and runs these kernels on the node's copy (numa_repl_ok).
 
 #define GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_DECL_CPP
@@ -44,16 +48,26 @@ static bool snb_q8_0_in_our_buffer(const ggml_tensor * t) {
            t->type == GGML_TYPE_Q8_0;
 }
 
-// runtime test: was this tensor (or the tensor it is a view of) really repacked? `extra` is only set
-// by init_tensor, i.e. after allocation -- the load-time probe and test-backend-ops' --repack probe
-// hand us a zero-sized dummy buffer and no `extra`, so they must not require it (that mistake
-// silently disabled the whole path once).
+static bool snb_q8_0_tensor_enabled(const ggml_tensor * tensor);
+
+namespace {
+
+class snb_q8_0_tensor_traits;
+snb_q8_0_tensor_traits & snb_q8_0_traits();
+void * snb_q8_0_traits_ptr();
+
+}  // namespace
+
+// runtime test: was this tensor (or the tensor it is a view of) really repacked into Q8_0_R4 -- by this buffer type or
+// by a NUMA placement buffer type that holds the layout (task 040)? `extra` is only set by init_tensor, i.e. after
+// allocation -- the load-time probe and test-backend-ops' --repack probe hand us a zero-sized dummy buffer and no
+// `extra`, so they must not require it (that mistake silently disabled the whole path once).
 static bool snb_q8_0_is_repacked(const ggml_tensor * t) {
-    if (!snb_q8_0_in_our_buffer(t)) {
+    if (t == nullptr || t->type != GGML_TYPE_Q8_0) {
         return false;
     }
     const ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
-    return base->extra != nullptr;
+    return base->extra != nullptr && base->extra == snb_q8_0_traits_ptr();
 }
 
 namespace {
@@ -62,6 +76,67 @@ namespace {
 // which the op carries, so no per-tensor state is needed.
 class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
   public:
+    // ---- layout interface (task 040) ----
+    const char * layout_name() const override { return "q8_0_r4_snb"; }
+
+    int repack(ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_ASSERT(t->type == GGML_TYPE_Q8_0 && data_size == ggml_nbytes(t));
+        snb_q8_0_repack(t->ne[0], t->ne[1], data, t->data);
+        return 0;
+    }
+
+    // byte-neutral (34 B per 32 weights); only a row count that is not a multiple of 4 pads the last group
+    size_t repacked_size(const ggml_tensor * t) const override {
+        const size_t size = snb_q8_0_tensor_bytes(t->ne[0], t->ne[1]);
+        return size > ggml_nbytes(t) ? size : ggml_nbytes(t);
+    }
+
+    // MUL_MAT and GET_ROWS (tied embeddings) read the weight via ggml_cpu_src_data -> node-local replicas
+    bool numa_repl_ok() const override { return true; }
+
+    // the conditions of this buffer type's supports_op minus "src0 is in my buffer"
+    bool layout_supports_op(const ggml_tensor * op) const override {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        if (src0 == nullptr || src1 == nullptr || src0->type != GGML_TYPE_Q8_0) {
+            return false;
+        }
+        if (src0->view_src != nullptr && src0->view_offs != 0) {
+            // Q8_0_R4 is group-major, so a view that starts at a row offset cannot be addressed with
+            // the tensor's own nb[1] (the plain Q8_0 row size). A view at offset 0 (same rows from
+            // the start) is fine; anything else is refused here and rejected loudly in compute.
+            return false;
+        }
+        if (op->op == GGML_OP_GET_ROWS) {
+            // a tied token embedding is also the output projection: GET_ROWS must keep working
+            return ggml_n_dims(src0) == 2 && src1->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32;
+        }
+        if (op->op != GGML_OP_MUL_MAT) {
+            // GGML_OP_MUL_MAT_ID deliberately unsupported: Q8_0 experts stay on the plain path.
+            return false;
+        }
+        if (ggml_n_dims(src0) != 2) {
+            return false;
+        }
+        if (src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float)) {
+            return false;
+        }
+        if (op->type != GGML_TYPE_F32 || op->nb[0] != sizeof(float)) {
+            return false;
+        }
+        if (src0->ne[0] % SNB_Q8_0_QK != 0) {
+            return false;
+        }
+        if (src0->nb[0] != sizeof(block_q8_0) || src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0])) {
+            return false;
+        }
+        if (src0->ne[2] != 1 || src0->ne[3] != 1) {
+            return false;
+        }
+        return true;
+    }
+
+    // ---- kernels ----
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) override {
         if (op->op == GGML_OP_GET_ROWS) {
             size = 0;   // dequantizes straight into dst
@@ -103,7 +178,7 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
                 const int64_t i10 = (i - i12 * ne11 * ne10 - i11 * ne10);
                 const int64_t row = *(const int32_t *) ((const char *) src1->data + i10 * nb10 + i11 * nb11 + i12 * nb12);
                 GGML_ASSERT(row >= 0 && row < ne01);
-                snb_q8_0_dequant_row(ne00, (const uint8_t *) src0->data, row,
+                snb_q8_0_dequant_row(ne00, (const uint8_t *) ggml_cpu_src_data(params, src0), row,
                                      (float *) ((char *) op->data + i10 * nb1 + i11 * nb2 + i12 * nb3));
             }
             return true;
@@ -140,7 +215,8 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
         GGML_ASSERT(nb10 == sizeof(float));
         GGML_ASSERT(nb0 == sizeof(float));
 
-        const uint8_t * w          = (const uint8_t *) src0->data;
+        // the node's replica under --numa replicate (CPU_NUMA_REPL_PACKED, task 040), else src0->data
+        const uint8_t * w          = (const uint8_t *) ggml_cpu_src_data(params, src0);
         const int64_t   ngroups    = (nrows + SNB_Q8_0_ROWS - 1) / SNB_Q8_0_ROWS;
         const int64_t   row_begin  = SNB_Q8_0_ROWS * (ngroups * ith / nth);
         const int64_t   row_end    = SNB_Q8_0_ROWS * (ngroups * (ith + 1) / nth);
@@ -185,63 +261,33 @@ snb_q8_0_tensor_traits & snb_q8_0_traits() {
     return traits;
 }
 
+// the address init_tensor stores in `extra` (as void *, via the base class pointer like every extra buffer type)
+void * snb_q8_0_traits_ptr() {
+    return (void *) static_cast<ggml::cpu::tensor_traits *>(&snb_q8_0_traits());
+}
+
 class snb_q8_0_extra_buffer_type : public ggml::cpu::extra_buffer_type {
     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
-        const ggml_tensor * src0 = op->src[0];
-        const ggml_tensor * src1 = op->src[1];
-
-        // --numa replicate (#18) / expert row-sharding (#29): dense Q8_0 weights must go to CPU_NUMA_REPL so every
-        // node reads a local copy. This buffer type is registered before the NUMA ones, so it has to step aside or
-        // the replicate mode silently loses ~45 % of DSV4.1's bytes to cross-socket reads. NUMA-aware repacked
-        // layouts are task 040.
-        if (ggml_cpu_numa_repl_n > 0) {
+        // task 040 removed #32's guard that stepped aside under --numa replicate: CPU_NUMA_REPL_PACKED is offered
+        // before this buffer type and holds Q8_0_R4 replicas; weights it does not take (size cap) land here, x1
+        if (!snb_q8_0_in_our_buffer(op->src[0])) {
             return false;
         }
-        if (!snb_q8_0_in_our_buffer(src0)) {
-            return false;
-        }
-        if (src0->view_src != nullptr && src0->view_offs != 0) {
-            // Q8_0_R4 is group-major, so a view that starts at a row offset cannot be addressed with
-            // the tensor's own nb[1] (the plain Q8_0 row size). A view at offset 0 (same rows from
-            // the start) is fine; anything else is refused here and rejected loudly in compute.
-            return false;
-        }
-        if (op->op == GGML_OP_GET_ROWS) {
-            // a tied token embedding is also the output projection: GET_ROWS must keep working
-            return src0->type == GGML_TYPE_Q8_0 && ggml_n_dims(src0) == 2 &&
-                   src1->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32;
-        }
-        if (op->op != GGML_OP_MUL_MAT) {
-            // GGML_OP_MUL_MAT_ID deliberately unsupported: Q8_0 experts stay on the plain path.
-            return false;
-        }
-        if (src0->type != GGML_TYPE_Q8_0 || ggml_n_dims(src0) != 2) {
-            return false;
-        }
-        if (src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float)) {
-            return false;
-        }
-        if (op->type != GGML_TYPE_F32 || op->nb[0] != sizeof(float)) {
-            return false;
-        }
-        if (src0->ne[0] % SNB_Q8_0_QK != 0) {
-            return false;
-        }
-        if (src0->nb[0] != sizeof(block_q8_0) || src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0])) {
-            return false;
-        }
-        if (src0->ne[2] != 1 || src0->ne[3] != 1) {
-            return false;
-        }
-        return true;
+        return snb_q8_0_traits().layout_supports_op(op);
     }
 
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
         // only for tensors this buffer type actually repacked (`extra` set in init_tensor)
-        if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_GET_ROWS) && snb_q8_0_is_repacked(op->src[0])) {
+        if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_GET_ROWS) && snb_q8_0_in_our_buffer(op->src[0]) &&
+            snb_q8_0_is_repacked(op->src[0])) {
             return &snb_q8_0_traits();
         }
         return nullptr;
+    }
+
+    // task 040: the layout init_tensor installs, for the NUMA placement buffer types
+    ggml::cpu::tensor_traits * layout_traits(const struct ggml_tensor * t) override {
+        return snb_q8_0_tensor_enabled(t) ? &snb_q8_0_traits() : nullptr;
     }
 };
 
@@ -273,7 +319,7 @@ static bool snb_q8_0_tensor_enabled(const ggml_tensor * tensor) {
 
 static enum ggml_status ggml_backend_cpu_snb_q8_0_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     // The layout needs (k, nrows) only, so there is no per-tensor state; `extra` marks "repack".
-    tensor->extra = snb_q8_0_tensor_enabled(tensor) ? &snb_q8_0_traits() : nullptr;
+    tensor->extra = snb_q8_0_tensor_enabled(tensor) ? snb_q8_0_traits_ptr() : nullptr;
 
     static const char * trace = getenv("GGML_CPU_SNB_Q8_0_TRACE");
     if (trace != nullptr) {
@@ -293,7 +339,7 @@ static void ggml_backend_cpu_snb_q8_0_buffer_set_tensor(ggml_backend_buffer_t bu
     GGML_UNUSED(buffer);
 
     if (tensor->extra != nullptr) {
-        snb_q8_0_repack(tensor->ne[0], tensor->ne[1], data, tensor->data);
+        snb_q8_0_traits().repack(tensor, data, size);
 
         // debug: check the repack against the bytes the loader just gave us (first 4 rows)
         static const char * trace = getenv("GGML_CPU_SNB_Q8_0_TRACE");
@@ -362,8 +408,7 @@ static size_t ggml_backend_cpu_snb_q8_0_buffer_type_get_alloc_size(ggml_backend_
     if (tensor->type != GGML_TYPE_Q8_0 || ggml_n_dims(tensor) != 2) {
         return ggml_nbytes(tensor);
     }
-    const size_t size = snb_q8_0_tensor_bytes(tensor->ne[0], tensor->ne[1]);
-    return size > ggml_nbytes(tensor) ? size : ggml_nbytes(tensor);
+    return snb_q8_0_traits().repacked_size(tensor);
 }
 
 ggml_backend_buffer_type_t ggml_backend_cpu_snb_q8_0_buffer_type(void) {

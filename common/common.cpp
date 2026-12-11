@@ -6,6 +6,7 @@
 #include "common.h"
 
 #include "../src/llama-ext.h"
+#include "../src/llama-tune-profile.h"
 
 #include "fit.h"
 #include "log.h"
@@ -327,6 +328,199 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
     if (n_set && n_set < cpuparams.n_threads) {
         // Not enough set bits, may experience performance issues.
         COM_WRN("Not enough set bits in CPU mask (%d) to satisfy requested thread count: %d\n", n_set, cpuparams.n_threads);
+    }
+}
+
+//
+// Machine profile (task 033): fill the settings the user did not set from llama-snb-tune's profile
+//
+
+namespace {
+
+bool tune_env_set(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && *v != '\0';
+}
+
+std::string tune_exe_dir() {
+#if defined(_WIN32)
+    char buf[MAX_PATH] = {0};
+    const DWORD n = GetModuleFileNameA(nullptr, buf, (DWORD) sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) {
+        return std::string();
+    }
+    return std::filesystem::path(std::string(buf, n)).parent_path().string();
+#else
+    std::error_code ec;
+    const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec) {
+        return std::string();
+    }
+    return self.parent_path().string();
+#endif
+}
+
+// The kit writes its profile to <repo>/kit/profile.json. The engine walks up from its own directory
+// until it reaches the repository root (the directory with CMakeLists.txt, at most 6 levels), so
+// <repo>/build-kit/bin/llama-cli, <repo>/.dev/build-snb/bin/llama-cli and a run from <repo> itself
+// all find it; the working directory is the last fallback.
+std::string tune_find_default_profile() {
+    std::vector<std::filesystem::path> candidates;
+    const std::string exe = tune_exe_dir();
+    std::filesystem::path dir = exe.empty() ? std::filesystem::path() : std::filesystem::path(exe);
+    for (int level = 0; level < 6 && !dir.empty(); ++level) {
+        candidates.push_back(dir / "kit" / "profile.json");
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(dir / "CMakeLists.txt", ec)) {
+            break; // reached the repository root
+        }
+        const std::filesystem::path parent = dir.parent_path();
+        if (parent == dir) {
+            break;
+        }
+        dir = parent;
+    }
+    candidates.push_back(std::filesystem::path("kit") / "profile.json");
+    for (const std::filesystem::path & p : candidates) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(p, ec)) {
+            return p.lexically_normal().string();
+        }
+    }
+    return std::string();
+}
+
+const char * tune_this_os() {
+#if defined(_WIN32)
+    return "windows";
+#else
+    return "linux";
+#endif
+}
+
+} // namespace
+
+bool common_setenv(const char * name, const char * value) {
+#if defined(_WIN32)
+    return _putenv_s(name, value) == 0;
+#else
+    return setenv(name, value, 1) == 0;
+#endif
+}
+
+std::string common_tune_default_profile_path() {
+    return tune_find_default_profile();
+}
+
+std::string common_tune_env_profile_path() {
+    const char * names[] = { "LLAMA_TUNE_PROFILE", "LLAMA_ARG_TUNE_PROFILE" };
+    for (const char * name : names) {
+        const char * e = getenv(name);
+        if (e != nullptr && *e != '\0') {
+            return std::string(e);
+        }
+    }
+    return std::string();
+}
+
+void common_apply_tune_profile(common_params & params) {
+    if (params.no_tune_profile) {
+        if (!params.tune_profile.empty()) {
+            LOG_WRN("%s: --no-tune-profile wins over --tune-profile %s\n", __func__, params.tune_profile.c_str());
+        }
+        params.tune_profile.clear();
+        return;
+    }
+
+    std::string path = params.tune_profile;      // --tune-profile / LLAMA_ARG_TUNE_PROFILE
+    std::string source;
+    if (path.empty()) {
+        path = common_tune_env_profile_path();   // LLAMA_TUNE_PROFILE (the documented name)
+        source = path.empty() ? std::string() : " (from the environment)";
+    }
+    if (path.empty()) {
+        path = common_tune_default_profile_path();
+        if (path.empty()) {
+            return; // no profile anywhere: nothing to do, no log noise
+        }
+        params.tune_profile_auto = true;
+        source = " (found at the kit's default location)";
+    }
+
+    llama_tune_profile profile;
+    if (!llama_tune_profile_load(path, profile)) {
+        // unconditional: a profile the user asked for that cannot be read must not be silent
+        std::fprintf(stderr, "%s: ignoring machine profile %s: %s\n", __func__, path.c_str(),
+                     profile.error.c_str());
+        return;
+    }
+
+    params.tune_profile = path; // keep resolved path for the load-time placement planner
+    llama_tune_user user;
+    user.n_threads       = (params.tune_user_flags & COMMON_TUNE_FLAG_THREADS)       ? params.cpuparams.n_threads       : -1;
+    user.n_threads_batch = (params.tune_user_flags & COMMON_TUNE_FLAG_THREADS_BATCH) ? params.cpuparams_batch.n_threads : -1;
+    user.numa_set        = (params.tune_user_flags & COMMON_TUNE_FLAG_NUMA) != 0;
+    user.cpumask_set     = (params.tune_user_flags & (COMMON_TUNE_FLAG_CPUMASK | COMMON_TUNE_FLAG_CPU_STRICT)) != 0;
+    user.barrier_set     = tune_env_set("GGML_BARRIER");
+    user.prefetch_set    = tune_env_set("GGML_MXFP4_SNB_PREFETCH");
+    // a profile from another (bigger) box must not ask this host for more threads than it has
+    user.logical_cpus    = (int32_t) std::thread::hardware_concurrency();
+
+    const llama_tune_plan plan = llama_tune_plan_compute(profile, user);
+
+    LOG_INF("%s: machine profile %s%s\n", __func__, path.c_str(), source.c_str());
+    for (const std::string & line : plan.notes) {
+        LOG_INF("tune-profile: %s\n", line.c_str());
+    }
+    if (!profile.host_os.empty() && profile.host_os != tune_this_os()) {
+        LOG_WRN("%s: the profile was measured on %s, this engine runs on %s: settings are still applied\n",
+                __func__, profile.host_os.c_str(), tune_this_os());
+    }
+
+    // One unconditional line: llama-cli defaults to -lv 0 (errors only), but "what the profile applied"
+    // must be visible in a normal run. Everything else goes through LOG_INF (tune-profile: ...).
+    {
+        std::string what;
+        auto add = [&what](const std::string & item) {
+            if (!what.empty()) {
+                what += ", ";
+            }
+            what += item;
+        };
+        if (plan.n_threads > 0) {
+            add("-t " + std::to_string(plan.n_threads));
+        }
+        if (plan.n_threads_batch > 0) {
+            add("-tb " + std::to_string(plan.n_threads_batch));
+        }
+        if (!plan.numa.empty()) {
+            add("numa " + plan.numa);
+        }
+        for (const llama_tune_env & e : plan.env) {
+            add(e.name + "=" + e.value);
+        }
+        if (what.empty()) {
+            what = "nothing (every setting was passed explicitly)";
+        }
+        std::fprintf(stderr, "%s: machine profile %s -> %s\n", __func__, path.c_str(), what.c_str());
+    }
+
+    if (plan.n_threads > 0) {
+        params.cpuparams.n_threads = plan.n_threads;
+    }
+    if (plan.n_threads_batch > 0) {
+        params.cpuparams_batch.n_threads = plan.n_threads_batch;
+    }
+    if (!plan.numa.empty()) {
+        /**/ if (plan.numa == "replicate")  { params.numa = GGML_NUMA_STRATEGY_REPLICATE;  }
+        else if (plan.numa == "distribute") { params.numa = GGML_NUMA_STRATEGY_DISTRIBUTE; }
+        else if (plan.numa == "isolate")    { params.numa = GGML_NUMA_STRATEGY_ISOLATE;    }
+        else if (plan.numa == "numactl")    { params.numa = GGML_NUMA_STRATEGY_NUMACTL;    }
+    }
+    for (const llama_tune_env & e : plan.env) {
+        // the summary line above already lists what was set; this explains why
+        LOG_INF("tune-profile: %s=%s: %s\n", e.name.c_str(), e.value.c_str(), e.why.c_str());
+        common_setenv(e.name.c_str(), e.value.c_str());
     }
 }
 
@@ -1237,7 +1431,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
-    if (!params.fit_params) {
+    if (!params.fit_params || params.numa_plan_dry_run) {
         return;
     }
 
@@ -1280,6 +1474,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto cparams = common_context_params_to_llama(params);
 
     common_fit_apply(params, mparams, cparams);
+    mparams.numa_plan_n_ctx = cparams.n_ctx; // --fit may have resolved or reduced the context
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
@@ -1724,6 +1919,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
+    mparams.numa_plan_dry_run           = params.numa_plan_dry_run;
+    mparams.numa_plan_profile           = params.tune_profile.empty() ? nullptr : params.tune_profile.c_str();
+    mparams.numa_plan_n_ctx             = params.n_ctx > 0 ? uint32_t(params.n_ctx) : 0;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;
@@ -1731,7 +1929,13 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
 
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams) {
     if (paths.size() == 1) {
-        return llama_model_load_from_file(paths[0].c_str(), mparams);
+        auto * model = llama_model_load_from_file(paths[0].c_str(), mparams);
+        if (mparams.numa_plan_dry_run) {
+            const int rc = model ? 0 : 1;
+            llama_model_free(model);
+            std::exit(rc);
+        }
+        return model;
     }
 
     std::vector<const char *> c_paths;
@@ -1739,7 +1943,13 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
     for (const auto & path : paths) {
         c_paths.push_back(path.c_str());
     }
-    return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+    auto * model = llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+    if (mparams.numa_plan_dry_run) {
+        const int rc = model ? 0 : 1;
+        llama_model_free(model);
+        std::exit(rc);
+    }
+    return model;
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {

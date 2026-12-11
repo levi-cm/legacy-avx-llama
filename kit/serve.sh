@@ -61,13 +61,28 @@ if [ -n "${LLAMA_EXTRA_ARGS:-}" ]; then
     read -r -a extra <<<"$LLAMA_EXTRA_ARGS"
 fi
 
+# task 033: the machine profile from the kit's tune stage (threads / NUMA / barrier / prefetch).
+# Explicit LLAMA_THREADS etc. still win: the engine only fills what the profile measured.
+profile=${LLAMA_TUNE_PROFILE:-$here/profile.json}
+if [ -f "$profile" ]; then
+    extra+=(--tune-profile "$profile")
+else
+    profile=""
+fi
+
 echo "serve: $bin on ${LLAMA_HOST}:${LLAMA_PORT} - ctx ${LLAMA_CTX}, threads ${LLAMA_THREADS}" >&2
-echo "serve: extra args: ${LLAMA_EXTRA_ARGS:-none}" >&2
+echo "serve: extra args: ${LLAMA_EXTRA_ARGS:-none}${profile:+ + --tune-profile $profile}" >&2
 echo "serve: clients need 'Authorization: Bearer <LLAMA_API_KEY from $env_file>'" >&2
 if [ -z "${LLAMA_API_KEY:-}" ]; then
     echo "serve: LLAMA_API_KEY is empty in $env_file - regenerate it with: bash kit/run.sh --only server --new-key" >&2
     exit 2
 fi
+# the machine profile can set the batch thread count (HT on/off for PP); an empty value leaves it to -t
+batch_args=()
+if [ -n "${LLAMA_THREADS_BATCH:-}" ]; then
+    batch_args=(--threads-batch "${LLAMA_THREADS_BATCH}")
+fi
+
 export LLAMA_API_KEY   # llama-server reads it from the environment (--api-key env var), not from argv
 exec "$bin" \
     -m "$model" \
@@ -75,6 +90,6 @@ exec "$bin" \
     --port "$LLAMA_PORT" \
     -c "${LLAMA_CTX}" \
     -t "${LLAMA_THREADS}" \
-    --threads-batch "${LLAMA_THREADS}" \
+    "${batch_args[@]}" \
     "${extra[@]}" \
     "$@"

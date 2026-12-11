@@ -42,6 +42,7 @@ struct llama_cparams {
     bool auto_fa;
     bool fused_dsv4_hc_pre;
     bool fused_dsv4_hc_comb;
+    bool fused_dsv4_hc_mix;
     bool fused_dsv4_hc_post;
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask

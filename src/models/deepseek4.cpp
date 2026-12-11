@@ -371,6 +371,31 @@ llama_model_deepseek4::graph::build_hc_mixes(
     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc_dim, nt);
     ggml_tensor * flat_norm = ggml_rms_norm(ctx0, flat, norm_rms_eps);
     ggml_tensor * mixes = build_lora_mm(hc_fn, flat_norm);
+
+    // Only replace a plain F32 matmul. In particular, build_lora_mm may add
+    // adapter, Hadamard or scaling nodes that must not be bypassed.
+    if (cparams.fused_dsv4_hc_mix && il >= 0 &&
+            x->type == GGML_TYPE_F32 && hc_fn->type == GGML_TYPE_F32 &&
+            hc_scale->type == GGML_TYPE_F32 && hc_base->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(x) && ggml_is_contiguous(hc_fn) &&
+            ggml_is_contiguous(hc_scale) && ggml_is_contiguous(hc_base) &&
+            mixes->op == GGML_OP_MUL_MAT && mixes->src[0] == hc_fn &&
+            mixes->src[1] == flat_norm && !mixes->src[2] && !mixes->src[3] &&
+            (ggml_prec_get_acc(mixes) == GGML_PREC_UNDEFINED || ggml_prec_get_acc(mixes) == GGML_PREC_F32) &&
+            (ggml_prec_get_src(mixes, 1) == GGML_PREC_UNDEFINED || ggml_prec_get_src(mixes, 1) == GGML_PREC_F32)) {
+        ggml_tensor * packed = ggml_dsv4_hc_mix(ctx0, x, hc_fn, hc_scale, hc_base,
+                norm_rms_eps, hparams.dsv4_hc_eps, hparams.dsv4_hc_sinkhorn_iters);
+        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_MIX, packed, il});
+        cb(packed, "hc_mix", il);
+        ggml_tensor * pre = ggml_view_2d(ctx0, packed, hc, nt, packed->nb[1], 0);
+        ggml_tensor * post = ggml_view_2d(ctx0, packed, hc, nt, packed->nb[1], hc*sizeof(float));
+        ggml_tensor * comb = ggml_view_3d(ctx0, packed, hc, hc, nt, hc*sizeof(float),
+                packed->nb[1], 2*hc*sizeof(float));
+        cb(pre,  "hc_pre",  il);
+        cb(post, "hc_post", il);
+        cb(comb, "hc_comb", il);
+        return { pre, post, comb };
+    }
     cb(mixes, "hc_mixes", il);
 
     ggml_tensor * scale_pre  = dsv4_view_1d(ctx0, hc_scale, 1, 0);

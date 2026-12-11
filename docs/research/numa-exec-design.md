@@ -283,3 +283,10 @@ What §5 called "node rows", as built (branch `task/032-expert-row-shard`):
 * **Not done here** (follow-ups in the PR): planner integration (`LLAMA_NUMA_PLACE_SHARD_ROWS` → this buffer),
   KV-cache placement, hot-expert caching, Q8_0/Q4_K repack kernels opting in (`numa_shard_ok`, lanes 020/025),
   chunk stealing inside a node, `--cpu-mask` threadpools (thread→node from the actual affinity).
+
+## 10. Repacked layouts + placement (task 040)
+
+The "replicas of repacked layouts" follow-up (§8 item 4) and §9's "Q8_0/Q4_K repack kernels opting in" are done by a
+generic layout x placement mechanism: `CPU_NUMA_REPL_PACKED` (per-node copies of the repacked bytes, offered before the
+repack buffer types) and `CPU_NUMA_SHARD` find a weight's layout through `extra_buffer_type::layout_traits` and store it
+when the traits are NUMA-aware (`numa_repl_ok` / `numa_shard_ok`). See `docs/research/numa-repack-design.md`.

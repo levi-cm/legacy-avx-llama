@@ -5,6 +5,133 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **071 merged (#60)**: gate test `numa-spec-invariance` — speculative verify batches n = 1..16 bit-identical to n = 1 on 2 and
+  4 fake NUMA nodes for every SNB R4 format (MXFP4, Q8_0, Q4_K, Q4_0, IQ4_NL, IQ4_XS, Q6_K; mixed fixture generated in the gate), plus
+  a real 2-node SandyBridge QEMU run. Gate on #60 + main (incl. #58) PASS.
+- 2026-12-11 · **070 merged (#55)** after re-gating: decode lightning-indexer 6-row × 2-head tiling, bit-identical (180/180), 1.20–1.27×
+  per row (GCC model) ≈ 1.4 % GLM-5.3 TG @128K per #56. `GGML_INDEXER_TG_TILE=0` restores #16's loop. Gate on #55 + main PASS.
+- 2026-12-11 · **068 merged (#58)**: Q4_K R4 8-column PP GEMM (AVX1), dispatch only above n = 16 (MUL_MAT and, with the orchestrator's
+  8bde286, MUL_MAT_ID by token batch per the 075 rule). GCC-modelled PP 1.28× vs #25's 4-column path (#56: ≈ +14 % GLM PP). Truth
+  check vs F32: ratio 1.000 (tiny glm-dsa) / 0.998 (tiny llama). Gate on #58 + main PASS (597/597).
+- 2026-12-11 · **#55 (070) reopened**: with #56's faster GLM baseline (263.8 ms/token @128K, indexer 22.2 ms) its 1.2× indexer is ≈ 1.4 %
+  GLM TG — above the 1 % rule I closed it under (computed on #48's 416 ms). Re-gating on main.
+- 2026-12-11 · **075 merged (#59)** (Sol review; run killed by OpenAI's filter, orchestrator rebased, gated, opened the PR): MUL_MAT_ID
+  **spec-decoding invariance bug fixed** — MXFP4 R4 (unfused + fused gate/up) and Q4_0/IQ4 R4 chose the paired-column GEMM by
+  per-expert columns (`cne1 > 4` / `> 16`), so a ≤ 16-token verify batch with > 4 tokens on one expert (or duplicate ids) summed in a
+  different order than n = 1; now GEMM only when the token batch `ne12 > GGML_CPU_BATCH_INVARIANT_N`. Fused MXFP4 path: id −1 rows
+  zeroed after the barrier (GLU may reuse src1 storage; #41 follow-up). Plain path: id range `GGML_ASSERT`. Tests: `test-numa-shard`
+  (+dup ids, unused experts, uneven shards, n ≤ 16 invariance under shards), `test-src1-pack-reuse`, test-backend-ops. Gate PASS 597/597.
+- 2026-12-11 · **067 merged (#53)**: `--numa replicate` now plans placement at load (dense replicas, packed when the layout supports
+  it; expert row-shards; single-copy tables interleaved; x1 fallback), using the real allocation sizes, and **refuses before any
+  allocation** when a node's planned bytes exceed its free RAM − 5 % − a KV reserve. Weights are resident under the plan (lazy off).
+  `--numa-plan-dry-run` prints the plan; env switches override and log. Dry-run DSV4.1 d26 131 GB/node, GLM-5.3 q4k 112 GB/node
+  (of ≈ 243 GB). Logits byte-identical vs the old env policy (fake 1/2/4, SDE, QEMU `-numa` smoke). Orchestrator fixed the #52 test
+  expectation for the resident Engram table (60f69c1). Gate on #53 + main PASS (585/585 SDE). #57 (055) reconciles via task 076.
+- 2026-12-11 · `src/CMakeLists.txt`: `POSITION_INDEPENDENT_CODE` for the numa-plan / tune-profile static cores (af04dfe): Linux
+  shared-library builds failed to link (lane 055). Not re-verified on Linux yet (Athlon busy with 029).
+- 2026-12-11 · **073 merged (#56)**: `docs/research/perf-budget-v2.md` + cost model matched to main (#42/#49/#31/#35/#47/#50/#51/#45).
+  **Modelled (D30): DSV4.1 d26 8.43 t/s TG @128K/32T (91 % of the 9.31 byte ideal), GLM-5.3 q4k 3.79 t/s (75 %, was 2.40 before
+  #49); cold PP @128K: 62.1 / 13.6 t/s → TTFT 35 min / 2.7 h.** 64 threads (HT) is slower in the model (FA head split). Next levers:
+  PP 043 (+30 % DS), 068 (+14 % GLM); TG 041 (+4 % GLM), Q6_K head replicas (#54, +2 % GLM, merged). Workload: DSpark d2–3 +41–43 %
+  DS TG at 0.7 acceptance, MTP d1 +18 % GLM; 2–3 streams +46–73 % aggregate DS. TG is now mostly DRAM-bound by design.
+- 2026-12-11 · **070 closed unmerged (#55)**, 1 % rule: decode indexer 6-row × 2-head tiling is bit-identical (180/180) but only 1.20×
+  (Q8_0) / 1.27× (F16, GCC) per row — #16's dot was already near the 8 MAC/c FP peak — ≈ 0.9 % GLM / 0.45 % DS TG at 128K per #48.
+  Branch `task/070-indexer-tg-tiling` kept; revive if the kit's op profile shows the indexer above the model.
+- 2026-12-11 · **#53 (067) gate on PR + main caught an interaction** with #52: under `--numa replicate` #53 makes every weight resident
+  (lazy loading off, single-copy tensors interleaved), so #52's NUMA phase no longer saw lazy prefetch. Design accepted (no page
+  faults on Engram rows; DSV4.1 plan 131 GB/node of ≈ 243 GB); test expectation fixed on the #53 branch (60f69c1), re-gating.
+- 2026-12-11 · **046 merged (#51) — #34's SNB FA prefill path back ON by default.** Lane: per-node diff to the per-row path is fp32
+  ordering noise (max 7.7e-7 abs / 3.8e-7 rel over 131 072 elements; ≤ 1.6e-7 over all test-backend-ops FA nodes). The M1 "further
+  from f32 KV" result was a random-weight tiny-model artefact: there a ±5e-4 random perturbation of one FA node already "beats" main
+  and more noise scores better. Orchestrator same-build check on a real model vs the F32 truth (`kld-truth.sh`, SmolLM2-135M Q8_0,
+  ctx 512, 8 chunks): **ON 0.002820 vs OFF 0.002879 mean KLD (ratio 0.98), top-1 95.93 vs 95.83 %** → default ON (979813d),
+  `GGML_FA_PREFILL_SNB=0` = off. Path needs ≥ 17 query rows (> `GGML_CPU_BATCH_INVARIANT_N`), so spec decoding stays lossless
+  (`test-spec-batch-invariance` PASS). Adds env-gated debug hooks (`GGML_FA_PREFILL_SNB_CHECK=1` etc., off by default). #48's
+  largest PP lever: +31 % DSV4.1 / +87 % GLM-5.3 prefill (modelled). Gate on #51 + flip + main PASS.
+- 2026-12-11 · **069 merged (#54)**: Q6_K R4 opts in to #42's NUMA layout interface (node replicas + expert row-shards, own kernels);
+  SDE fake NUMA 2/4, logits byte-identical NUMA off vs on. Every SNB R4 format is now NUMA-aware. Lane gate PASS; file-disjoint
+  from main since its base (#50, #52), merged without a re-gate.
+- 2026-12-11 · **072 merged (#52)**: DSV4.1 Engram MXFP8 end-to-end proof on tiny `deepseek41` — typed MXFP8, Unsloth-style mislabeled
+  F8_E4M3 (33-byte blocks) and an F32 table give bit-identical gathered rows + logits (384 values / 24 576 logits), NUMA off and
+  `GGML_NUMA_FAKE_NODES=2 --numa replicate`; the table stays single-copy (`CPU_Mapped`, lazy + prefetch); truncated / odd-size /
+  odd-width tables fail cleanly. `test-engram-mxfp8` in the gate (fixtures from `scripts/tiny-models/gen_engram_tiny.py`, stdlib).
+  Sol lane's run was stopped by OpenAI's content filter after its tests passed; orchestrator gated (main + 072 + #50 PASS) and opened #52.
+- 2026-12-11 · **048 merged (#50)**: indexer **prefill** tile — 8 query rows walk the visible K rows once, each 4-row K block converted
+  once; #16's per-output arithmetic kept (bit-exact: 372/372 dual-path memcmp, byte-identical logits on 3 tiny models); decode loop
+  moved verbatim into `ggml_indexer_row_scan()`. llvm-mca 5.65 → 7.0 MAC/cycle; −1.3…−2.6 % of the 128K–256K prompt token.
+- 2026-12-11 · **060 merged (#49)**: Q4_K R4 and Q4_0 / IQ4_NL / IQ4_XS R4 opt in to #42's NUMA layout interface (node replicas for
+  dense, row-shards for experts, own kernels incl. #39's PP GEMM); logits byte-identical NUMA off vs on (6 comparisons), SDE + QEMU.
+  This is #48's top TG lever for GLM-5.3 (+55 % modelled). Q6_K → task 069. Gated with #35 (combo PASS, SDE 576/576).
+- 2026-12-11 · **037 merged (#35)**: GLM-DSA long-context decode — FA now walks the sparse mask's finite columns (per-thread column
+  list from `ggml_flash_attn_ext_set_n_kv_max`'s hint, ascending order → bit-identical) instead of all KV cells: 654 M → 20 M loop
+  iterations/token at 128K (32×), attention+indexer bytes 1.82 GB → 0.54 GB/token. Bit-identical logits over 4K + 16K decode steps.
+- 2026-12-11 · **059 merged (#47)**: `GGML_OP_DSV4_HC_MIX` — one CPU node per DSV4.1 mHC mixes chain (F32 RMSNorm → `hc_fn` GEMV →
+  pre/post affine + exact sigmoid/scale + Sinkhorn), packed `[24, n_tokens]` output with strided views; small batches keep the original
+  dot order (48 half-accumulator jobs/token, bit-exact ≤ 16 tokens), large batches token-local (≤ 2e-5 vs the GEMM-based unfused path).
+  640 fewer modelled TG barriers/token (≈ 1 % DS TG per #48). `LLAMA_DSV4_HC_MIX=0` / probe fallback; non-F32 `hc_fn` bypasses.
+  Truth check: fused vs unfused equally far from F32 (1.000× / 1.010×). Gate on #47 + main PASS (`dsv4_hc_mix` tbo group 9 cases).
+- 2026-12-11 · **063 and 066 stopped** (orchestrator, 1 % rule): #48 puts router top-k fusion at 0.34 % / 0.16 % TG and RMSNorm→pack
+  fusion at 0.04 % / 0.02 % (DSV4.1 / GLM-5.3). Lanes cancelled; their orphaned SDE/perplexity runs killed, run slots freed.
+- 2026-12-11 · **064 merged (#48)**: `docs/research/perf-budget-m1.md` + `costmodel.py --m1-budget`, reconciled with the merged code
+  (file:line per lever). **TG @128K/32T: DSV4.1 8.37 t/s (90 % of the byte ideal), GLM-5.3 2.40 t/s (47 %)** — GLM is QPI-bound
+  because Q4_K weights were ×1 under NUMA (→ 060 = +55 % GLM TG, now #49). **PP @128K: DSV4.1 45.7 t/s (TTFT 48 min), GLM 7.9 t/s
+  (4.6 h)**. Ranked levers: 060 (+55 % GLM TG), 046 FA-prefill fix (+31 % DS / +87 % GLM PP), 043 Q8 PP GEMM (+23 % DS PP), 041
+  (+5 % GLM TG), indexer 2× (+1–3 %); fusions < 1 % (059 0.97 %, 063, 066 → stopped). Workload levers: DSpark d=2–3 +41–43 % DS TG
+  at 0.7 acceptance, MTP d=1 +18 % GLM; 2–3 streams +46–73 % aggregate DS. n = 4 batches compute-limited (#45).
+- 2026-12-11 · **034 merged (#31)**: Q6_K R4 byte-neutral (840 B / 4-row group), TG 4-row GEMV 4.27 w/c (2.7× over memory bound),
+  PP 2-row × 4-column per-column path 6.3 MAC/c vs 4.83 plain (6b), dup-id row map. KLD numerics A/B on SmolLM2-135M Q6_K: 0.005
+  (over budget) but **distance to the F32 truth equal** (`kld-truth.sh`: 0.004569 vs 0.004612, ratio 0.991) → noise, not a bug.
+  Orchestrator added Q6_K to the 061 `snb_gate` cases. Gated in the main + #42 + #44 + #31 combo (PASS).
+- 2026-12-11 · **062 merged (#46)**: `--cache-reuse` cannot be exact by re-rotating K: a moved chunk keeps the causal history of the
+  dropped tokens (state dump: layer 0 equal, layer 1 latent already off; tiny-llama/qwen3moe drift 3–5 nats too). Fixed a real
+  shift bug (delta RoPE re-applied the YaRN magnitude `attn_factor`; `src/llama-kv-cache-shift.h`), `test-mla-kshift` (24 cases, SDE).
+  MLA/low-rank-KV, DSA indexer and DSV4 caches refuse the shift. **Orchestrator review edit:** dropped the lane's extra Llama/Qwen3MoE
+  refusal — non-target archs keep mainline's opt-in approximate `--cache-reuse`; only the target families are fail-closed.
+  Gate on #46 + edit + main PASS.
+- 2026-12-11 · **061 merged (#44)**: gate SDE subset uses compact `snb_gate=1` test-backend-ops cases per repack format (every
+  dispatch width, tails, batched src1, row tiling, MUL_MAT_ID broadcast/per-slot/dup ids) instead of all upstream shapes:
+  884 s → 343 s (lane), six planted faults caught; `tbo.sh --sde-full-repack` runs the old all-shapes set. Orchestrator added
+  n = 21/23 cases (#39's GEMM 4-/6-column tiles). Gated in one combo run main + #42 + #44 + #31 (SDE 576/576 PASS).
+- 2026-12-11 · **040 merged (#42)**: NUMA-aware repacked layouts. Layout interface in `traits.h` (`layout_traits`, `repack`,
+  `layout_supports_op`, `numa_repl_ok`); `CPU_NUMA_REPL_PACKED` (one repacked copy per node, offered before the repack buffers);
+  `CPU_NUMA_SHARD` uses the same lookup. MXFP4 R4 (dense + sharded/replicated experts + fused MoE) and Q8_0 R4 opt in; #32's guard
+  removed. `test-numa-repack` (placement, per-node bytes, bit-identical, poison) native/SDE/QEMU 4 nodes; logits byte-identical NUMA
+  off vs on. Costmodel DSV4.1 d26: 9.24 t/s flat / 8.84 hier (vs 8.02…5.56 "kernel wins" before). Switches `GGML_NUMA_REPACK=0`,
+  `GGML_NUMA_TRACE=1`. Gate on #42 + main PASS. Plus **loader fix 33b16bf**: F32 Engram/PLE tables accepted again (#7's check used
+  `to_float`, which F32 lacks); `tiny-deepseek41-f32.gguf` loads (llama-bench on the gated build).
+- 2026-12-11 · **065 merged (#45)**, analysis: one compute-margin table for every SNB kernel (GCC 14 `-march=sandybridge`, uiCA +
+  llvm-mca on the Athlon; MSVC half not run — PCAlina saturated). **n = 1 TG passes 1.5× everywhere** (MXFP4 2.94, Q8_0 3.92, Q4_K 3.17,
+  Q4_0 2.70, IQ4_NL 1.81; IQ4_XS 1.59 provisional, full super-block not scored). **n = 4 is compute-limited on the target** (unique-weight
+  margin 0.55–1.21) → spec-decoding verification (#27) and multi-stream (#30) batches cost more than one token's bytes; 064 steered to
+  model it. **Q8_0 PP fails 6b** (4.62 vs tinyBLAS 4.83 MAC/c, 0.96×) → task 043. FA V-MAD decode is p4-store bound, indexer compute
+  bound by 32-head reuse (048/041). Q6_K not scored (034 unmerged at its base).
+- 2026-12-11 · **050 merged (#43)**: the DSV4.1 SNB-vs-ref KLD of 0.075 (vs 0.0048 floor) is **not a bug**: #5's q8_0 KV default (kld.sh
+  inherits it; #37's floor was f16 KV) + #32's dense Q8_0 reduction order. f16 KV + repack off reproduces 0.004773 / 95.238 % top-1
+  exactly. Against an F32-truth run SNB and ref are equally far on all 10 model/quant pairs (ratio 0.93–1.02). Divergence starts at
+  layer-0 FA (1.4e-7 rel), grows through int8 rounding flips, then indexer top-k / MoE routing flips on random weights. Adds
+  `LLAMA_DEBUG_DUMP_DIR` (per-node f32 dumps, off by default), `scripts/tiny-models/cmp-dump.py`, **`scripts/kld-truth.sh`** (the
+  right SNB-vs-ref check on quantized random models) and the 5 × 3 M1 table in `scripts/tiny-models/README.md`. Lane note "FA prefill
+  SNB still on by default" was a stale-base read: main has it opt-in since c1428aa. Found: `tiny-deepseek41-f32.gguf` no longer loaded
+  (#7's Engram check rejected F32, which has no `to_float`) → orchestrator fix b1481db, gated with #42.
+- 2026-12-11 · **045 merged (#39)**: PP GEMM for the Q4_0 / IQ4_NL / IQ4_XS R4 repacks (8-column tile, AVX1 float + 128-bit int, no
+  layout change), only for n > 16 (5..16 keep #33's GEMV order, #27). Q4_0 chains 8 `pmaddubsw` in int16 exactly (8·2·15·127 =
+  30 480). uiCA cyc/(weight·col) at n = 512: Q4_0 0.0872 vs GEMV 0.1099, IQ4_NL 0.1515 vs 0.1589, IQ4_XS 0.1770 vs 0.2002 (all far
+  below plain `vec_dot`). 402/402 under SDE; 750 real GEMM calls proven. Gate on #39 + main PASS.
+- 2026-12-11 · ops.cpp TOP_K_MASK f16 fill guarded by `__AVX__` (e8fe9fb): gcc/clang builds without AVX failed to compile (lane 040).
+- 2026-12-11 · **058 merged (#41)**: upstream scan `39e0748..d317870` (6 commits): nothing touches DSV4/GLM-DSA, KV caches, the
+  loader, MXFP4/MXFP8, spec decoding or ggml-cpu. Picked (each with `upstream: <sha>`): MiniCPM-V separator positions, d1 media prep
+  (mtmd), server service mode honours `--models-max`/`--models-memory-margin` (reproduced HTTP 500 on main, 200 with the fix), and
+  the CONV_2D short-row tests only (Hexagon kernel removed here). Upstream MXFP8 PR still open. Lane gate PASS; file-disjoint from
+  main since its base, merged without a re-gate.
+- 2026-12-11 · **051 merged (#40)**, docs + model only: expert prefetch right after the router's top-k is **not implemented**.
+  `tools/costmodel/expert_prefetch.py` (selftest) gives a TG gain ceiling of ≤ 0.48 % (DSV4.1 d26 8.84 → 8.88 t/s, GLM-5.3 q4k
+  4.88 → 4.90), below the spec's 1 % stop rule. Reasons: 191–216 KiB contiguous slices per thread already carry in-loop prefetch, so
+  only ~1 KiB per slice starts cold; top-k → expert op is only 6–7 hier barriers (≈ 9 µs/layer); gate/up streams 18.8–28.3 MB/node
+  before `down`, so the 20 MB L3 evicts any early `down` prefetch. Orchestrator re-ran the model on main: same numbers.
+  Follow-ups: barrier-time prefetch for every weight op (model only if fusion stalls); sharded Q4_K/IQ4/Q8_0 experts → task 060.
+- 2026-12-11 · **049 merged (#38)**: prompt-prefix reuse is lossless for the DSV4.1 and GLM-DSA caches on tiny models
+  (`scripts/prefix-cache-check.py`, `docs/research/prefix-cache.md`). Found: `--cache-reuse` K-shift corrupted MLA/DSA caches →
+  `llama_kv_cache_dsa::get_can_shift()` now returns false, the server warns and re-prefills. Gate on #38 + main PASS.
 - 2026-12-10 · Base import (mainline 39e0748, GPU backends removed), research, PLAN v1, decisions D1–D30.
 - 2026-12-10 · First SNB-flag MSVC build on PCAlina (`.dev/build-snb-msvc`, 200/200, exit 0).
   Under SDE `-snb`: `llama-cli --version` exit 0, `test-quantize-fns` exit 0 (~9 s).
@@ -13,6 +140,22 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **M1 quality check (orchestrator) — #34's FA prefill path made OPT-IN.** KLD SNB main vs scalar ref build was far above
+  the 003 floor (deepseek41 q8_0 0.46, glm-dsa 0.49). Decomposition: (A) with `GGML_FA_PREFILL_SNB=0` glm/qwen return near their floors,
+  **deepseek41 stays at 0.075 (floor 0.0048) → task 050**; (B) same-build test vs f32-KV: #34's path ON is **further** from f32 KV than OFF
+  (deepseek41 0.367 vs 0.231, glm 1.079 vs 1.059, qwen3moe 0.373 vs 0.245) — contradicts the "closer to exact" acceptance → default OFF,
+  `GGML_FA_PREFILL_SNB=1` opts in, task 046 investigates; the modelled 24–62 % prefill gain waits for that fix. Full gate PASS.
+- 2026-12-11 · **033 merged (#26)**: **autotune v1 applied** — `llama-snb-tune --quick` adds a TG micro-benchmark on synthetic weights in
+  the MXFP4 R4 layout (threads/node × HT), barrier flat vs hier at the chosen count, prefetch sweep → profile schema v2 (`tuning`
+  section; v1 still accepted). `src/llama-tune-profile.{h,cpp}` + `--tune-profile`/`LLAMA_TUNE_PROFILE` (llama-cli/-server/-bench):
+  sets threads (TG/PP), NUMA mode, barrier, pinning, `GGML_MXFP4_SNB_PREFETCH`; explicit flags win. Kit: tune stage writes
+  `kit/profile.json`, `serve.sh` passes it. `--quick` ≈ 2 min on the target (arithmetic). Full gate + kit tests on #26 + main PASS.
+- 2026-12-11 · **025 merged (#25)** (after 025b rework): Q4_K R4 repack **byte-neutral** (576 B per 4-row × 256 = 4 × block_q4_K;
+  fp16 d/dmin and packed 6-bit scales kept, unpacked in registers), uiCA 7.88 weights/cycle (3.4× margin); **PP at n = 512 10.65
+  MAC/cycle vs 6.42 for the plain tiled Q4_K GEMM** (protocol 6b met — task 044 not needed); batch invariance proven; duplicate-id row
+  map sizing; 128/128 under SDE; KLD at the noise floor. Gate: all SDE groups PASS, but `tbo.sh --sde-subset` hit its 600 s budget
+  (repack groups grew: IQ4 218 s, Q4_K 159 s) → the 4 skipped groups run by hand on the same build (GLU 6/6, ARGSORT/TOP_K 635/635, SCALE
+  15/15, CONT 91/91); gate budget raised to 1800 s.
 - 2026-12-11 · **038 merged (#36)**: opt-in per-node profiler (`ggml-profile.{h,cpp}`, `GGML_CPU_PROFILE`): time, thread-0 work,
   straggler, barrier/idle gap, weight bytes actually read (MUL_MAT_ID: deduped active experts) → per (op,type,role) JSON + md with the
   build config; kit stage 7 runs it for {distribute, replicate} × {flat, hier}; `tools/costmodel/calibrate.py` compares a real profile
@@ -207,7 +350,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   Unverified until the box: mbind/THP behaviour, real wall time.
 - 2026-12-10 · Wave A task specs 001–006 + lane protocol (`docs/tasks/README.md`).
 
-### Running (Wave A, Pi DeepSeek V4.1 Flash lanes)
+### Running (Pi DeepSeek / Claude Opus / Codex lanes)
 | task | lane | PR | state |
 |---|---|---|---|
 | 001 gate-scripts | pi | #14 | **merged** |
@@ -234,7 +377,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 022 fused-moe-gate-up (Opus) | claude | #17 | **merged** |
 | 023 backend-ops-repack-mode | pi | #24 | **merged** |
 | 024 numa-planner-v2 | pi | #22 | **merged** |
-| 025 q4_K-tg-kernel | – | – | starting |
+| 025 q4_K-tg-kernel | pi (+025b rework) | #25 | **merged** |
 | 026 fa-q8_0-decode | pi | #28 | **merged** |
 | 027 scan-object-attribution | – | – | starting |
 | 028 tiny-ops-round2 | pi | #20 | **merged** |
@@ -242,21 +385,46 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 030 mxfp4-pp-gemm | pi | #21 | **merged** |
 | 031 spec-decoding-snb (Opus) | claude | #27 | **merged** |
 | 032 expert-row-shard (Opus) | claude | #29 | **merged** |
-| 033 autotune-apply | – | – | starting |
-| 034 q6_K-tg-kernel | – | – | starting |
+| 033 autotune-apply | pi | #26 | **merged** |
+| 034 q6_K-tg-kernel | pi | #31 | **merged** |
 | 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
 | 036 multi-stream-serving | pi | #30 | **merged** |
-| 037 glm-dsa-long-context | – | – | starting |
+| 037 glm-dsa-long-context | pi | #35 | **merged** |
 | 038 op-profile-for-kit | pi | #36 | **merged** |
 | 039 long-prefill (Opus) | claude | #34 | **merged** |
-| 040 numa-aware-repack (Opus) | – | – | starting |
+| 040 numa-aware-repack (Opus) | claude | #42 | **merged** |
 | 041 fa-decode-kv-split | – | – | starting |
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
-| 045 iq4-q4_0-pp-gemm | – | – | starting |
-| 046 fa-prefill-residual | – | – | starting |
-| 048 indexer-prefill-gemm | – | – | starting |
-| 049 prefix-cache | – | – | starting |
+| 045 iq4-q4_0-pp-gemm | pi | #39 | **merged** |
+| 046 fa-prefill-residual | pi | #51 | **merged** (path ON by default) |
+| 048 indexer-prefill-gemm | pi | #50 | **merged** |
+| 049 prefix-cache | pi | #38 | **merged** |
+| 050 dsv41-drift (Opus) | claude | #43 | **merged** (not a bug) |
+| 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
+| 055 kv-placement (Opus) | claude | #57 | done; conflicts with #53 → task 076 reconciles |
+| 076 numa-plan-kv-engram (Opus) | claude | – | running |
+| 077 graph-reference-review (Opus) | claude | – | running (retry after start failure) |
+| 078 server-lan-review (Opus) | claude | – | running (retry after start failure) |
+| 056 numa-review (Opus) | – | – | starting |
+| 058 upstream-scan (Opus) | claude | #41 | **merged** |
+| 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
+| 060 r4-numa-opt-in (Sol) | codex | #49 | **merged** |
+| 061 tbo-subset-trim (Codex) | codex | #44 | **merged** |
+| 062 mla-kshift (Codex) | codex | #46 | **merged** (review edit) |
+| 063 router-topk-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
+| 064 perf-budget-audit (Codex) | codex | #48 | **merged** |
+| 065 kernel-margin-audit (Codex) | codex | #45 | **merged** |
+| 066 rmsnorm-quant-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
+| 067 numa-plan-at-load (Sol) | codex | #53 | **merged** |
+| 068 q4k-pp-gemm (Sol) | codex | #58 | **merged** |
+| 069 q6k-numa-opt-in (Sol) | codex | #54 | **merged** |
+| 070 indexer-tg-tiling (Sol) | codex | #55 | **merged** |
+| 071 numa-spec-invariance (Sol) | codex | #60 | **merged** |
+| 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | #52 | **merged** |
+| 073 perf-budget-v2 (Sol) | codex | #56 | **merged** |
+| 074 fa-edge-review (Sol) | codex | – | starting |
+| 075 mmid-edge-review (Sol → orchestrator) | codex | #59 | **merged** |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
@@ -272,6 +440,18 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- #45 (065): MSVC half of the margin audit (current head, dumpbin) when PCAlina has room; full IQ4_XS super-block score; n = 4 kernels
+  are p0-bound (no byte increases allowed: 6a) — only worth work if 064 ranks spec/multi-stream high.
+- #43 (050): q8_0 KV (D8 default) vs f32 KV on the tiny MoE/DSA models is large (glm-dsa 0.735, qwen3moe 0.148, deepseek41 0.124,
+  llama 3e-4) — random-weight routing/indexer flips, so it says little about real models; check D8 on a real small MoE (< 1B) if one
+  exists in the allowed size range.
+- #42 (040): Q4_K / Q4_0 / IQ4 / Q6_K repacks don't opt in to NUMA yet → task 060 (GLM-5.3 depends on it: 5.10…3.49 vs 5.03 t/s);
+  DSV4.1 `wo_a` (3-D Q8_0) runs the plain kernel (#32's kernel is 2-D only).
+- #41 (058): fused MoE gate/up+GLU (`repack.cpp`, `compute_forward_mmid_glu`) zeroes dst rows of expert id `-1` before the barrier;
+  if dst ever aliased src1 that would race with the src1 pack. No `-1` ids are produced in `src/` today → move the zeroing after the
+  barrier when the code is next touched.
+- tbo.sh SDE subset: trim the per-format `--repack` groups to representative shapes (TG n=1/4, verify n=16, PP n=17/512, one MUL_MAT_ID
+  with dup) so the subset stays well under budget as formats are added.
 - Lanes must never run interactive git (`rebase --continue`, `commit` without `-m`/`--no-edit`): protocol note added after 003's hang.
 - #34 (039, prefill): Q4_K PP GEMM on #25's layout must land with/before #25 (task 044 after 025b); ubatch 2048 for GLM (+12–15 %);
   indexer as GEMM (+4–6 % @256K); prefix-cache reuse check on tiny DSV4.1/GLM; unexplained deepseek41 KLD residual 0.038 with Q-rounding

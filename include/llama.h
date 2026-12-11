@@ -365,6 +365,9 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool numa_plan_dry_run; // compute the NUMA allocation plan without allocating weight data
+        const char * numa_plan_profile; // optional topology profile (borrowed for model load)
+        uint32_t numa_plan_n_ctx; // requested context for KV reservation (0 = model default)
     };
 
     struct llama_sampler_seq_config {
