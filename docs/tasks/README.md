@@ -113,7 +113,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 022 | fused-moe-gate-up | B/M2 | (008) — Opus lane | merged #17 |
 | 023 | backend-ops-repack-mode | B | (008) | merged #24 |
 | 024 | numa-planner-v2 | B | (010, 021) | merged #22 |
-| 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | open |
+| 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | merged #25 |
 | 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | merged #28 |
 | 027 | scan-object-attribution | B | (001) | open |
 | 028 | tiny-ops-round2 | B | (017) | merged #20 |
