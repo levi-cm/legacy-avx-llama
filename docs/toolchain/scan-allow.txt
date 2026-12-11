@@ -1,5 +1,5 @@
-# Reviewed exceptions to the object scan (`docs/toolchain/snb_scan.py --objs`, run by
-# `scripts/gate.sh`). One entry per line:
+# Reviewed exceptions to the project object and Linux ELF scans in `scripts/gate.sh`.
+# One entry per line:
 #
 #     object:function:mnemonic        # why this is legal on Sandy Bridge
 #
