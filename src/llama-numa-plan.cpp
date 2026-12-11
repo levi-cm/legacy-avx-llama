@@ -133,6 +133,79 @@ const char * llama_numa_routing_name(llama_numa_routing routing) {
     }
 }
 
+llama_numa_placement llama_numa_load_preference(const char * name_c, const int64_t ne[4]) {
+    const std::string name = name_c ? name_c : "";
+    const auto role = llama_numa_classify(name_c, ne);
+    if (role == LLAMA_NUMA_ROLE_EXPERT) {
+        return LLAMA_NUMA_PLACE_SHARD_ROWS;
+    }
+    if (role == LLAMA_NUMA_ROLE_ENGRAM_TABLE || name == "token_embd.weight" || name == "output.weight") {
+        return LLAMA_NUMA_PLACE_INTERLEAVE;
+    }
+    return LLAMA_NUMA_PLACE_REPLICATE;
+}
+
+llama_numa_load_budget llama_numa_load_check(
+        const std::vector<llama_numa_profile_node> & nodes,
+        const std::vector<llama_numa_load_item> & items,
+        uint64_t kv_reserve_per_node) {
+    llama_numa_load_budget out;
+    const size_t n = nodes.size();
+    if (n == 0) {
+        return out;
+    }
+    out.budget.resize(n);
+    out.used.resize(n);
+    out.by_placement.assign(LLAMA_NUMA_PLACE_COUNT, std::vector<uint64_t>(n));
+    out.by_class.assign(LLAMA_NUMA_PLACE_COUNT, std::vector<uint64_t>(n));
+    const auto add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
+    for (size_t i = 0; i < n; ++i) {
+        // D20: leave 5% of available memory, and the caller's KV reserve.
+        const uint64_t free = nodes[i].mem_bytes;
+        const uint64_t margin = free / 20 + (free % 20 != 0);
+        out.budget[i] = free - margin > kv_reserve_per_node ? free - margin - kv_reserve_per_node : 0;
+    }
+    for (const auto & item : items) {
+        if (item.node_bytes.size() != n || item.placement < 0 || item.placement >= LLAMA_NUMA_PLACE_COUNT ||
+                item.preferred < 0 || item.preferred >= LLAMA_NUMA_PLACE_COUNT) {
+            return out;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            out.used[i] = add(out.used[i], item.node_bytes[i]);
+            auto & bytes = out.by_placement[item.placement][i];
+            bytes = add(bytes, item.node_bytes[i]);
+            auto & class_bytes = out.by_class[item.preferred][i];
+            class_bytes = add(class_bytes, item.node_bytes[i]);
+        }
+    }
+    out.feasible = true;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t free = nodes[i].mem_bytes;
+        if (out.used[i] > out.budget[i] || kv_reserve_per_node > free - (free / 20 + (free % 20 != 0))) {
+            out.feasible = false;
+        }
+    }
+    return out;
+}
+
+std::string llama_numa_load_summary(const std::vector<llama_numa_profile_node> & nodes,
+        const llama_numa_load_budget & budget) {
+    std::ostringstream out;
+    out << "NUMA load plan (bytes; budget after 5% margin and KV estimate)\n";
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        out << "  node " << nodes[i].id << ": free=" << nodes[i].mem_bytes
+            << " budget=" << budget.budget[i] << " planned=" << budget.used[i];
+        for (int p = 0; p < LLAMA_NUMA_PLACE_COUNT; ++p) {
+            out << " " << llama_numa_placement_name(static_cast<llama_numa_placement>(p)) << "=" << budget.by_placement[p][i];
+        }
+        out << " dense=" << budget.by_class[LLAMA_NUMA_PLACE_REPLICATE][i]
+            << " experts=" << budget.by_class[LLAMA_NUMA_PLACE_SHARD_ROWS][i]
+            << " lookup/head=" << budget.by_class[LLAMA_NUMA_PLACE_INTERLEAVE][i] << "\n";
+    }
+    out << (budget.feasible ? "  fits" : "  DOES NOT FIT") << "\n";
+    return out.str();
+}
+
 //
 // expert groups
 //
