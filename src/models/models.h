@@ -1603,6 +1603,7 @@ struct llama_model_glm_dsa : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     bool lid_k_hdmd() const override { return true; }
+    const llama_layer * mtp_indexer(uint32_t il) const;
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);

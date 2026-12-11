@@ -1201,6 +1201,10 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // GLM MTP: 0 starts a draft round, positive steps append within the round,
+    // and -1 ends the round. End the round before editing its KV or prefilling.
+    LLAMA_API void llama_set_mtp_draft_step(struct llama_context * ctx, int32_t step);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

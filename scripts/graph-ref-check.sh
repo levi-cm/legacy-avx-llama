@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Graph-vs-reference check for DSV4.1 and GLM-5.3 on tiny same-arch models (task 077).
 #
-#   scripts/graph-ref-check.sh [--bin DIR] [--tiny DIR] [--out DIR] [--oracle "CMD ..."] [--no-controls|--gate-controls]
+#   scripts/graph-ref-check.sh [--bin DIR] [--tiny DIR] [--mtp-model FILE] [--out DIR]
+#                              [--oracle "CMD ..."] [--no-controls|--gate-controls]
 #
 # For each variant: patch a tiny GGUF (metadata like the real configs, plus tensor scalings that reach the
 # regimes where a formula detail matters), run llama-eval-callback once with LLAMA_DEBUG_DUMP_DIR (1 thread,
@@ -15,6 +16,7 @@ ROOT=$(git rev-parse --show-toplevel) || exit 2
 cd "$ROOT" || exit 2
 BIN=.dev/build-snb/bin
 TINY=${LAVX_TINY_DIR:-C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/models/tiny}
+MTP_MODEL=""
 OUT=tmp/graph-ref
 ORACLE=""
 CONTROLS=1
@@ -23,6 +25,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --bin) BIN=$2; shift 2 ;;
         --tiny) TINY=$2; shift 2 ;;
+        --mtp-model) MTP_MODEL=$2; shift 2 ;;
         --out) OUT=$2; shift 2 ;;
         --oracle) ORACLE=$2; shift 2 ;;
         --no-controls) CONTROLS=0; shift ;;
@@ -61,10 +64,10 @@ done
 run_variant() {
     local name=$1 base=$2 kvargs=$3 tols=$4; shift 4
     local model="$OUT/$name.gguf" dump="$OUT/dump-$name"
-    if [ ! -f "$TINY/$base" ]; then
-        echo "graph-ref-check: $name SKIP (no $TINY/$base)"; return
+    if [ ! -f "$base" ]; then
+        echo "graph-ref-check: $name SKIP (no $base)"; return
     fi
-    "$PY" "$CHK" patch "$TINY/$base" "$model" "$@" > "$OUT/$name.patch.log" || { echo "$name: patch failed"; FAILS=$((FAILS+1)); return; }
+    "$PY" "$CHK" patch "$base" "$model" "$@" > "$OUT/$name.patch.log" || { echo "$name: patch failed"; FAILS=$((FAILS+1)); return; }
     rm -rf "$dump"; mkdir -p "$dump"
     # shellcheck disable=SC2086
     LLAMA_DEBUG_DUMP_DIR="$dump" timeout -k 15 900 $ORACLE "$EXE" -m "$model" -p "${VPROMPT:-$PROMPT}" -c 256 -t 1 -tb 1 $kvargs \
@@ -120,13 +123,21 @@ control() {
 
 F32KV="-ctk f32 -ctv f32"
 QTOL="--tol=3e-2 --attn-tol=3e-2"
-run_variant ds41        tiny-deepseek41-f32.gguf           "$F32KV" "" "${DS[@]}"
-run_variant ds41-stress tiny-deepseek41-f32.gguf           "$F32KV" "" "${DS[@]}" "${STRESS[@]}"
-run_variant ds41-d26    tiny-deepseek41-f32-mxfp4-moe.gguf ""       "$QTOL" "${DS[@]}"
-run_variant glm         tiny-glm-dsa-f32.gguf              "$F32KV" "" "${GLM[@]}"
-run_variant glm-lnvar   tiny-glm-dsa-f32.gguf              "$F32KV" "" "${GLM[@]}" "${LNVAR[@]}"
-run_variant glm-latvar  tiny-glm-dsa-f32.gguf              "$F32KV" "" "${GLM[@]}" "${LATVAR[@]}"
-run_variant glm-q8      tiny-glm-dsa-f32-q8_0.gguf         ""       "$QTOL" "${GLM[@]}"
+run_variant ds41        "$TINY/tiny-deepseek41-f32.gguf"           "$F32KV" "" "${DS[@]}"
+run_variant ds41-stress "$TINY/tiny-deepseek41-f32.gguf"           "$F32KV" "" "${DS[@]}" "${STRESS[@]}"
+run_variant ds41-d26    "$TINY/tiny-deepseek41-f32-mxfp4-moe.gguf" ""       "$QTOL" "${DS[@]}"
+run_variant glm         "$TINY/tiny-glm-dsa-f32.gguf"              "$F32KV" "" "${GLM[@]}"
+run_variant glm-lnvar   "$TINY/tiny-glm-dsa-f32.gguf"              "$F32KV" "" "${GLM[@]}" "${LNVAR[@]}"
+run_variant glm-latvar  "$TINY/tiny-glm-dsa-f32.gguf"              "$F32KV" "" "${GLM[@]}" "${LATVAR[@]}"
+run_variant glm-q8      "$TINY/tiny-glm-dsa-f32-q8_0.gguf"         ""       "$QTOL" "${GLM[@]}"
+if [ -n "$MTP_MODEL" ] && [ ! -f "$MTP_MODEL" ]; then
+    echo "graph-ref-check: missing MTP model $MTP_MODEL" >&2
+    exit 2
+fi
+# Pass a fixture from gen_spec_tiny.py or use the shared one if present.
+# Top-4 exercises both underfilled and saturated selections within a short prompt.
+LLAMA_DEBUG_MTP=1 run_variant glm-mtp "${MTP_MODEL:-$TINY/tiny-glm-dsa-mtp-f32.gguf}" "$F32KV" "" \
+    "${GLM[@]}" glm-dsa.attention.indexer.top_k=4
 
 same_ub ds41-stress 8 "$F32KV" 1e-3 base   # DSV4.1 sparse gather path (<= 32 queries), state restore, Engram history
 same_ub glm         8 "$F32KV" 1e-3 base
@@ -137,8 +148,8 @@ same_ub ds41-d26    4 "$F32KV" 1e-3        # MXFP4 / Q8_0 decode kernels (GEMV, 
 # model (first difference 3e-4 in layer 1's attention, amplified by q8 activations / routing), while each
 # side matches the reference within quantization noise.
 SHORT="The quick brown fox jumps over"
-VPROMPT=$SHORT run_variant ds41-d26-n13 tiny-deepseek41-f32-mxfp4-moe.gguf "$F32KV" "$QTOL" "${DS[@]}"
-VPROMPT=$SHORT run_variant glm-q8-n13   tiny-glm-dsa-f32-q8_0.gguf         "$F32KV" "$QTOL" "${GLM[@]}"
+VPROMPT=$SHORT run_variant ds41-d26-n13 "$TINY/tiny-deepseek41-f32-mxfp4-moe.gguf" "$F32KV" "$QTOL" "${DS[@]}"
+VPROMPT=$SHORT run_variant glm-q8-n13   "$TINY/tiny-glm-dsa-f32-q8_0.gguf"         "$F32KV" "$QTOL" "${GLM[@]}"
 
 if [ "$CONTROLS" != 0 ]; then
     # (sinkhorn_rows_first is no control: after 20 iterations row-first and column-first Sinkhorn agree closely
@@ -156,6 +167,7 @@ if [ "$CONTROLS" != 0 ]; then
     for m in $D26_CONTROLS; do control ds41-d26 "$QTOL" "$m"; done
     for m in $GLM_CONTROLS; do control glm-lnvar "" "$m"; done
     for m in $GLM_LAT_CONTROLS; do control glm-latvar "" "$m"; done
+    control glm-mtp "" mtp_dense
 fi
 
 echo "graph-ref-check: $([ $FAILS -eq 0 ] && echo PASS || echo "FAIL ($FAILS)")"
