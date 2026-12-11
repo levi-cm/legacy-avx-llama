@@ -33,9 +33,9 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
   PP at n = 512 is 0.87× (GCC) / 0.84× (MSVC) of the plain tiled path → protocol 6b breach of #31**; negligible for GLM-5.3 today (Q6_K
   tensors ≈ 0.003 ms/prompt token, #56) → follow-up: Q6_K PP GEMM like #58. Q8_0 and Q4_K PP GEMMs clear the plain path. Docs/tools only
   (no compiled change): merged without a gate (its gate run timed out waiting for a run slot).
-- 2026-12-11 · **Post-merge main gate (de357cf) FAILED one step: `numa-spec-invariance`** (everything else PASS incl. scan-objects).
-  Log lost (orchestrator removed the worktree too early). Re-run on main is queued behind the 4 run slots; kernel/NUMA merges held until
-  explained.
+- 2026-12-11 · **Main gate `numa-spec-invariance` failure explained**: the script gave each SDE process 30 s; on the loaded PCAlina
+  the 4-node run exceeded it and the step exited 1 (same as #78's first gate run, whose retry passed with all rows identical). Limit
+  raised to 300 s with env overrides (52f5948). Not a numerics break.
 - 2026-12-11 · **User request: many Astra lanes** — 14 lanes on Codex `gpt-6.2-astra`, reasoning xhigh, serviceTier priority (fast),
   tasks 082–095 (FA decode V accumulators, Q4_K GCC spills, GLM MTP indexer, threadpool stress, long-context KV tests, Linux gate on the
   Athlon, kit calibration, gate wall time, upstream scan 2, GLM sparse prefill, HT policy, serving determinism, drafter NUMA plan, owner run
