@@ -5,6 +5,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **069 merged (#54)**: Q6_K R4 opts in to #42's NUMA layout interface (node replicas + expert row-shards, own kernels);
+  SDE fake NUMA 2/4, logits byte-identical NUMA off vs on. Every SNB R4 format is now NUMA-aware. Lane gate PASS; file-disjoint
+  from main since its base (#50, #52), merged without a re-gate.
 - 2026-12-11 · **072 merged (#52)**: DSV4.1 Engram MXFP8 end-to-end proof on tiny `deepseek41` — typed MXFP8, Unsloth-style mislabeled
   F8_E4M3 (33-byte blocks) and an F32 table give bit-identical gathered rows + logits (384 values / 24 576 logits), NUMA off and
   `GGML_NUMA_FAKE_NODES=2 --numa replicate`; the table stays single-copy (`CPU_Mapped`, lazy + prefetch); truncated / odd-size /
@@ -369,7 +372,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 066 rmsnorm-quant-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
 | 067 numa-plan-at-load (Sol) | codex | #53 | gating (orchestrator) |
 | 068 q4k-pp-gemm (Sol) | codex | – | starting |
-| 069 q6k-numa-opt-in (Sol) | codex | – | starting |
+| 069 q6k-numa-opt-in (Sol) | codex | #54 | **merged** |
 | 070 indexer-tg-tiling (Sol) | codex | – | starting |
 | 071 numa-spec-invariance (Sol) | codex | – | starting |
 | 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | #52 | **merged** |
