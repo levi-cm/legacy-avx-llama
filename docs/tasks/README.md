@@ -105,6 +105,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 036 | multi-stream-serving | B | (008, 013) | open |
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
 | 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | open |
+| 039 | long-prefill | M3 | — Opus lane | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
