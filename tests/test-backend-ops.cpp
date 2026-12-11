@@ -13631,10 +13631,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 21, 17, k, {1, 1}, {1, 1}));
 
         if (type == GGML_TYPE_Q8_0) {
+            // Task 103: all four columns in the PP tile, a two-column tail, and a partial R4 group.
+            for (int64_t n : {18, 512}) {
+                test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 21, n, k, {1, 1}, {1, 1}));
+            }
             // Task 081: batched Q8_0 R4 weights (DSV4.1's grouped wo_a). Permuted src1 across the GEMV,
             // per-column and PP GEMM dispatch, broadcast (r2 = 2), contiguous 3-D/4-D broadcast through
             // test_mul_mat, and ne01 % 4 != 0 (stays on the plain path: no per-slice padding).
-            for (int64_t n : {1, 3, 9, 17, 23}) {
+            for (int64_t n : {1, 3, 9, 17, 23, 512}) {
                 test_cases.emplace_back(new test_snb_gate<test_mul_mat_permuted_b>(type, 32, n, k, 2, 1));
             }
             test_cases.emplace_back(new test_snb_gate<test_mul_mat_permuted_b>(type, 8, 1, k, 2, 2));
