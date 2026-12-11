@@ -11809,11 +11809,16 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const ggml_type type_KV;
     const bool empty_slice;
     const bool v_is_view_of_k;
+    const int32_t n_kv_max;
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
-        return VARS_TO_STR10(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k);
+        std::string vars = VARS_TO_STR10(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k);
+        if (n_kv_max > 0) {
+            vars += ",n_kv_max=" + std::to_string(n_kv_max);
+        }
+        return vars;
     }
 
     double max_nmse_err() override {
@@ -11821,8 +11826,10 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
-                                int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false)
-        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k) {}
+                                int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16,
+                                bool empty_slice = false, bool v_is_view_of_k = false, int32_t n_kv_max = 0)
+        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV),
+          empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -11848,6 +11855,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
         ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, 0.0f);
         ggml_prec_set_acc(out, GGML_PREC_F32);
+        if (n_kv_max > 0) {
+            ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -13550,6 +13560,30 @@ struct test_snb_gate : public T {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    // GLM MLA: a sparse column list over a strided Q8_0 cache. V is the
+    // shorter latent prefix of K and retains K's stride between cache cells.
+    test_cases.emplace_back(new test_snb_gate<test_flash_attn_ext>(
+        576, 512, 1, std::array<int64_t, 2>{8, 1}, 97, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+        GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, std::array<int32_t, 4>{0, 1, 2, 3}, true, true, 11));
+
+    // Q8_0 heads-as-columns with shuffled cache row IDs and shared K/V storage.
+    // Decode uses the sparse column list and an empty slice. Four queries exercise
+    // the same indexed cache with distinct masks and without the singleton list.
+    test_cases.emplace_back(new test_snb_gate<test_flash_attn_ext_kv_rows>(
+        512, 1, 8, 23, 31, 1, 2, GGML_TYPE_Q8_0, true, true, 23));
+    test_cases.emplace_back(new test_snb_gate<test_flash_attn_ext_kv_rows>(
+        512, 1, 8, 23, 31, 4, 1, GGML_TYPE_Q8_0, false, true));
+
+    // At 16 queries the indexer still scans per row. At 17 the tiled path also
+    // handles a partial query tile, a ragged causal tail, and a scattered mask
+    // with no full block in the common visible prefix.
+    test_cases.emplace_back(new test_snb_gate<test_lightning_indexer>(
+        128, 8, 73, 16, 1, 1, GGML_TYPE_F16, test_lightning_indexer::MASK_CAUSAL));
+    test_cases.emplace_back(new test_snb_gate<test_lightning_indexer>(
+        128, 8, 73, 17, 1, 1, GGML_TYPE_F16, test_lightning_indexer::MASK_CAUSAL));
+    test_cases.emplace_back(new test_snb_gate<test_lightning_indexer>(
+        128, 8, 73, 17, 1, 1, GGML_TYPE_Q8_0, test_lightning_indexer::MASK_SCATTER));
 
     // Task 061: compact SNB repack oracle. Unlike the upstream model-shaped cases, these deliberately
     // cover every column dispatch at small M/K. The dedicated test-*repack and test-mxfp4-moe-glu
