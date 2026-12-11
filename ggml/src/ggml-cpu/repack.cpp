@@ -5879,6 +5879,7 @@ static void q4_r4_snb_quantize_src1(const ggml_compute_params * params, const gg
 // one policy per format: type, activation block size/stride/packer, gemv entry points, repack routine
 struct q4_0_r4_snb_policy {
     static constexpr ggml_type type    = GGML_TYPE_Q4_0;
+    static constexpr const char * name = "q4_0_r4_snb";
     static constexpr int       act_qk  = QK4_0;  // activation blocks == weight blocks (q8_0)
     static constexpr int       gemm_ncols = 8;   // prompt-processing tile, see ggml_gemm_q4_0_r4_snb
     static size_t act_stride(int64_t n) { return ggml_q4_r4_snb_act_stride(n); }
@@ -5892,6 +5893,7 @@ struct q4_0_r4_snb_policy {
 
 struct iq4_nl_r4_snb_policy {
     static constexpr ggml_type type    = GGML_TYPE_IQ4_NL;
+    static constexpr const char * name = "iq4_nl_r4_snb";
     static constexpr int       act_qk  = QK4_NL;
     static constexpr int       gemm_ncols = 8;   // prompt-processing tile, see ggml_gemm_iq4_nl_r4_snb
     static size_t act_stride(int64_t n) { return ggml_q4_r4_snb_act_stride(n); }
@@ -5905,6 +5907,7 @@ struct iq4_nl_r4_snb_policy {
 
 struct iq4_xs_r4_snb_policy {
     static constexpr ggml_type type    = GGML_TYPE_IQ4_XS;
+    static constexpr const char * name = "iq4_xs_r4_snb";
     static constexpr int       act_qk  = QK_K;  // one activation block per 256-element super-block
     static constexpr int       gemm_ncols = 8;   // prompt-processing tile, see ggml_gemm_iq4_xs_r4_snb
     static size_t act_stride(int64_t n) { return ggml_iq4_xs_r4_snb_act_stride(n); }
@@ -5925,6 +5928,25 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
     // null in reference mode: the scalar GEMV (4 columns per call) is the reference for the GEMM too
     static q4_r4_snb_gemv_fn select_gemm(const ggml_compute_params * params) {
         return params->use_ref ? nullptr : P::gemm();
+    }
+
+    // R4 groups are byte-neutral and aligned to every NUMA shard boundary.
+    bool numa_repl_ok() const override { return true; }
+    bool numa_shard_ok() const override { return true; }
+
+    const char * layout_name() const override { return P::name; }
+
+    bool layout_supports_op(const ggml_tensor * op) const override {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        if (!src0 || !src1 || src0->type != P::type || !P::shape_ok(src0) ||
+            (src0->view_src && src0->view_offs != 0) ||
+            (src1->buffer && !ggml_backend_buft_is_host(src1->buffer->buft)) ||
+            src1->type != GGML_TYPE_F32) {
+            return false;
+        }
+        return (op->op == GGML_OP_MUL_MAT && ggml_n_dims(src0) == 2) ||
+               (op->op == GGML_OP_MUL_MAT_ID && ggml_n_dims(src0) == 3);
     }
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
@@ -5991,7 +6013,7 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
         const int64_t g0      = ngroups * params->ith / params->nth;
         const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
 
-        q4_r4_snb_run(select_gemv(params), select_gemm(params), P::gemm_ncols, (int) ne00, (const char *) src0->data,
+        q4_r4_snb_run(select_gemv(params), select_gemm(params), P::gemm_ncols, (int) ne00, (const char *) ggml_cpu_src_data(params, src0),
             4 * nb01, g0, g1, ncols,
             [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
             [&](int64_t c) {
@@ -6049,9 +6071,8 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
 
         ggml_barrier(params->threadpool);
 
-        const int64_t           ngroups = ne01 / 4;
-        const int64_t           g0      = ngroups * params->ith / params->nth;
-        const int64_t           g1      = ngroups * (params->ith + 1) / params->nth;
+        ggml_cpu_mmid_work w;
+        ggml_cpu_mmid_work_init(params, src0, 4, &w);
         const q4_r4_snb_gemv_fn gemv    = select_gemv(params);
         const q4_r4_snb_gemv_fn gemm    = select_gemm(params);
 
@@ -6061,9 +6082,12 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
                 continue;
             }
             const q4_r4_snb_row * rm = rows + a * ne12_ids;
-            q4_r4_snb_run(gemv, gemm, P::gemm_ncols, (int) ne00, (const char *) src0->data + a * nb02, 4 * nb01, g0, g1, cne1,
-                [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
-                [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
+            for (int seg = 0; seg < w.n_seg; ++seg) {
+                q4_r4_snb_run(gemv, gemm, P::gemm_ncols, (int) ne00,
+                    ggml_cpu_mmid_expert_data(params, src0, w.node[seg], a), 4 * nb01, w.u0[seg], w.u1[seg], cne1,
+                    [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
+                    [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
+            }
         }
     }
 
@@ -6181,6 +6205,25 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
     // repacked bytes per group of 4 rows (nb = n / QK_K blocks of GGML_Q4_K_R4_SNB_GROUP bytes)
     static size_t group_stride(int64_t n) {
         return (size_t) (n / QK_K) * GGML_Q4_K_R4_SNB_GROUP;
+    }
+
+    // R4 groups are byte-neutral and aligned to every NUMA shard boundary.
+    bool numa_repl_ok() const override { return true; }
+    bool numa_shard_ok() const override { return true; }
+
+    const char * layout_name() const override { return "q4_K_r4_snb"; }
+
+    bool layout_supports_op(const ggml_tensor * op) const override {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        if (!src0 || !src1 || src0->type != GGML_TYPE_Q4_K || (src0->ne[1] % 4 != 0 || src0->ne[0] % QK_K != 0) ||
+            (src0->view_src && src0->view_offs != 0) ||
+            (src1->buffer && !ggml_backend_buft_is_host(src1->buffer->buft)) ||
+            src1->type != GGML_TYPE_F32) {
+            return false;
+        }
+        return (op->op == GGML_OP_MUL_MAT && ggml_n_dims(src0) == 2) ||
+               (op->op == GGML_OP_MUL_MAT_ID && ggml_n_dims(src0) == 3);
     }
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
@@ -6308,7 +6351,7 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
         const int64_t g0      = ngroups * params->ith / params->nth;
         const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
 
-        run(select_gemv(params), (int) ne00, (const char *) src0->data, group_stride(ne00), g0, g1, ncols,
+        run(select_gemv(params), (int) ne00, (const char *) ggml_cpu_src_data(params, src0), group_stride(ne00), g0, g1, ncols,
             [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
             [&](int64_t c) {
                 const int64_t i11 = c % ne11;
@@ -6367,9 +6410,8 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
 
         ggml_barrier(params->threadpool);
 
-        const int64_t  ngroups = ne01 / 4;
-        const int64_t  g0      = ngroups * params->ith / params->nth;
-        const int64_t  g1      = ngroups * (params->ith + 1) / params->nth;
+        ggml_cpu_mmid_work w;
+        ggml_cpu_mmid_work_init(params, src0, 4, &w);
         const size_t   gstride = group_stride(ne00);
         const gemv_fn  gemv    = select_gemv(params);
 
@@ -6379,9 +6421,12 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
                 continue;
             }
             const mmid_row_mapping * rm = rows + a * cap;
-            run(gemv, (int) ne00, (const char *) src0->data + a * (size_t) ngroups * gstride, gstride, g0, g1, cne1,
-                [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
-                [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
+            for (int seg = 0; seg < w.n_seg; ++seg) {
+                run(gemv, (int) ne00, ggml_cpu_mmid_expert_data(params, src0, w.node[seg], a), gstride,
+                    w.u0[seg], w.u1[seg], cne1,
+                    [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
+                    [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
+            }
         }
     }
 
@@ -6755,6 +6800,13 @@ static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buf
 namespace ggml::cpu::repack {
 class extra_buffer_type : ggml::cpu::extra_buffer_type {
     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
+        const ggml_tensor * src0 = op->src[0];
+        if (src0 && src0->buffer && src0->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
+            const auto * traits = ggml_repack_get_optimal_repack_type(src0);
+            if (traits && traits->numa_repl_ok()) {
+                return traits->layout_supports_op(op);
+            }
+        }
         if (    op->op == GGML_OP_MUL_MAT &&
                 op->src[0]->buffer &&
                 (ggml_n_dims(op->src[0]) == 2) &&
@@ -6793,7 +6845,10 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
         if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
             if (op->src[0]->buffer && op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
-                return (ggml::cpu::tensor_traits *) op->src[0]->extra;
+                const ggml_tensor * src0 = op->src[0];
+                const ggml_tensor * base = src0->view_src ? src0->view_src : src0;
+                auto * traits = (ggml::cpu::tensor_traits *) base->extra;
+                return traits && traits->numa_repl_ok() ? traits : (ggml::cpu::tensor_traits *) src0->extra;
             }
         }
         return nullptr;
