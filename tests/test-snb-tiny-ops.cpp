@@ -68,11 +68,11 @@ static void * alloc_ctx(struct ggml_context ** ctx, size_t mem) {
     return *ctx;
 }
 
-// computes one output tensor on the CPU backend with 1 thread
-static void compute(struct ggml_context * ctx, struct ggml_tensor * out) {
+// computes one output tensor on the CPU backend (1 or 2 threads, D29)
+static void compute(struct ggml_context * ctx, struct ggml_tensor * out, int n_threads = 1) {
     struct ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
-    ggml_graph_compute_with_ctx(ctx, gf, 1);
+    ggml_graph_compute_with_ctx(ctx, gf, n_threads);
 }
 
 // ---------------------------------------------------------------------------
@@ -516,6 +516,66 @@ static int64_t check_hc_comb(int64_t n_tokens, float eps, int32_t n_iter) {
 }
 
 // ---------------------------------------------------------------------------
+// HC_MIX against the actual pre-fusion graph, including the packed output views.
+static int64_t check_hc_mix(int64_t n_embd, int64_t n_tokens, int n_threads) {
+    struct ggml_context * ctx;
+    alloc_ctx(&ctx, 16u << 20);
+    constexpr int64_t hc = 4;
+    constexpr int64_t nm = 24;
+    constexpr float eps = 1e-6f;
+    constexpr int32_t n_iter = 20;
+    struct ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+    struct ggml_tensor * fn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc*n_embd, nm);
+    struct ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+    struct ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nm);
+    for (auto * t : { x, fn, scale, base }) {
+        float * data = (float *) t->data;
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+            data[i] = frand()*0.25f;
+        }
+    }
+
+    struct ggml_tensor * mix = ggml_dsv4_hc_mix(ctx, x, fn, scale, base, eps, eps, n_iter);
+    compute(ctx, mix, n_threads);
+    struct ggml_tensor * logits = ggml_mul_mat(ctx, fn,
+            ggml_rms_norm(ctx, ggml_reshape_2d(ctx, x, hc*n_embd, n_tokens), eps));
+    struct ggml_tensor * weights[2];
+    for (int i = 0; i < 2; ++i) {
+        struct ggml_tensor * w = ggml_view_2d(ctx, logits, hc, n_tokens, logits->nb[1], i*hc*sizeof(float));
+        w = ggml_mul(ctx, w, ggml_view_1d(ctx, scale, 1, i*sizeof(float)));
+        w = ggml_add(ctx, w, ggml_view_1d(ctx, base, hc, i*hc*sizeof(float)));
+        w = ggml_sigmoid(ctx, w);
+        weights[i] = i == 0 ? ggml_scale_bias(ctx, w, 1.0f, eps) : ggml_scale(ctx, w, 2.0f);
+        compute(ctx, weights[i]);
+    }
+    struct ggml_tensor * comb = ggml_dsv4_hc_comb(ctx, logits, scale, base, eps, n_iter);
+    compute(ctx, comb);
+
+    int64_t bad = 0;
+    const float * packed = (const float *) mix->data;
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        const float * ref[] = { (const float *) weights[0]->data + t*hc,
+                                (const float *) weights[1]->data + t*hc,
+                                (const float *) comb->data + t*hc*hc };
+        for (int i = 0; i < 3; ++i) {
+            const float * got = packed + t*nm + i*hc;
+            const int64_t n = i == 2 ? hc*hc : hc;
+            // Larger batches can use a different matmul reduction kernel.
+            if (n_tokens <= 16) {
+                bad += diff_bits(got, ref[i], n, "hc_mix");
+            } else {
+                for (int64_t j = 0; j < n; ++j) {
+                    bad += !(fabsf(got[j] - ref[i][j]) <= 2e-5f);
+                }
+            }
+        }
+    }
+    printf("DSV4_HC_MIX n_embd=%lld tokens=%lld threads=%d: %s\n",
+            (long long) n_embd, (long long) n_tokens, n_threads, bad == 0 ? "OK" : "FAIL");
+    ggml_free(ctx);
+    return bad;
+}
+
 // TOP_K_MASK: the -inf fill and the kept cells (f16 and f32 masks, with tails)
 
 static int64_t check_top_k_mask(int64_t n_kv, enum ggml_type type, int64_t n_top) {
@@ -792,6 +852,12 @@ int main(void) {
     bad += check_hc_comb(3, 1e-6f, 20);
     bad += check_hc_comb(2, 1e-6f,  1);
     bad += check_hc_comb(2, 1e-3f,  3);
+    bad += check_hc_mix(33, 1, 1);
+    bad += check_hc_mix(33, 1, 2);
+    bad += check_hc_mix(128, 2, 2);
+    bad += check_hc_mix(128, 7, 1);
+    bad += check_hc_mix(128, 64, 2);
+    bad += check_hc_mix(5120, 1, 2);
 
     for (int64_t n_kv : { int64_t(1), int64_t(7), int64_t(8), int64_t(9), int64_t(64), int64_t(1000) }) {
         bad += check_top_k_mask(n_kv, GGML_TYPE_F16, 3);

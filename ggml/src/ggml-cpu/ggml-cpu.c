@@ -2868,6 +2868,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_dsv4_hc_comb(params, tensor);
             } break;
+        case GGML_OP_DSV4_HC_MIX:
+            {
+                ggml_compute_forward_dsv4_hc_mix(params, tensor);
+            } break;
         case GGML_OP_DSV4_HC_PRE:
             {
                 ggml_compute_forward_dsv4_hc_pre(params, tensor);
@@ -3067,6 +3071,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_DSV4_HC_COMB:
+        case GGML_OP_DSV4_HC_MIX:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
@@ -3660,6 +3665,11 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_COUNT_EQUAL:
                     {
                         cur = ggml_type_size(node->type)*n_tasks;
+                    } break;
+                case GGML_OP_DSV4_HC_MIX:
+                    {
+                        // Normalized inputs and (at small batches) the 32 AVX dot accumulator lanes per row.
+                        cur = sizeof(float)*MIN(node->ne[1], n_tasks)*(node->src[1]->ne[0] + 24*32);
                     } break;
                 case GGML_OP_MUL_MAT:
                     {
