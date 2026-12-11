@@ -535,6 +535,11 @@ stage_tests() {
     ops=$(test_ops_filter)
     local -a ops_cmd=("$tbo" test -b CPU -j "$TEST_JOBS" -o "$ops")
     local -a gate_cmd=(bash "$ROOT/scripts/gate.sh" --build-dir "$BUILD_DIR" --skip-build --quick)
+    # The kit's own stage 4 is the strict, authoritative scan; gate.sh here is a cross-check of
+    # the test steps. Without --no-strict-scan a pre-existing scan hit would make this stage
+    # say "tests FAILED" even when every test passed (seen on the first Linux/QEMU run: the
+    # only gate failure was the libmtmd scan hit that stage 4 already reports).
+    gate_cmd+=(--no-strict-scan)
     local have_gate=0 have_tbo_sh=0 have_tq=0 have_tboc=0
     # Repo scripts are invoked through `bash` and are committed mode 644 (Windows checkouts do
     # not record the exec bit), so `-x` is wrong here: a fresh Linux clone would silently
