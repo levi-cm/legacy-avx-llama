@@ -166,9 +166,10 @@ llama_memory_context_ptr llama_kv_cache_dsa::init_update(llama_context * lctx, b
 }
 
 bool llama_kv_cache_dsa::get_can_shift() const {
-    return kv_mla->get_can_shift() &&
-           kv_lid->get_can_shift() &&
-           kv_mla->get_size() == kv_lid->get_size();
+    // Even with a correct delta RoPE on both [kv_lora | k_pe] and indexer K,
+    // changing earlier tokens changes the latent and the indexer's hidden
+    // inputs. Require fresh-prefill equivalence of both caches before enabling.
+    return false;
 }
 
 void llama_kv_cache_dsa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {

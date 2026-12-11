@@ -9,6 +9,8 @@
 # Levels:
 #   --sde-subset     ISA-true subset under Intel SDE `-snb` (single worker, wall-time budget).
 #                    Covers the ops/types that matter for M1 (see SUBSET below).
+#   --sde-full-repack  all MUL_MAT / MUL_MAT_ID repack shapes under SDE (kernel-lane opt-in);
+#                    use for repack layout, dispatch or kernel changes, alongside the gate.
 #   --native-subset  the same subset natively (fast smoke test of the filters themselves).
 #   --native-full    every op, every type, natively (`-b CPU -j 2`): numerics superset.
 #                    It runs on the dev CPU natively, so it proves numerics, not ISA; the
@@ -22,13 +24,14 @@
 #
 # Usage:
 #   scripts/tbo.sh --sde-subset [--bin PATH] [--sde PATH] [--log-dir DIR] [--budget SEC]
+#   scripts/tbo.sh --sde-full-repack [--bin PATH] [--sde PATH] [--log-dir DIR] [--budget SEC]
 #   scripts/tbo.sh --native-subset [--bin PATH] [--log-dir DIR]
 #   scripts/tbo.sh --native-full   [--bin PATH] [--log-dir DIR] [--jobs 2] [--timeout SEC]
 #   scripts/tbo.sh --list
 #
 # Env: TBO_BIN, TBO_SDE, TBO_LOG_DIR, TBO_MAIN_CHECKOUT, TBO_JOBS (default 2),
 #      TBO_TIMEOUT (per group: 1200 s, native-full 5400 s),
-#      TBO_SDE_BUDGET (whole SDE subset, default 600 s),
+#      TBO_SDE_BUDGET (whole SDE run, default 600 s for subset, 3600 s for full repack),
 #      TBO_THREADS (default 2: the device thread count handed to test-backend-ops through
 #      TEST_ARG_HARDWARE_CONCURRENCY, PCAlina rule D29).
 #
@@ -43,7 +46,7 @@
 set -u
 
 usage() {
-    sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -60,12 +63,13 @@ SDE=${TBO_SDE:-}
 LOG_DIR=${TBO_LOG_DIR:-}
 JOBS=${TBO_JOBS:-2}
 TIMEOUT_S=${TBO_TIMEOUT:-}
-SDE_BUDGET=${TBO_SDE_BUDGET:-600}
+SDE_BUDGET=${TBO_SDE_BUDGET:-}
 THREADS=${TBO_THREADS:-2}
 
 while [ $# -gt 0 ]; do
     case $1 in
         --sde-subset)    MODE=sde-subset ;;
+        --sde-full-repack) MODE=sde-full-repack ;;
         --native-subset) MODE=native-subset ;;
         --native-full)   MODE=native-full ;;
         --list)          MODE=list ;;
@@ -82,6 +86,13 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$MODE" ] || { usage >&2; exit 2; }
+
+if [ -z "$SDE_BUDGET" ]; then
+    case $MODE in
+        sde-full-repack) SDE_BUDGET=3600 ;;
+        *)               SDE_BUDGET=600 ;;
+    esac
+fi
 
 # per-group timeout: subsets are small, the full suite is not
 if [ -z "$TIMEOUT_S" ]; then
@@ -105,6 +116,10 @@ fi
 # Type set (the formats M1 runs): f32 bf16 f16 q8_0 q4_0 mxfp4 iq4_nl q4_K q6_K f8_e4m3.
 # MUL_MAT / MUL_MAT_ID cover those types at n=1 (TG, matrix-vector) and n>1 (PP, matrix-matrix)
 # wherever the suite generates both; FLASH_ATTN_EXT covers the f16/bf16/q8_0 KV combinations.
+# Repacked kernels use the compact snb_gate=1 cases in test-backend-ops.cpp (task 061).
+# They cover the actual GEMV/GEMM dispatch widths, chunk/tail cases, batch and MoE row mapping
+# rather than repeating each branch at every large upstream model shape. Per-format kernel
+# tests (including MXFP4 fused gate/up+GLU) still run separately in gate.sh.
 # The remaining groups keep a canonical small shape per type so the under-SDE cost stays bounded.
 #
 # NOTE: the suite does not test every type for every op (MUL/ADD are f32/bf16/f16 only, SOFT_MAX/
@@ -114,7 +129,27 @@ fi
 # ---------------------------------------------------------------------------------------------
 TYPES='f32|bf16|f16|q8_0|q4_0|mxfp4|iq4_nl|q4_K|q6_K|f8_e4m3'
 
+# Each entry defines both the full repack group (all shapes) and its gate counterpart.
+# Q8_0 repack is dense-only; Q8_0 MUL_MAT_ID uses the ordinary CPU path.
+REPACK_FULL=(
+    "mul_mat_repack;MUL_MAT;^type_a=mxfp4,;--repack"
+    "mul_mat_id_repack;MUL_MAT_ID;^type_a=mxfp4,;--repack"
+    "mul_mat_repack_q8_0;MUL_MAT;^type_a=q8_0,;--repack"
+    "mul_mat_repack_iq4;MUL_MAT;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
+    "mul_mat_id_repack_iq4;MUL_MAT_ID;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
+    "mul_mat_repack_q4k;MUL_MAT;^type_a=q4_K,;--repack"
+    "mul_mat_id_repack_q4k;MUL_MAT_ID;^type_a=q4_K,;--repack"
+    "mul_mat_repack_q6_K;MUL_MAT;^type_a=q6_K,;--repack"
+    "mul_mat_id_repack_q6_K;MUL_MAT_ID;^type_a=q6_K,;--repack"
+)
+REPACK_SUBSET=()
+for entry in "${REPACK_FULL[@]}"; do
+    IFS=';' read -r label ops params extra <<< "$entry"
+    REPACK_SUBSET+=("$label;$ops;${params}.*,snb_gate=1\$;$extra")
+done
+
 SUBSET=(
+    "dsv4_hc_mix;DSV4_HC_MIX;.*"
     # MUL_MAT: canonical 16x{1,4}x256 block from the all-types loop => 10 types x {n=1,n=4}
     "mul_mat;MUL_MAT;^type_a=($TYPES),type_b=f32,m=16,n=(1|4),k=256,bs=\[1,1\],nr=\[1,1\],per=\[0,1,2,3\],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0,scale_gran=0,scale_view=0\$"
     # MUL_MAT_ID (MoE): canonical 8-expert block (q4_K n=1/n=32, mxfp4 n=32, f8_e4m3 n=4, bf16
@@ -122,16 +157,8 @@ SUBSET=(
     "mul_mat_id_moe;MUL_MAT_ID;^type_a=($TYPES),type_b=bf16,n_mats=8,n_used=2,.*,k=1024,"
     "mul_mat_id_pp;MUL_MAT_ID;^type_a=(q8_0|iq4_nl|q6_K|f8_e4m3),type_b=(f32|bf16),n_mats=(4|16|37),n_used=(2|4),.*,n=(3|13|17|24),"
     "mul_mat_id_tg;MUL_MAT_ID;^type_a=(q4_0|q4_K|f16|iq4_nl),type_b=f32,n_mats=(4|8|512|1024),n_used=(4|10),.*,n=1,"
-    # repacked SNB kernels (#8 MXFP4 R4 GEMV, #21 GEMM, #32 Q8_0 R4, #33 Q4_0/IQ4_NL/IQ4_XS R4; later Q4_K/Q6_K):
-    # weights in the repack buffer (#24), compared against the reference path
-    "mul_mat_repack;MUL_MAT;^type_a=mxfp4,;--repack"
-    "mul_mat_id_repack;MUL_MAT_ID;^type_a=mxfp4,;--repack"
-    # Q8_0 (task 020): CPU_SNB_Q8_0 R4 repack, TG (n=1) and PP (n=4) shapes
-    "mul_mat_repack_q8_0;MUL_MAT;^type_a=q8_0,type_b=f32,m=16,n=(1|4),k=256,;--repack"
-    "mul_mat_repack_q8_0_pp;MUL_MAT;^type_a=q8_0,type_b=f32,m=(16|32|64),n=(7|8|16|32|64),k=(256|1024),;--repack"
-    # Q4_0 / IQ4_NL / IQ4_XS (task 035)
-    "mul_mat_repack_iq4;MUL_MAT;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
-    "mul_mat_id_repack_iq4;MUL_MAT_ID;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
+    "${REPACK_SUBSET[@]}"
+
     # FLASH_ATTN_EXT: decode (nb=1) and prompt (nb=32/64) with f16 / q8_0 KV, plus bf16 KV
     "flash_attn_kv;FLASH_ATTN_EXT;^hsk=256,hsv=256,nh=2,nr23=\[16,1\],kv=(113|1024|1025),nb=(1|64),mask=1,sinks=0,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=(f16|q8_0),type_V=(f16|q8_0),"
     "flash_attn_prefill;FLASH_ATTN_EXT;^hsk=64,hsv=64,nh=8,nr23=\[4,1\],kv=1024,nb=32,mask=1,sinks=0,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=(f16|q8_0),type_V=(f16|q8_0),"
@@ -158,11 +185,11 @@ SUBSET=(
 )
 
 print_subset() {
-    local entry label ops params
-    printf '%-20s %-14s %s\n' "group" "-o (op filter)" "-p (params regex)"
+    local entry label ops params extra
+    printf '%-20s %-14s %-10s %s\n' "group" "-o (op filter)" "extra args" "-p (params regex)"
     for entry in "${SUBSET[@]}"; do
-        IFS=';' read -r label ops params <<< "$entry"
-        printf '%-20s %-14s %s\n' "$label" "$ops" "${params:-<none>}"
+        IFS=';' read -r label ops params extra <<< "$entry"
+        printf '%-20s %-14s %-10s %s\n' "$label" "$ops" "${extra:-}" "${params:-<none>}"
     done
 }
 
@@ -191,7 +218,7 @@ pick_bin || exit 2
 case $BIN in /*|[A-Za-z]:*) ;; *) BIN="./$BIN" ;; esac
 
 # ---------------------------------------------------------------------------------------------
-# Resolve Intel SDE (--sde-subset only). The SDE tree is gitignored (.dev/) and usually lives in
+# Resolve Intel SDE (both SDE modes). The SDE tree is gitignored (.dev/) and usually lives in
 # the main checkout, not in a lane worktree, so check both.
 # ---------------------------------------------------------------------------------------------
 MAIN_CHECKOUT=${TBO_MAIN_CHECKOUT:-C:/Users/alina/levi-cm-projects/legacy-avx-llama}
@@ -282,10 +309,11 @@ END {
 }
 AWK
 
-# "  <op>(<params>): " lines in one log (used to count selected cases per group)
+# "  <op>(<params>): " lines in one log (used to count selected cases per group).
+# In verbose repack mode the preceding decision can be printed without a newline.
 count_cases() {
     sed -e 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null \
-        | grep -cE '^[[:space:]]+[A-Za-z0-9_]+\(.*\): ' 2>/dev/null || true
+        | grep -cE '  [A-Za-z0-9_]+\(.*\): ' 2>/dev/null || true
 }
 
 # "  N/M tests passed" lines -> "N M" for the cross-check
@@ -321,15 +349,19 @@ run_group() {           # run_group <label> <logfile> <test-backend-ops args...>
 # ---------------------------------------------------------------------------------------------
 budget_hit=0
 case $MODE in
-    sde-subset)
+    sde-subset|sde-full-repack)
         USE_SDE=1
         pick_sde || exit 2
+        SDE_GROUPS=("${SUBSET[@]}")
+        if [ "$MODE" = sde-full-repack ]; then
+            SDE_GROUPS=("${REPACK_FULL[@]}")
+        fi
         echo "tbo: binary  $BIN"
         echo "tbo: sde     $SDE -snb"
         echo "tbo: log dir $LOG_DIR (budget ${SDE_BUDGET}s, 1 worker, device threads $THREADS)"
         start=$(date +%s)
         n=0
-        for entry in "${SUBSET[@]}"; do
+        for entry in "${SDE_GROUPS[@]}"; do
             IFS=';' read -r label ops params extra <<< "$entry"
             read -r -a xargs_ <<< "${extra:-}"
             n=$((n + 1))

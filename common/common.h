@@ -522,6 +522,14 @@ struct common_params {
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
 
+    // task 033: machine profile written by llama-snb-tune (`--tune-profile FILE` / LLAMA_ARG_TUNE_PROFILE).
+    // The profile only fills the gaps: every cpu/numa setting the user passes explicitly wins, which is
+    // what the COMMON_TUNE_FLAG_* bits record. See tools/snb-tune/PROFILE.md.
+    std::string tune_profile      = "";    // explicit profile path, "" = look at the kit's location // NOLINT
+    uint32_t    tune_user_flags   = 0;     // COMMON_TUNE_FLAG_* the user set himself
+    bool        no_tune_profile   = false; // --no-tune-profile: never apply a profile
+    bool        tune_profile_auto = false; // the profile was found at the default location, not given
+
     ggml_backend_sched_eval_callback cb_eval = nullptr;
     void * cb_eval_user_data                 = nullptr;
 
@@ -818,6 +826,33 @@ void common_init();
 
 void common_params_print_info(const common_params & params, bool print_devices = true);
 std::string common_params_get_system_info(const common_params & params);
+
+// Which cpu/numa settings the user set explicitly (task 033): the machine profile must not
+// override any of them. The batch / draft model affinity options (-Cb, -Crb, --cpu-strict-batch,
+// -Cd, -Crd, --cpu-strict-draft, ...) set the same bits: their threadpools are pinned by the NUMA
+// strategy exactly like the generation pool, so a profile must not install one then either.
+#define COMMON_TUNE_FLAG_THREADS        (1u << 0)
+#define COMMON_TUNE_FLAG_THREADS_BATCH  (1u << 1)
+#define COMMON_TUNE_FLAG_NUMA           (1u << 2)
+#define COMMON_TUNE_FLAG_CPUMASK        (1u << 3)
+#define COMMON_TUNE_FLAG_CPU_STRICT     (1u << 4)
+
+// The kit's default profile location (<repo>/kit/profile.json, found by walking up from the binary
+// and in the working directory). Empty when there is no profile there.
+std::string common_tune_default_profile_path();
+
+// `LLAMA_TUNE_PROFILE` (the name the docs use) or `LLAMA_ARG_TUNE_PROFILE` (the per-option name).
+// Empty when neither is set. A value on the command line always wins over both.
+std::string common_tune_env_profile_path();
+
+// Portable setenv (the profile's env settings: GGML_BARRIER, GGML_MXFP4_SNB_PREFETCH).
+bool common_setenv(const char * name, const char * value);
+
+// Applies the machine profile named by --tune-profile / LLAMA_TUNE_PROFILE (or found at the kit's
+// default location) to the settings the user did not set: -t/-tb, the NUMA strategy, GGML_BARRIER
+// and GGML_MXFP4_SNB_PREFETCH. Logs every decision. A no-op without a profile or with
+// --no-tune-profile; never aborts a run because of a profile problem.
+void common_apply_tune_profile(common_params & params);
 
 bool parse_cpu_range(const std::string & range, bool(&boolmask)[GGML_MAX_N_THREADS]);
 bool parse_cpu_mask(const std::string & mask, bool(&boolmask)[GGML_MAX_N_THREADS]);

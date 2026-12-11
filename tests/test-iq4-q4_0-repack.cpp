@@ -13,6 +13,10 @@
 // so every integer dot product, and the fp16 block-scale conversion (bit-identical to
 // ggml_compute_fp16_to_fp32), are identical on all three paths; only the fp32 summation order differs.
 //
+// n > GGML_CPU_BATCH_INVARIANT_N (16) columns run the prompt-processing GEMM of task 045 instead of the 4-column
+// GEMV chunks; the `use_ref` path stays on the scalar GEMV, so rep-vs-ref also covers the GEMM. The m = 17/18/19/23
+// cases walk the GEMM dispatch: 16 columns of GEMV + 8-column GEMM tiles and the odd trailing column on the GEMV.
+//
 // usage: test-iq4-q4_0-repack [n_threads (default 1)]
 
 #include "ggml.h"
@@ -319,8 +323,8 @@ int main(int argc, char ** argv) {
     auto tally = [&](bool ok) { n_run++; n_fail += ok ? 0 : 1; };
 
     // Q4_0 / IQ4_NL: 32-weight blocks. k covers 1 block (tail only), odd block counts, and an 2880-row model layer
-    // (gpt-oss); m = 1..4 (GEMV), 5/8/17 (4-column chunks over row tiles)
-    const int64_t ms[] = { 1, 2, 3, 4, 5, 8, 17 };
+    // (gpt-oss); m = 1..4 (GEMV), 5/8/16 (4-column chunks over row tiles), 17+ (prompt-processing GEMM, task 045)
+    const int64_t ms[] = { 1, 2, 3, 4, 5, 8, 16, 17 };
     for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL }) {
         const int64_t ks[] = { 32, 96, 256, 2880 };
         const int64_t ns[] = { 4, 12, 36 };
@@ -331,10 +335,20 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        // prompt processing: n > GGML_CPU_BATCH_INVARIANT_N (16) runs the GEMM, so cover even and odd column counts
+        // (the odd tail column runs on the GEMV), a tile-boundary size, and a realistic ubatch
+        for (int64_t m : { 18, 19, 23, 32, 33, 64, 512 }) {
+            tally(run_case(tc, type, false, 256, 36, m, 1, 0, 0, 0));
+        }
+        tally(run_case(tc, type, false, 2880, 12, 33, 1, 0, 0, 0));
+        tally(run_case(tc, type, false, 1024, 1028, 33, 1, 0, 0, 0));
+        tally(run_case(tc, type, false, 1024, 1028, 17, 1, 0, 0, 0));
         // larger row count (row tiles and thread split), batched src1
         tally(run_case(tc, type, false, 1024, 1028, 1, 1, 0, 0, 0));
         tally(run_case(tc, type, false, 1024, 1028, 9, 1, 0, 0, 0));
+        tally(run_case(tc, type, false, 1024, 1028, 33, 1, 0, 0, 0));
         tally(run_case(tc, type, false, 256, 64, 3, 2, 0, 0, 0));
+        tally(run_case(tc, type, false, 256, 64, 17, 2, 0, 0, 0));
 
         // MUL_MAT_ID: broadcast src1 (up/gate, n11 = 1) and per-slot src1 (down, n11 = n_used)
         const int64_t toks[] = { 1, 2, 3, 9 };
@@ -344,10 +358,15 @@ int main(int argc, char ** argv) {
             tally(run_case(tc, type, true, 96, 20, t, 1, 6, 3, 3));
         }
         tally(run_case(tc, type, true, 512, 128, 33, 1, 16, 4, 1));
+        // PP-sized MUL_MAT_ID: ncols = n_tok (broadcast) and ncols = n_used * n_tok (per-slot)
+        tally(run_case(tc, type, true, 256, 64, 33, 1, 8, 2, 1));
+        tally(run_case(tc, type, true, 256, 64, 17, 1, 8, 2, 2));
+        tally(run_case(tc, type, true, 128, 36, 21, 1, 8, 4, 4));
 
         // duplicate expert ids in one token row (the row map must hold n_as x n_ids x n_tok rows)
         tally(run_case(tc, type, true, 256, 64, 9, 1, 8, 4, 1, true));
         tally(run_case(tc, type, true, 128, 36, 3, 1, 8, 8, 8, true));
+        tally(run_case(tc, type, true, 256, 64, 19, 1, 8, 4, 1, true));
 
         tally(check_unsupported(tc, type, 256, 6));
         tally(check_unsupported(tc, type, 64, 2));
@@ -365,9 +384,18 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        // prompt processing: the GEMM keeps the int32 sum over the 8 sub-blocks of a super-block
+        for (int64_t m : { 18, 19, 23, 32, 33, 64, 512 }) {
+            tally(run_case(tc, type, false, 256, 36, m, 1, 0, 0, 0));
+            tally(run_case(tc, type, false, 3072, 12, m, 1, 0, 0, 0));
+        }
+        tally(run_case(tc, type, false, 1024, 1028, 33, 1, 0, 0, 0));
+        tally(run_case(tc, type, false, 1024, 1028, 17, 1, 0, 0, 0));
         tally(run_case(tc, type, false, 1024, 1028, 1, 1, 0, 0, 0));
         tally(run_case(tc, type, false, 1024, 1028, 9, 1, 0, 0, 0));
+        tally(run_case(tc, type, false, 1024, 1028, 33, 1, 0, 0, 0));
         tally(run_case(tc, type, false, 512, 64, 3, 2, 0, 0, 0));
+        tally(run_case(tc, type, false, 512, 64, 17, 2, 0, 0, 0));
 
         const int64_t toks[] = { 1, 2, 3, 9 };
         for (int64_t t : toks) {
@@ -376,9 +404,13 @@ int main(int argc, char ** argv) {
             tally(run_case(tc, type, true, 256, 20, t, 1, 6, 3, 3));
         }
         tally(run_case(tc, type, true, 1024, 128, 33, 1, 16, 4, 1));
+        tally(run_case(tc, type, true, 512, 64, 33, 1, 8, 2, 1));
+        tally(run_case(tc, type, true, 512, 64, 17, 1, 8, 2, 2));
+        tally(run_case(tc, type, true, 256, 36, 21, 1, 8, 4, 4));
 
         tally(run_case(tc, type, true, 512, 64, 9, 1, 8, 4, 1, true));
         tally(run_case(tc, type, true, 256, 36, 3, 1, 8, 8, 8, true));
+        tally(run_case(tc, type, true, 512, 64, 19, 1, 8, 4, 1, true));
 
         tally(check_unsupported(tc, type, 256, 6));
         tally(check_unsupported(tc, type, 512, 2));

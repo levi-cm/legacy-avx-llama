@@ -26,6 +26,13 @@ TG is bandwidth + NUMA + sync bound. PP is compute bound. Quality: lossless by d
      by output rows, reading the ≈ 55 KB/layer SwiGLU activation across nodes after the existing barrier) and its threads
      compute exactly those rows. Perfect balance by construction, ×1 RAM, no added barriers → modelled ≈ 9.2 t/s DSV4.1 d26
      vs ≈ 7.8 for ×2 least-loaded (cost model v2). Task 032. ×2 least-loaded (task 024) stays as the fallback plan.
+   - **Owner input 2026-12-11 (router on all CPUs; no 4× redundant bandwidth for attention/shared):** router/gate (+ biases),
+     norms, mHC, attention, shared expert are replicated on every node (#18). Under design B a replicated dense tensor is
+     *row-split across threads* — each node reads only its 1/4 of the rows from its local copy, so bandwidth per node is
+     dense/4 (cost model: `(dense + KV)/4`), the same as TP row-sharding; replication costs only RAM (DSV4.1 dense ×4 ≈ 28 GB).
+     Redundant per-node router compute saves no sync in a shared-memory threadpool (one hier barrier per node either way).
+     Options kept open: row-shard dense weights (×1 RAM, same bandwidth; needs the static node-aligned split of #29's hook for
+     every dense op) if GLM-5.3 RAM gets tight; prefetch each node's expert row-shards right after top-k (follow-up).
    - Memory bound with `mbind`/first-touch by pinned per-node threads, THP/1 GB hugetlbfs, software prefetch.
    - Execution: 4 per-node worker groups; token routed to the expert's owner node; only activations/partials cross QPI (≤ a few MB/token); one reduce per layer, NT stores.
 2. **Threadpool + barrier** — hierarchical (per-socket then 4-way root), sense-reversing, 128 B-padded, spin only; HT on/off per op from autotune. Op fusion to cut barriers 3–5× (RMSNorm+matmul, fused MoE up/gate+SwiGLU, routing top-k+norm, attn-out reduce merged with MoE input reduce).

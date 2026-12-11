@@ -6019,6 +6019,31 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
     }
 };
 
+struct test_dsv4_hc_mix : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    test_dsv4_hc_mix(int64_t n_embd, int64_t n_tokens) : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    std::string vars() override { return VARS_TO_STR2(n_embd, n_tokens); }
+
+    double max_nmse_err(ggml_backend_t) override { return 1e-9; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * fn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc*n_embd, 24);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24);
+        ggml_set_name(x, "x");
+        ggml_set_name(fn, "fn");
+        ggml_set_name(scale, "scale");
+        ggml_set_name(base, "base");
+        out = ggml_dsv4_hc_mix(ctx, x, fn, scale, base, 1e-6f, 1e-6f, 20);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_hc;
@@ -13478,10 +13503,61 @@ static const ggml_type other_types[] = {
 #pragma optimize("", off)
 #endif
 
+// Stable selector for the small, branch-oriented cases in scripts/tbo.sh. Keep these in the normal
+// eval suite too: --native-full and the full repack oracle must remain supersets of the gate.
+template <typename T>
+struct test_snb_gate : public T {
+    using T::T;
+    std::string vars() override { return T::vars() + ",snb_gate=1"; }
+};
+
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    // Task 061: compact SNB repack oracle. Unlike the upstream model-shaped cases, these deliberately
+    // cover every column dispatch at small M/K. The dedicated test-*repack and test-mxfp4-moe-glu
+    // binaries in the gate also check the layout, scalar reference, and fused GLU paths directly.
+    for (ggml_type type : {GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL,
+                           GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        const int64_t block = ggml_blck_size(type);
+        const int64_t k = 3 * block;  // odd K-block count (including the MXFP4 odd-block tail)
+        // 1..4 GEMV specializations, 5..16 small batches, 17/19 odd PP tails, and 64-column PP.
+        // MXFP4 also dispatches GEMM for even chunks of 2/4/6/8 columns; 9/11/13/15 exercise
+        // every final chunk of an 8-column tile, while the other formats use 4-column chunks.
+        // 21/23: the Q4_0/IQ4 PP GEMM (task 045, n > 16) with 4- and 6-column final tiles.
+        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 19, 21, 23, 64}) {
+            test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 20, n, k, {1, 1}, {1, 1}));
+        }
+        // Single block, batched src1 (flattened columns for CPU_REPACK), and >64 KiB row tiling
+        // even when two device threads divide the rows. M=21 exercises Q8_0's partial R4 group
+        // and the other formats' plain-buffer fallback (their repacks require M % 4 == 0).
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 4, 1, block, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 20, 3, k, {1, 1}, {2, 2}));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 276, 9, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 21, 1, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 21, 17, k, {1, 1}, {1, 1}));
+
+        if (type == GGML_TYPE_Q8_0) {
+            // CPU_SNB_Q8_0 is dense only; Q8_0 experts are covered by the plain MoE groups.
+            continue;
+        }
+        // n_used == n_mats: each expert gets exactly n columns, so coverage does not depend
+        // on random routing. Exercise both activation layouts and the same chunk boundaries.
+        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 19, 21, 23, 64}) {
+            test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 2, 2, n % 2 == 0, 20, n, k));
+        }
+        // Unused experts, negative/strided IDs, and repeated IDs exceeding n_tokens per expert:
+        // the latter guard the row-map capacity regression (3da0ce3).
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 4, 2, true, 20, 1, k));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 4, 2, false, 20, 1, k));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 4, 2, true, 20, 9, k, 0, true, true));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id_skip_all>(type, GGML_TYPE_F32, 4, 2, false, 20, 9, k, 0, false, true));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id_dup>(type, GGML_TYPE_F32, 4, 4, true, 20, 9, k));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id_dup>(type, GGML_TYPE_F32, 4, 4, false, 20, 17, k, 0, true));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 4, 2, false, 21, 17, k));
+    }
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
@@ -13676,6 +13752,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 20));
+
+    // DSV4_HC_MIX: cover the split-dot path, non-vector tails, and independent prompt tokens.
+    for (int64_t n_tokens : {1, 2, 7, 64}) {
+        test_cases.emplace_back(new test_dsv4_hc_mix(33, n_tokens));
+        test_cases.emplace_back(new test_dsv4_hc_mix(128, n_tokens));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_mix(5120, 1));
     // production n_iter (DeepSeek-V4 uses 20) across batch sizes that cross
     // subgroup and workgroup boundaries; 1 = single-token decode
     for (int64_t n_tokens : {1, 256, 336, 512, 513, 1024, 2048}) {
@@ -14218,6 +14301,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 16, 3 }, { 3, 3, 16, 33 }, GGML_TYPE_F16, 2, 3, 4, 2, 2, 1));
     test_cases.emplace_back(new test_conv_2d({ 13, 11, 16, 3 }, { 1, 1, 16, 33 }, GGML_TYPE_F16, 1, 1, 0, 0, 1, 1));
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 8, 2 }, { 3, 3, 8, 17 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, false, 1));
+    // short output rows: 32 output pixels span more than 4 rows
+    for (int64_t W : { 2, 3, 5, 7, 9, 10, 11, 12, 20 }) {
+        test_cases.emplace_back(new test_conv_2d({ W, 8, 3, 2 }, { 3, 3, 3, 32 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, false));
+        test_cases.emplace_back(new test_conv_2d({ W, 8, 3, 2 }, { 3, 3, 3, 32 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, true));
+    }
 
     // Small versions of diffusion model convolutions (UNet and VAE blocks):
     // channel counts that are multiples of 16, odd spatial sizes and output
@@ -15838,8 +15926,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
 
-    // repeated expert ids within a row (MXFP4: the SNB R4 repack MUL_MAT_ID/fused paths size their row map for this)
-    for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_MXFP4}) {
+    // repeated expert ids within a row (the SNB R4 repack MUL_MAT_ID paths size their per-expert row map by
+    // n_ids * n_tokens because of this: MXFP4/#8, Q4_K/#25, Q8_0/#32 and the #33 types)
+    for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_MXFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         for (int n : {9, 16, 33, 64}) {
             test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, false, 1024, n, 256));
         }
@@ -17529,6 +17618,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_lightning_indexer(128, 32, 512, 5, 4, 1, type_K, mode));
             }
         }
+    }
+
+    // lightning_indexer at prefill (task 048): from 17 query rows on the op takes the tiled prefill path
+    // (query rows x K rows as a GEMM, K block converted once per tile of rows), so the n_q x n_kv shapes,
+    // the mask patterns and the K types of the models have to be covered at those row counts too.
+    {
+        // prefill: 64 and 512 query rows against a 4K indexer cache, every K type and all mask patterns
+        for (int nb : { 64, 512 }) {
+            for (auto mode : { test_lightning_indexer::MASK_RANDOM, test_lightning_indexer::MASK_CAUSAL }) {
+                for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F32}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, 32, 4096, nb, 1, 1, type_K, mode));
+                }
+            }
+        }
+        // no full 4-row block is ever visible here: the tiled part is empty and the row scan must take over
+        for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 32, 4096, 64, 1, 1, type_K, test_lightning_indexer::MASK_SCATTER));
+        }
+        // tile edges: 17 = 8+8+1 query rows, 19 = 8+8+3, 23 = 8+8+7 (odd row left over in a tile)
+        for (int nb : { 17, 19, 23 }) {
+            test_cases.emplace_back(new test_lightning_indexer(64, 3, 257, nb, 1, 1, GGML_TYPE_F16, test_lightning_indexer::MASK_CAUSAL));
+        }
+        // small prefill shapes: q8_0 K with a mask that leaves no full 4-row block visible, and 4 streams
+        // sharing one mask plane. scripts/tbo.sh runs these under SDE (the big shapes are native-only).
+        test_cases.emplace_back(new test_lightning_indexer(64, 3, 257, 17, 1, 1, GGML_TYPE_Q8_0, test_lightning_indexer::MASK_SCATTER));
+        test_cases.emplace_back(new test_lightning_indexer(64, 3, 257, 17, 4, 1, GGML_TYPE_F16,    test_lightning_indexer::MASK_CAUSAL));
+        // streams at prefill (one mask plane shared by 4 streams)
+        test_cases.emplace_back(new test_lightning_indexer(128, 32, 1024, 64, 4, 1, GGML_TYPE_Q8_0, test_lightning_indexer::MASK_CAUSAL));
     }
 
     return test_cases;
