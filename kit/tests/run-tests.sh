@@ -92,7 +92,8 @@ if [ -e "$ROOT/build-kit/bin" ]; then
 else
     ok "dry run did not build (no build-kit/bin)"
 fi
-for needle in 'cmake -S' 'lscpu' 'snb_scan.py' 'test-quantize-fns' 'report.py' 'tar -czf'; do
+for needle in 'cmake -S' 'lscpu' 'snb_scan.py' 'test-quantize-fns' 'report.py' 'tar -czf' \
+              'GGML_CPU_PROFILE=1' '--numa replicate' 'op-profile/'; do
     if grep -qF -- "$needle" "$TMP/dryrun.log"; then ok "dry run prints '$needle'"; else
         bad "dry run does not print '$needle'"; fi
 done
@@ -162,6 +163,13 @@ if grep -qE "^\[dry-run\] timeout -k 30 900 numactl --interleave=all $PFX .*llam
     ok "numactl wraps the prefixed llama-bench (timeout -> numactl -> prefix -> binary)"
 else
     bad "numactl/prefix order is wrong for the real-model bench"
+fi
+if grep -qE "^\[dry-run\] env GGML_CPU_PROFILE=1 .* $PFX .*/llama-cli .*--numa (distribute|replicate)" \
+        "$TMP/dryrun-prefix.log" \
+        && grep -qE "op-profile/(tiny|real)-distribute-flat" "$TMP/dryrun-prefix.log"; then
+    ok "per-op profile runs go through the prefix (env -> prefix -> llama-cli)"
+else
+    bad "per-op profile runs do not go through the prefix"
 fi
 if grep -qE '^LLAMA_API_KEY=[0-9a-f]{16,}' "$TMP/dryrun-prefix.log"; then
     bad "prefixed dry run printed an API key"
