@@ -131,10 +131,10 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | merged #27 |
 | 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | merged #29 |
 | 033 | autotune-apply | M1 | (006, 015, 009) | merged #26 |
-| 034 | q6_K-tg-kernel | B | (025 pattern, 019) | PR #31 (gating) |
+| 034 | q6_K-tg-kernel | B | (025 pattern, 019) | merged #31 |
 | 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | merged #33 |
 | 036 | multi-stream-serving | B | (008, 013) | merged #30 |
-| 037 | glm-dsa-long-context | B | (016, 026) | open |
+| 037 | glm-dsa-long-context | B | (016, 026) | PR #35 (gating) |
 | 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | merged #36 |
 | 039 | long-prefill | M3 | — Opus lane | merged #34 |
 | 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | merged #42 |
@@ -151,14 +151,19 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | open |
 | 058 | upstream-scan | B | — Opus | merged #41 |
 | 059 | mhc-mix-fusion | M2 | (050, 013/020) — Codex | PR #47 (gating) |
-| 060 | r4-numa-opt-in | M2 | (040 #42, 025, 033, 045) — Codex | open |
+| 060 | r4-numa-opt-in | M2 | (040 #42, 025, 033, 045) — Codex | PR #49 (gating) |
 | 061 | tbo-subset-trim | infra | (011, 023) — Codex | merged #44 |
 | 062 | mla-kshift | B | (049) — Codex | merged #46 |
-| 063 | router-topk-fusion | M2 | (017, 022, 028) — Codex | open |
-| 064 | perf-budget-audit | analysis | (002, 021, all merged) — Codex | open |
+| 063 | router-topk-fusion | M2 | (017, 022, 028) — Codex | stopped (< 1 %, #48) |
+| 064 | perf-budget-audit | analysis | (002, 021, all merged) — Codex | merged #48 |
 | 065 | kernel-margin-audit | analysis | (008…045) — Codex | merged #45 |
-| 066 | rmsnorm-quant-fusion | M2 | (018, 019) — Codex | open |
+| 066 | rmsnorm-quant-fusion | M2 | (018, 019) — Codex | stopped (< 1 %, #48) |
 | 067 | numa-plan-at-load | M2 | (010, 024, 040 #42) — Codex | open |
+| 068 | q4k-pp-gemm | M3 | (025, 045) — Codex | open |
+| 069 | q6k-numa-opt-in | M2 | (034, 060) — Codex | spec, after #49 |
+| 070 | indexer-tg-tiling | M2 | (016, 065) — Codex | open |
+| 071 | numa-spec-invariance | M1/M2 | (031, 040, 060) — Codex | spec, after #49 |
+| 072 | engram-mxfp8-e2e | M1 | (005, 003) — Codex | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.

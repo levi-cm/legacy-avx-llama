@@ -5,6 +5,18 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **063 and 066 stopped** (orchestrator, 1 % rule): #48 puts router top-k fusion at 0.34 % / 0.16 % TG and RMSNorm→pack
+  fusion at 0.04 % / 0.02 % (DSV4.1 / GLM-5.3). Lanes cancelled; their orphaned SDE/perplexity runs killed, run slots freed.
+- 2026-12-11 · **064 merged (#48)**: `docs/research/perf-budget-m1.md` + `costmodel.py --m1-budget`, reconciled with the merged code
+  (file:line per lever). **TG @128K/32T: DSV4.1 8.37 t/s (90 % of the byte ideal), GLM-5.3 2.40 t/s (47 %)** — GLM is QPI-bound
+  because Q4_K weights were ×1 under NUMA (→ 060 = +55 % GLM TG, now #49). **PP @128K: DSV4.1 45.7 t/s (TTFT 48 min), GLM 7.9 t/s
+  (4.6 h)**. Ranked levers: 060 (+55 % GLM TG), 046 FA-prefill fix (+31 % DS / +87 % GLM PP), 043 Q8 PP GEMM (+23 % DS PP), 041
+  (+5 % GLM TG), indexer 2× (+1–3 %); fusions < 1 % (059 0.97 %, 063, 066 → stopped). Workload levers: DSpark d=2–3 +41–43 % DS TG
+  at 0.7 acceptance, MTP d=1 +18 % GLM; 2–3 streams +46–73 % aggregate DS. n = 4 batches compute-limited (#45).
+- 2026-12-11 · **034 merged (#31)**: Q6_K R4 byte-neutral (840 B / 4-row group), TG 4-row GEMV 4.27 w/c (2.7× over memory bound),
+  PP 2-row × 4-column per-column path 6.3 MAC/c vs 4.83 plain (6b), dup-id row map. KLD numerics A/B on SmolLM2-135M Q6_K: 0.005
+  (over budget) but **distance to the F32 truth equal** (`kld-truth.sh`: 0.004569 vs 0.004612, ratio 0.991) → noise, not a bug.
+  Orchestrator added Q6_K to the 061 `snb_gate` cases. Gated in the main + #42 + #44 + #31 combo (PASS).
 - 2026-12-11 · **062 merged (#46)**: `--cache-reuse` cannot be exact by re-rotating K: a moved chunk keeps the causal history of the
   dropped tokens (state dump: layer 0 equal, layer 1 latent already off; tiny-llama/qwen3moe drift 3–5 nats too). Fixed a real
   shift bug (delta RoPE re-applied the YaRN magnitude `attn_factor`; `src/llama-kv-cache-shift.h`), `test-mla-kshift` (24 cases, SDE).
@@ -309,10 +321,10 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 031 spec-decoding-snb (Opus) | claude | #27 | **merged** |
 | 032 expert-row-shard (Opus) | claude | #29 | **merged** |
 | 033 autotune-apply | pi | #26 | **merged** |
-| 034 q6_K-tg-kernel | pi | #31 | gate PASS; KLD numerics FAIL (0.005) → truth check |
+| 034 q6_K-tg-kernel | pi | #31 | **merged** |
 | 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
 | 036 multi-stream-serving | pi | #30 | **merged** |
-| 037 glm-dsa-long-context | – | – | starting |
+| 037 glm-dsa-long-context | pi | #35 | gating (combo with #49) |
 | 038 op-profile-for-kit | pi | #36 | **merged** |
 | 039 long-prefill (Opus) | claude | #34 | **merged** |
 | 040 numa-aware-repack (Opus) | claude | #42 | **merged** |
@@ -329,14 +341,19 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 056 numa-review (Opus) | – | – | starting |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | #47 | gating (orchestrator) |
-| 060 r4-numa-opt-in (Sol) | codex | – | running |
+| 060 r4-numa-opt-in (Sol) | codex | #49 | gating (combo with #35) |
 | 061 tbo-subset-trim (Codex) | codex | #44 | **merged** |
 | 062 mla-kshift (Codex) | codex | #46 | **merged** (review edit) |
-| 063 router-topk-fusion (Codex) | codex | – | starting |
-| 064 perf-budget-audit (Codex) | codex | – | starting |
+| 063 router-topk-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
+| 064 perf-budget-audit (Codex) | codex | #48 | **merged** |
 | 065 kernel-margin-audit (Codex) | codex | #45 | **merged** |
-| 066 rmsnorm-quant-fusion (Codex) | codex | – | starting |
+| 066 rmsnorm-quant-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
 | 067 numa-plan-at-load (Sol) | codex | – | running |
+| 068 q4k-pp-gemm (Sol) | codex | – | starting |
+| 069 q6k-numa-opt-in (Sol) | – | – | spec; after #49 |
+| 070 indexer-tg-tiling (Sol) | codex | – | starting |
+| 071 numa-spec-invariance (Sol) | – | – | spec; after #49 |
+| 072 engram-mxfp8-e2e (Sol) | codex | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
