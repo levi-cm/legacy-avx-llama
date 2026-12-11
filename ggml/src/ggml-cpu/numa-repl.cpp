@@ -18,11 +18,10 @@
 //   fake (GGML_NUMA_FAKE_NODES=N, any OS): N replicas from the normal aligned allocator, no mbind,
 //        no pinning; used to test the replica routing on single-node / Windows dev hosts.
 //
-// Placement policy (what llama's weight placement probe sees): MUL_MAT and GET_ROWS weights are
-// replicated, MUL_MAT_ID weights (routed experts) only with GGML_NUMA_REPL_EXPERTS=1 (DSV4.1 at the
-// D26 profile does not fit x4 with experts, PLAN 2.1); weights above GGML_NUMA_REPL_MAX_MIB (default
-// 4096, keeps the ~200 GB DSV4.1 Engram table x1) are never replicated. Everything else stays in the
-// plain CPU buffer. Task 010's per-tensor plan replaces this policy when it lands.
+// Placement compatibility (what llama's weight placement probe sees): MUL_MAT and GET_ROWS can
+// replicate, MUL_MAT_ID (routed experts) only with GGML_NUMA_REPL_EXPERTS=1. An explicit
+// GGML_NUMA_REPL_MAX_MIB caps the size of replicas. Task 067's load-time planner decides which
+// compatible placements to use (Engram, embeddings and output x1) and checks the RAM budget.
 //
 // Task 032 (M2): with REPLICATE, routed experts (MUL_MAT_ID weights) are row-sharded by node instead of
 // staying x1 in the plain buffer: buffer type CPU_NUMA_SHARD (registered first, so it is offered before
@@ -55,6 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #if defined(__linux__)
@@ -71,7 +71,7 @@ int ggml_cpu_numa_repl_n = 0;
 static bool g_repl_fake    = false; // GGML_NUMA_FAKE_NODES: no mbind, no pinning
 static bool g_repl_mbind   = false; // real Linux mode: bind replica k to node k
 static bool g_repl_experts = false; // GGML_NUMA_REPL_EXPERTS=1: replicate MUL_MAT_ID weights too
-static size_t g_repl_max_bytes = (size_t) 4096 << 20; // GGML_NUMA_REPL_MAX_MIB: larger weights stay x1
+static size_t g_repl_max_bytes = SIZE_MAX; // GGML_NUMA_REPL_MAX_MIB: explicit cap override
 
 // task 032: routed experts row-sharded by node (CPU_NUMA_SHARD); declared in ggml-cpu-impl.h, 0 = off
 int ggml_cpu_numa_shard_n = 0;
@@ -164,7 +164,7 @@ static bool numa_mbind_range(void * p, size_t sz, int node) {
     // maxnode is the number of bits the kernel reads (+1 like libnuma)
     const long rc = syscall(SYS_mbind, p, sz, MPOL_BIND, mask, (unsigned long) (8 * sizeof(mask) + 1), 0UL);
     if (rc != 0) {
-        GGML_LOG_WARN("%s: mbind(node %d, %zu bytes) failed: %s - first-touch placement\n",
+        GGML_LOG_WARN("%s: mbind(node %d, %zu bytes) failed: %s\n",
             __func__, node, sz, strerror(errno));
         return false;
     }
@@ -172,7 +172,7 @@ static bool numa_mbind_range(void * p, size_t sz, int node) {
 #    else
     GGML_UNUSED(p);
     GGML_UNUSED(sz);
-    GGML_LOG_WARN("%s: SYS_mbind not available - node %d uses first-touch placement\n", __func__, node);
+    GGML_LOG_WARN("%s: SYS_mbind not available for node %d\n", __func__, node);
     return false;
 #    endif
 }
@@ -189,8 +189,10 @@ static void * numa_repl_alloc_bound(size_t size, int node, size_t * map_size) {
 #    ifdef MADV_HUGEPAGE
     madvise(p, sz, MADV_HUGEPAGE);
 #    endif
-    if (node >= 0) {
-        numa_mbind_range(p, sz, node);
+    if (node >= 0 && !numa_mbind_range(p, sz, node) && ggml_cpu_numa_repl_n > 1) {
+        // The load planner's per-node budget only holds with the requested binding.
+        munmap(p, sz);
+        return nullptr;
     }
     *map_size = sz;
     return p;
@@ -541,8 +543,9 @@ static enum ggml_status numa_shard_buffer_init_tensor(ggml_backend_buffer_t buff
         for (int k = 0; k < n; ++k) {
             const size_t o0 = ggml_cpu_numa_shard_part_offset(tensor, n, k);
             const size_t o1 = ggml_cpu_numa_shard_part_offset(tensor, n, k + 1);
-            if (o1 > o0) {
-                numa_mbind_range((char *) tensor->data + o0, o1 - o0, k);
+            if (o1 > o0 && !numa_mbind_range((char *) tensor->data + o0, o1 - o0, k) &&
+                    ggml_cpu_numa_shard_n > 1) {
+                return GGML_STATUS_ALLOC_FAILED;
             }
         }
     }
@@ -635,6 +638,10 @@ static ggml_backend_buffer_t numa_shard_buft_alloc_buffer(ggml_backend_buffer_ty
         ctx->raw      = numa_repl_alloc_bound(size, -1, &ctx->map_size);
         ctx->raw_size = size;
         ctx->base     = ctx->raw;
+        if (ctx->raw == nullptr && ggml_cpu_numa_shard_n > 1) {
+            delete ctx;
+            return nullptr;
+        }
     }
 #endif
     if (ctx->raw == nullptr) {
@@ -784,7 +791,8 @@ void ggml_cpu_numa_repl_init(int n_real_nodes) {
     g_repl_experts   = numa_repl_env_int("GGML_NUMA_REPL_EXPERTS", 0) != 0;
     g_numa_repack    = numa_repl_env_int("GGML_NUMA_REPACK", 1) != 0;
     ggml_cpu_kernel_trace_on = numa_repl_env_int("GGML_NUMA_TRACE", 0) != 0;
-    g_repl_max_bytes = (size_t) std::max(0, numa_repl_env_int("GGML_NUMA_REPL_MAX_MIB", 4096)) << 20;
+    g_repl_max_bytes = std::getenv("GGML_NUMA_REPL_MAX_MIB") ?
+            (size_t) std::max(0, numa_repl_env_int("GGML_NUMA_REPL_MAX_MIB", 4096)) << 20 : SIZE_MAX;
 
     int n;
     if (n_fake > 0) {
@@ -828,10 +836,12 @@ void ggml_cpu_numa_repl_init(int n_real_nodes) {
         }
     }
 
-    GGML_LOG_INFO("%s: NUMA weight replication on: %d replica(s), %s, experts %s, repacked layouts %s, max %zu MiB per tensor\n", __func__, n,
+    GGML_LOG_INFO("%s: NUMA weight replication on: %d replica(s), %s, experts %s, repacked layouts %s, cap %s\n", __func__, n,
         g_repl_fake ? "fake nodes (no mbind, no pinning)" : (g_repl_mbind ? "mbind + per-node pinning" : "no binding"),
         g_repl_experts ? "replicated" : (ggml_cpu_numa_shard_n > 0 ? "row-sharded by node (CPU_NUMA_SHARD)" : "x1 (plain CPU buffer)"),
-        g_numa_repack ? "placed (NUMA-aware layouts)" : "off (GGML_NUMA_REPACK=0)", g_repl_max_bytes >> 20);
+        g_numa_repack ? "placed (NUMA-aware layouts)" : "off (GGML_NUMA_REPACK=0)",
+        g_repl_max_bytes == SIZE_MAX ? "none (load planner)" :
+            (std::to_string(g_repl_max_bytes >> 20) + " MiB").c_str());
 }
 
 bool ggml_cpu_numa_repl_is_fake(void) {
@@ -855,6 +865,17 @@ ggml_backend_buffer_type_t ggml_backend_cpu_numa_repl_buffer_type(void) {
 
 int ggml_backend_cpu_numa_repl_n_replicas(void) {
     return ggml_cpu_numa_repl_n;
+}
+
+size_t ggml_backend_cpu_numa_shard_alloc_size(const struct ggml_tensor * tensor, int node) {
+    const int n = ggml_cpu_numa_shard_n;
+    GGML_ASSERT(node >= 0 && node < n);
+    return ggml_cpu_numa_shard_part_offset(tensor, n, node + 1) -
+           ggml_cpu_numa_shard_part_offset(tensor, n, node);
+}
+
+bool ggml_backend_cpu_numa_is_fake(void) {
+    return g_repl_fake;
 }
 
 void * ggml_backend_cpu_numa_repl_replica_data(const struct ggml_tensor * tensor, int node) {

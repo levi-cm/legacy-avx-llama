@@ -63,21 +63,26 @@ and the expert `MUL_MAT_ID`, fully filled, and every slice's cold start, fully h
 by the token time of `costmodel.py`'s recommended configuration. Result and derivation:
 `docs/research/expert-prefetch-model.md` (≤ 0.5 % with the default hierarchical barrier).
 
-## Current M1 execution audit (task 064)
+## Current M1 execution audit (task 073, v2)
 
-`python tools/costmodel.py --m1-budget` prints the 4K/32K/128K, 32/64-thread
-TG and 128K PP (512/2048 ubatch) execution budgets for DSV4.1 d26 and GLM-5.3
-q4k. See [perf-budget-m1.md](../../docs/research/perf-budget-m1.md) for the
-code anchors and assumptions. Unlike the historical checkpoint-shape v2
-scenarios, it uses runtime Q8 KV, actual R4 rates, per-component competing
-compute/DRAM/QPI ceilings, non-NUMA R4 fallback, 32-head indexer compute,
-FA repeated-row bounds and the old (default) PP attention path. The default
-projection is conditional on #42, with pre-42 alternatives also emitted.
-`m1_tg` and `m1_pp` expose explicit placement and throughput sensitivities;
-`--selftest` checks these independently. The #45 four-column margins also drive
-`--spec` and `--streams` per-op compute/DRAM roofs (rather than one aggregate
-compute ceiling); use `--kv q8_0` for the stream grid. The speculative CLI uses
-rows x1 and Q8 runtime KV, conditional on all-local placement. No target timing is implied.
+python tools/costmodel.py --m1-budget prints the 4K/32K/128K, 32/64-thread
+TG and PP (512/2048 ubatch) execution budgets for DSV4.1 d26 and GLM-5.3
+q4k. See [perf-budget-v2.md](../../docs/research/perf-budget-v2.md) for code
+anchors, per-op tables, independent lever sensitivities and the M1 summary;
+[perf-budget-m1.md](../../docs/research/perf-budget-m1.md) is the historical v1.
+The current projection uses runtime Q8 KV, merged packed NUMA placement
+(#42/#49; Q6_K R4 still x1 pending 069), sparse FA decode (#35), mHC barrier
+savings (#47), separate decode/prefill indexer rates (#16/#50) and the FA
+prefill path ON (conditional on #51). Per-op competing compute/DRAM/QPI
+ceilings and FA cold/read-reuse bounds remain. PP HT has no calibrated
+multiplier. m1_tg and m1_pp expose explicit placement and throughput
+sensitivities; --selftest checks these independently.
+
+The #45 exact static loop cycles at n=1/4 drive --spec and --streams per-op
+compute/DRAM roofs (rather than one aggregate compute ceiling); use
+--kv q8_0 for streams. The workload grid in --m1-budget uses the same
+all-local model, with older sync/mask assumptions; compare gains within that
+model only, not against current execution TG. No target timing is implied.
 
 ## What it reports
 

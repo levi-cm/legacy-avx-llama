@@ -455,6 +455,7 @@ void common_apply_tune_profile(common_params & params) {
         return;
     }
 
+    params.tune_profile = path; // keep resolved path for the load-time placement planner
     llama_tune_user user;
     user.n_threads       = (params.tune_user_flags & COMMON_TUNE_FLAG_THREADS)       ? params.cpuparams.n_threads       : -1;
     user.n_threads_batch = (params.tune_user_flags & COMMON_TUNE_FLAG_THREADS_BATCH) ? params.cpuparams_batch.n_threads : -1;
@@ -1430,7 +1431,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
-    if (!params.fit_params) {
+    if (!params.fit_params || params.numa_plan_dry_run) {
         return;
     }
 
@@ -1473,6 +1474,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto cparams = common_context_params_to_llama(params);
 
     common_fit_apply(params, mparams, cparams);
+    mparams.numa_plan_n_ctx = cparams.n_ctx; // --fit may have resolved or reduced the context
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
@@ -1917,6 +1919,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
+    mparams.numa_plan_dry_run           = params.numa_plan_dry_run;
+    mparams.numa_plan_profile           = params.tune_profile.empty() ? nullptr : params.tune_profile.c_str();
+    mparams.numa_plan_n_ctx             = params.n_ctx > 0 ? uint32_t(params.n_ctx) : 0;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;
@@ -1924,7 +1929,13 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
 
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams) {
     if (paths.size() == 1) {
-        return llama_model_load_from_file(paths[0].c_str(), mparams);
+        auto * model = llama_model_load_from_file(paths[0].c_str(), mparams);
+        if (mparams.numa_plan_dry_run) {
+            const int rc = model ? 0 : 1;
+            llama_model_free(model);
+            std::exit(rc);
+        }
+        return model;
     }
 
     std::vector<const char *> c_paths;
@@ -1932,7 +1943,13 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
     for (const auto & path : paths) {
         c_paths.push_back(path.c_str());
     }
-    return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+    auto * model = llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+    if (mparams.numa_plan_dry_run) {
+        const int rc = model ? 0 : 1;
+        llama_model_free(model);
+        std::exit(rc);
+    }
+    return model;
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
