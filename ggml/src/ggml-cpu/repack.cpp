@@ -6402,30 +6402,6 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
         }
     }
 
-    // groups [g0, g1) of 4 rows times ncols columns; yptr(c) / sptr(c) give activation buffer / dst row of column c
-    template <typename YF, typename SF>
-    static void run(gemv_fn gemv, int n, const char * w, size_t gstride, int64_t g0, int64_t g1, int64_t ncols,
-                    const YF & yptr, const SF & sptr) {
-        if (g0 >= g1 || ncols <= 0) {
-            return;
-        }
-        // > 4 columns: row tiles of ~64 KiB of weights stay in L2 while the 4-column chunks pass over them
-        const int64_t gt = ncols <= 4 ? g1 - g0 : MAX(1, 65536 / (int64_t) gstride);
-        for (int64_t gb = g0; gb < g1; gb += gt) {
-            const int64_t ng = MIN(gt, g1 - gb);
-            for (int64_t c0 = 0; c0 < ncols; c0 += 4) {
-                const int    nc = (int) MIN(4, ncols - c0);
-                const void * y[4];
-                float *      s[4];
-                for (int j = 0; j < nc; ++j) {
-                    y[j] = yptr(c0 + j);
-                    s[j] = sptr(c0 + j) + 4 * gb;
-                }
-                gemv(n, (int) ng, w + gb * gstride, gstride, nc, y, s);
-            }
-        }
-    }
-
     void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
@@ -6452,7 +6428,8 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
         const int64_t g0      = ngroups * params->ith / params->nth;
         const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
 
-        run(select_gemv(params), (int) ne00, (const char *) ggml_cpu_src_data(params, src0), group_stride(ne00), g0, g1, ncols,
+        q4_r4_snb_run(select_gemv(params), params->use_ref ? nullptr : ggml_gemm_q4_K_r4_snb, 8, (int) ne00,
+            (const char *) ggml_cpu_src_data(params, src0), group_stride(ne00), g0, g1, ncols,
             [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
             [&](int64_t c) {
                 const int64_t i11 = c % ne11;
@@ -6523,8 +6500,11 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
             }
             const mmid_row_mapping * rm = rows + a * cap;
             for (int seg = 0; seg < w.n_seg; ++seg) {
-                run(gemv, (int) ne00, ggml_cpu_mmid_expert_data(params, src0, w.node[seg], a), gstride,
-                    w.u0[seg], w.u1[seg], cne1,
+                // GEMM only for token batches above the batch-invariance bound (task 075): per-expert columns can
+                // exceed 16 with duplicate ids even when the batch has <= 16 tokens
+                q4_r4_snb_run(gemv, (params->use_ref || ne12 <= GGML_CPU_BATCH_INVARIANT_N) ? nullptr : ggml_gemm_q4_K_r4_snb,
+                    8, (int) ne00,
+                    ggml_cpu_mmid_expert_data(params, src0, w.node[seg], a), gstride, w.u0[seg], w.u1[seg], cne1,
                     [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
                     [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
             }

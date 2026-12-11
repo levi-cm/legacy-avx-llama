@@ -192,7 +192,7 @@ static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m,
                 }
                 std::shuffle(perm.begin(), perm.end(), rng);
                 for (int j = 0; j < n_used; ++j) {
-                    iv[t * n_used + j] = dup ? perm[0] : perm[j];
+                    iv[t * n_used + j] = dup ? 0 : perm[j];
                 }
             }
             ggml_backend_tensor_set(ids, iv.data(), 0, iv.size() * sizeof(int32_t));
@@ -323,7 +323,8 @@ static bool check_batch_invariance(test_ctx & tc, int64_t k, int64_t n, int64_t 
     ggml_free(ctx);
     ggml_free(ctx_w);
     return ok;
-}
+}
+
 
 static bool check_unsupported(test_ctx & tc, int64_t k, int64_t n) {
     ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
@@ -376,6 +377,13 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    // PP tiles of eight, every even tail size, odd tails, and two full row tiles.
+    for (int64_t m : { 17, 18, 19, 21, 23, 32, 33, 64, 512 }) {
+        tally(run_case(tc, false, 768, 36, m, 1, 0, 0, 0, true));
+    }
+    tally(run_case(tc, false, 1024, 1028, 33, 1, 0, 0, 0, false));
+    tally(run_case(tc, false, 256, 64, 17, 2, 0, 0, 0, false));
+
     // larger row count (row tiles and thread split), batched src1
     tally(run_case(tc, false, 1024, 1028, 1, 1, 0, 0, 0, false));
     tally(run_case(tc, false, 1024, 1028, 9, 1, 0, 0, 0, false));
@@ -407,11 +415,22 @@ int main(int argc, char ** argv) {
     tally(run_case(tc, true, 512, 36, 9, 1, 8, 2, 2, false, true));
     tally(run_case(tc, true, 1024, 128, 7, 1, 16, 4, 1, false, true));
 
+    // Force one expert to receive >16 columns (ordinary broadcast/per-slot and full-capacity
+    // duplicate-id row maps). All three experts are selected in the per-slot case; duplicate slots force deterministic tails.
+    for (int64_t t : { 17, 19, 21, 23, 33 }) {
+        tally(run_case(tc, true, 768, 36, t, 1, 3, 3, 1, false));
+        tally(run_case(tc, true, 768, 36, t, 1, 3, 3, 3, false));
+        tally(run_case(tc, true, 512, 36, t, 1, 3, 3, 1, false, true));
+        tally(run_case(tc, true, 512, 36, t, 1, 3, 3, 3, false, true));
+    }
+
     // spec-decoding batch invariance: m = 1..17 must match m = 1 bit for bit (the > 4 column chunking too)
     tally(check_batch_invariance(tc, 1536, 576, 2));
     tally(check_batch_invariance(tc, 1536, 576, 9));
     tally(check_batch_invariance(tc, 1024, 128, 16));
     tally(check_batch_invariance(tc, 768, 36, 17));
+    tally(check_batch_invariance(tc, 768, 36, 23));
+    tally(check_batch_invariance(tc, 768, 36, 64));
 
     tally(check_unsupported(tc, 256, 6));
     tally(check_unsupported(tc, 512, 2));
