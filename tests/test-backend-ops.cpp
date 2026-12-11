@@ -17537,6 +17537,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // lightning_indexer at prefill (task 048): from 17 query rows on the op takes the tiled prefill path
+    // (query rows x K rows as a GEMM, K block converted once per tile of rows), so the n_q x n_kv shapes,
+    // the mask patterns and the K types of the models have to be covered at those row counts too.
+    {
+        // prefill: 64 and 512 query rows against a 4K indexer cache, every K type and all mask patterns
+        for (int nb : { 64, 512 }) {
+            for (auto mode : { test_lightning_indexer::MASK_RANDOM, test_lightning_indexer::MASK_CAUSAL }) {
+                for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F32}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, 32, 4096, nb, 1, 1, type_K, mode));
+                }
+            }
+        }
+        // no full 4-row block is ever visible here: the tiled part is empty and the row scan must take over
+        for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 32, 4096, 64, 1, 1, type_K, test_lightning_indexer::MASK_SCATTER));
+        }
+        // tile edges: 17 = 8+8+1 query rows, 19 = 8+8+3, 23 = 8+8+7 (odd row left over in a tile)
+        for (int nb : { 17, 19, 23 }) {
+            test_cases.emplace_back(new test_lightning_indexer(64, 3, 257, nb, 1, 1, GGML_TYPE_F16, test_lightning_indexer::MASK_CAUSAL));
+        }
+        // small prefill shapes: q8_0 K with a mask that leaves no full 4-row block visible, and 4 streams
+        // sharing one mask plane. scripts/tbo.sh runs these under SDE (the big shapes are native-only).
+        test_cases.emplace_back(new test_lightning_indexer(64, 3, 257, 17, 1, 1, GGML_TYPE_Q8_0, test_lightning_indexer::MASK_SCATTER));
+        test_cases.emplace_back(new test_lightning_indexer(64, 3, 257, 17, 4, 1, GGML_TYPE_F16,    test_lightning_indexer::MASK_CAUSAL));
+        // streams at prefill (one mask plane shared by 4 streams)
+        test_cases.emplace_back(new test_lightning_indexer(128, 32, 1024, 64, 4, 1, GGML_TYPE_Q8_0, test_lightning_indexer::MASK_CAUSAL));
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
