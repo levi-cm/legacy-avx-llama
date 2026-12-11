@@ -20,23 +20,33 @@ done
 mkdir -p tmp
 out=$(mktemp -d tmp/gate-linux-remote.XXXXXXXX)
 echo "Athlon gate: $commit; local logs: $out"
-git archive --format=tar.gz -o "$out/tree.tar.gz" "$commit"
+archive="$out/tree.tar.gz"
+reserved=0
 
-# Atomic reservation: a second invocation must never overwrite or remove a running gate.
-ssh_athlon 'umask 077; mkdir -p ~/lavx-scratch && mkdir ~/lavx-scratch/gate'
 cleanup() {
     local rc=$?
-    rm -f -- "$out/tree.tar.gz"
-    ssh_athlon 'nice -n 19 rm -rf -- ~/lavx-scratch/gate' || rc=1
+    rm -f -- "$archive"
+    if [ "$reserved" = 1 ]; then
+        ssh_athlon 'cd ~/lavx-scratch/gate && flock -x -w 60 . nice -n 19 rm -rf -- ~/lavx-scratch/gate' || rc=1
+    fi
     exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-bash "$helpers/athlon-cp.sh" "$out/tree.tar.gz" lavx-scratch/gate/tree.tar.gz
+git archive --format=tar.gz -o "$archive" "$commit"
+
+# Atomically reserve the tree. The directory lock also protects a remote
+# process still exiting after the local SSH session is interrupted.
+ssh_athlon 'umask 077; mkdir -p ~/lavx-scratch && mkdir ~/lavx-scratch/gate'
+reserved=1
+bash "$helpers/athlon-cp.sh" "$archive" lavx-scratch/gate/tree.tar.gz
 rc=0
-ssh_athlon 'set -eu
+ssh_athlon "export GATE_SOURCE_COMMIT=$commit
+"'set -eu
     cd ~/lavx-scratch/gate
+    exec 9<.
+    flock -x -n 9
     nice -n 19 tar -xzf tree.tar.gz
     rm tree.tar.gz
     mkdir -p tmp/cache
@@ -44,7 +54,7 @@ ssh_athlon 'set -eu
     export GATE_BUILD_TIMEOUT=7200 GATE_TEST_TIMEOUT=180
     gcc --version | head -1
     qemu-x86_64 --version | head -1
-    exec nice -n 19 timeout -k 30 3h bash scripts/gate.sh --athlon --jobs 2' | tee "$out/gate.log" || rc=$?
+    exec nice -n 19 bash scripts/gate.sh --athlon --jobs 2' | tee "$out/gate.log" || rc=$?
 
 # Retrieve diagnostics on build, scan and test failures before releasing the reservation.
 ssh_athlon 'cd ~/lavx-scratch/gate && nice -n 19 tar -czf - tmp/gate' | tar -xz -C "$out" --strip-components=2 || rc=1

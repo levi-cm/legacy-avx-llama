@@ -57,7 +57,7 @@ if [ -z "$ROOT" ]; then
     ROOT=$(pwd)   # plain source copy (no .git): still usable, e.g. for cross-host runs
 fi
 cd "$ROOT" || exit 2
-COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "no-git")
+COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "${GATE_SOURCE_COMMIT:-no-git}")
 BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "-")
 
 case "$(uname -s)" in
@@ -201,21 +201,22 @@ else
                 -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=ON \
                 -DCMAKE_C_FLAGS=-march=sandybridge -DCMAKE_CXX_FLAGS=-march=sandybridge
         if [ "$RC" -ne 0 ]; then
-            say "configure: FAIL (exit $RC) — see $OUT/01-configure.log"
+            record configure FAIL "$MS" "exit $RC, see 01-configure.log"
+            say "configure: FAIL (exit $RC, $(ms_human "$MS")) — see $OUT/01-configure.log"
             tail -20 "$OUT/01-configure.log"
             exit 1
         fi
-        configure_ms=$MS
+        record configure PASS "$MS" "--"
+        say "configure: PASS ($(ms_human "$MS"))"
         run_logged "$OUT/01-build.log" "$BUILD_TIMEOUT" "${NICE[@]}" \
             cmake --build "$BUILD_DIR" -j "$JOBS" --target "${TARGETS[@]}"
-        MS=$(( MS + configure_ms ))
     fi
     if [ "$RC" -eq 0 ]; then
         record build PASS "$MS" "--"
         say "build: PASS ($(ms_human "$MS"))"
     else
         record build FAIL "$MS" "exit $RC, see 01-build.log"
-        say "build: ${C_RED}FAIL${C_OFF} (exit $RC) — see $OUT/01-build.log"
+        say "build: ${C_RED}FAIL${C_OFF} (exit $RC, $(ms_human "$MS")) — see $OUT/01-build.log"
         tail -20 "$OUT/01-build.log"
         [ "$PLATFORM" != linux ] || exit 1
     fi
