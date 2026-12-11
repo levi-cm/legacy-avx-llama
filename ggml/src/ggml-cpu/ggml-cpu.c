@@ -3855,6 +3855,11 @@ struct ggml_cplan ggml_graph_plan(
             }
         }
 
+        // Task 063: router scratch for a matched contiguous subgraph.
+        if (node->op == GGML_OP_UNARY) {
+            const size_t router_work = ggml_cpu_router_fusion_work_size(cgraph, i, n_threads);
+            cur = MAX(cur, router_work);
+        }
         work_size = MAX(work_size, cur);
     }
 
@@ -3885,6 +3890,8 @@ struct ggml_cplan ggml_graph_plan(
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+static bool ggml_cpu_disable_router_fusion = false; // task 063
+static bool ggml_cpu_router_trace = false; // LLAMA_OP_DUMP: runtime fusion counts
 static bool ggml_cpu_disable_moe_fusion = false;  // GGML_CPU_DISABLE_MOE_FUSION=1: only the MoE gate+up+GLU fusion (task 022)
 
 static int ggml_cpu_try_fuse_ops(
@@ -3898,6 +3905,13 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (node->op == GGML_OP_UNARY && !ggml_cpu_disable_router_fusion) {
+        const int skipped = ggml_cpu_try_router_fusion(params, cgraph, node_n, ggml_cpu_router_trace);
+        if (skipped > 0) {
+            return skipped;
+        }
+    }
 
     if (node->op == GGML_OP_MUL_MAT_ID && !ggml_cpu_disable_moe_fusion && node_n + 2 < cgraph->n_nodes) {
         // MoE gate+up+GLU (task 022): MUL_MAT_ID(w_gate, x, ids), MUL_MAT_ID(w_up, x, ids), GLU(gate, up) in either
@@ -4858,6 +4872,12 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+        }
+        {
+            const char * env = getenv("GGML_CPU_DISABLE_ROUTER_FUSION");
+            ggml_cpu_disable_router_fusion = (env != NULL && atoi(env) == 1);
+            env = getenv("LLAMA_OP_DUMP");
+            ggml_cpu_router_trace = (env != NULL && *env != '\0');
         }
         {
             const char * env = getenv("GGML_CPU_DISABLE_MOE_FUSION");

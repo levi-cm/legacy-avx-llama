@@ -9129,6 +9129,264 @@ static void ggml_compute_forward_argsort_f32(
     }
 }
 
+// Task 063: match the ungrouped sigmoid / sqrt(softplus) router as built by
+// build_moe_ffn. Keep both the sorted indices (backing the top-k view) and
+// final weights live. No graph rewrite: callbacks exposing an intermediate,
+// a different topology/layout, hash routing, etc. retain the ordinary ops.
+struct ggml_router_chain {
+    const ggml_tensor * logits = nullptr;
+    const ggml_tensor * bias = nullptr;
+    ggml_tensor * sort = nullptr;
+    ggml_tensor * weights = nullptr;
+    bool softplus = false;
+    bool normalized = false;
+    bool clamp = false;
+    float lo = 0, hi = 0, eps = 0, scale = 1;
+    int count = 0;
+    int compute = 0;
+};
+
+static bool router_shape(const ggml_tensor * t, ggml_type type, int64_t x, int64_t y, int64_t z = 1) {
+    return t && t->type == type && t->ne[0] == x && t->ne[1] == y &&
+        t->ne[2] == z && t->ne[3] == 1 && ggml_is_contiguous(t);
+}
+
+static ggml_router_chain router_match(const ggml_cgraph * graph, int start) {
+    ggml_router_chain r;
+    int i = start;
+    enum ggml_op ops[16];
+    auto peek = [&]() -> ggml_tensor * { return i < graph->n_nodes ? graph->nodes[i] : nullptr; };
+    auto take = [&](ggml_op op, const ggml_tensor * src) -> ggml_tensor * {
+        ggml_tensor * t = peek();
+        if (!t || t->op != op || t->src[0] != src || t->view_offs != 0) {
+            return nullptr;
+        }
+        ops[i++ - start] = op;
+        r.compute += op != GGML_OP_RESHAPE && op != GGML_OP_VIEW;
+        return t;
+    };
+    ggml_tensor * activation = peek();
+    if (!activation || activation->op != GGML_OP_UNARY || activation->view_src) {
+        return {};
+    }
+    r.logits = activation->src[0];
+    const int64_t e = activation->ne[0], n = activation->ne[1];
+    // Limit the specialization to small expert routers, not general sorts.
+    if (e < 1 || e > 1024 || n < 1 ||
+        !router_shape(r.logits, GGML_TYPE_F32, e, n) ||
+        !router_shape(activation, GGML_TYPE_F32, e, n)) {
+        return {};
+    }
+    const ggml_unary_op unary = ggml_get_unary_op(activation);
+    if (unary != GGML_UNARY_OP_SIGMOID && unary != GGML_UNARY_OP_SOFTPLUS) {
+        return {};
+    }
+    take(GGML_OP_UNARY, r.logits);
+    ggml_tensor * probs = activation;
+    r.softplus = unary == GGML_UNARY_OP_SOFTPLUS;
+    if (r.softplus) {
+        probs = take(GGML_OP_SQRT, activation);
+        if (!router_shape(probs, GGML_TYPE_F32, e, n) || probs->view_src) {
+            return {};
+        }
+    }
+    ggml_tensor * probs3 = take(GGML_OP_RESHAPE, probs);
+    if (!router_shape(probs3, GGML_TYPE_F32, 1, e, n) || probs3->view_src != probs) {
+        return {};
+    }
+    ggml_tensor * selection = probs;
+    if (peek() && peek()->op == GGML_OP_ADD) {
+        selection = take(GGML_OP_ADD, probs);
+        if (!router_shape(selection, GGML_TYPE_F32, e, n) || selection->view_src) {
+            return {};
+        }
+        r.bias = selection->src[1];
+        if (!router_shape(r.bias, GGML_TYPE_F32, e, 1) ||
+            r.bias == activation || r.bias == probs || r.bias == probs3 || r.bias == selection) {
+            return {};
+        }
+    }
+    const int sort_i = i;
+    r.sort = take(GGML_OP_ARGSORT, selection);
+    if (!router_shape(r.sort, GGML_TYPE_I32, e, n) || r.sort->view_src ||
+        ggml_get_op_params_i32(r.sort, 0) != GGML_SORT_ORDER_DESC) {
+        return {};
+    }
+    const int ids_i = i;
+    ggml_tensor * ids = take(GGML_OP_VIEW, r.sort);
+    if (!ids || ids->type != GGML_TYPE_I32 || ids->view_src != r.sort ||
+        ids->ne[0] < 1 || ids->ne[0] > e || ids->ne[1] != n ||
+        ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        ids->nb[0] != sizeof(int32_t) || ids->nb[1] != r.sort->nb[1] ||
+        ids->nb[2] != r.sort->nb[2] || ids->nb[3] != r.sort->nb[3]) {
+        return {};
+    }
+    const int64_t k = ids->ne[0];
+    ggml_tensor * gather = take(GGML_OP_GET_ROWS, probs3);
+    if (!router_shape(gather, GGML_TYPE_F32, 1, k, n) || gather->src[1] != ids || gather->view_src) {
+        return {};
+    }
+    r.weights = gather;
+    int div_i = -1;
+    // DeepSeek41 intentionally omits normalization when only one expert is
+    // selected (the tiny same-arch model uses k=1). No other non-normalized
+    // variants are needed for these two architectures.
+    if (peek() && peek()->op == GGML_OP_RESHAPE && peek()->src[0] == gather) {
+        r.normalized = true;
+        ggml_tensor * flat = take(GGML_OP_RESHAPE, gather);
+        if (!router_shape(flat, GGML_TYPE_F32, k, n) || flat->view_src != gather) {
+            return {};
+        }
+        ggml_tensor * sum = take(GGML_OP_SUM_ROWS, flat);
+        if (!router_shape(sum, GGML_TYPE_F32, 1, n) || sum->view_src) {
+            return {};
+        }
+        ggml_tensor * denom = nullptr;
+        if (peek() && peek()->op == GGML_OP_CLAMP) {
+            denom = take(GGML_OP_CLAMP, sum);
+            if (!denom) {
+                return {};
+            }
+            r.clamp = true;
+            r.lo = ggml_get_op_params_f32(denom, 0);
+            r.hi = ggml_get_op_params_f32(denom, 1);
+        } else {
+            denom = take(GGML_OP_SCALE, sum);
+            if (!denom || ggml_get_op_params_f32(denom, 0) != 1.0f) {
+                return {};
+            }
+            r.eps = ggml_get_op_params_f32(denom, 1);
+        }
+        if (!router_shape(denom, GGML_TYPE_F32, 1, n) || denom->view_src) {
+            return {};
+        }
+        ggml_tensor * div = take(GGML_OP_DIV, flat);
+        if (!router_shape(div, GGML_TYPE_F32, k, n) || div->src[1] != denom || div->view_src) {
+            return {};
+        }
+        r.weights = take(GGML_OP_RESHAPE, div);
+        if (!router_shape(r.weights, GGML_TYPE_F32, 1, k, n) || r.weights->view_src != div) {
+            return {};
+        }
+        div_i = i - 2;
+    } else if (!r.softplus || k != 1) {
+        return {};
+    }
+    if (peek() && peek()->op == GGML_OP_SCALE && peek()->src[0] == r.weights) {
+        r.weights = take(GGML_OP_SCALE, r.weights);
+        if (!router_shape(r.weights, GGML_TYPE_F32, 1, k, n) || r.weights->view_src ||
+            ggml_get_op_params_f32(r.weights, 1) != 0.0f) {
+            return {};
+        }
+        r.scale = ggml_get_op_params_f32(r.weights, 0);
+    }
+    // Mark the backing DIV too when final weights are just its reshape:
+    // ggml_set_output on a view marks the view source as an output as well.
+    const int outputs[] = {sort_i, ids_i, i - 1, div_i};
+    const int num_outputs = r.weights->op == GGML_OP_RESHAPE ? 4 : 3;
+    if (!ggml_can_fuse_subgraph(graph, start, i - start, ops, outputs, num_outputs)) {
+        return {};
+    }
+    r.count = i - start;
+    return r;
+}
+
+// Scratch contains private key/index pairs and unbiased probabilities for each
+// worker, plus a batch-sized publication buffer. The latter is used only if
+// gallocr recycled a dead input's storage for a differently shaped output.
+static size_t router_thread_bytes(int64_t e) {
+    return GGML_PAD(e*(sizeof(ggml_argsort_kv) + sizeof(float)), CACHE_LINE_SIZE);
+}
+
+size_t ggml_cpu_router_fusion_work_size(const ggml_cgraph * graph, int start, int nth) {
+    const auto r = router_match(graph, start);
+    if (!r.count) {
+        return 0;
+    }
+    return router_thread_bytes(r.logits->ne[0])*nth + ggml_nbytes(r.sort) + ggml_nbytes(r.weights);
+}
+
+static bool router_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b) {
+        return false;
+    }
+    const uintptr_t x = (uintptr_t) a->data, y = (uintptr_t) b->data;
+    return x <= y ? y - x < ggml_nbytes(a) : x - y < ggml_nbytes(b);
+}
+
+int ggml_cpu_try_router_fusion(const ggml_compute_params * params, const ggml_cgraph * graph, int start, bool trace) {
+    const auto r = router_match(graph, start);
+    if (!r.count || router_overlap(r.sort, r.weights)) {
+        return 0;
+    }
+    const int64_t e = r.logits->ne[0], n = r.logits->ne[1], k = r.weights->ne[1];
+    const size_t stride = router_thread_bytes(e);
+    const size_t needed = stride*params->nth + ggml_nbytes(r.sort) + ggml_nbytes(r.weights);
+    if (params->wsize < needed) {
+        return 0;
+    }
+    char * scratch = (char *) params->wdata;
+    auto * kv = (ggml_argsort_kv *) (scratch + stride*params->ith);
+    auto * probs = (float *) (kv + e);
+    // Even for overlapping inputs, a single token reads every input before
+    // publishing its outputs. For PP, don't let one worker overwrite a row
+    // another worker has yet to read.
+    const bool stage = n > 1 && (router_overlap(r.logits, r.sort) ||
+        router_overlap(r.logits, r.weights) || router_overlap(r.bias, r.sort) ||
+        router_overlap(r.bias, r.weights));
+    auto * sorted = stage ? (int32_t *) (scratch + stride*params->nth) : (int32_t *) r.sort->data;
+    auto * weights = stage ? (float *) (sorted + e*n) : (float *) r.weights->data;
+    const auto * logits = (const float *) r.logits->data;
+    const auto * bias = r.bias ? (const float *) r.bias->data : nullptr;
+    for (int64_t t = params->ith; t < n; t += params->nth) {
+        for (int64_t j = 0; j < e; ++j) {
+            const float x = logits[t*e + j];
+            // Same scalar IEEE formulas as unary-ops.cpp; no approximations.
+            const float p = r.softplus ? sqrtf(x > 20.0f ? x : log1pf(expf(x))) : 1.f/(1.f + expf(-x));
+            probs[j] = p;
+            kv[j] = {bias ? p + bias[j] : p, (int32_t) j};
+        }
+        // Exactly the ARGSORT comparator and algorithm, including its tie
+        // order (std::sort is not a stable sort; don't impose index order).
+        std::sort(kv, kv + e, cmp_argsort_kv<GGML_SORT_ORDER_DESC>{});
+        for (int64_t j = 0; j < e; ++j) {
+            sorted[t*e + j] = kv[j].idx;
+        }
+        float * w = weights + t*k;
+        for (int64_t j = 0; j < k; ++j) {
+            w[j] = probs[kv[j].idx];
+        }
+        if (r.normalized) {
+            float sum = (float) ggml_acc_f32_ggf<false>(k, w);
+            if (r.clamp) {
+                sum = MAX(MIN(sum, r.hi), r.lo);
+            } else if (r.eps != 0.f) {
+                ggml_vec_mad1_f32(1, &sum, &sum, 1.f, r.eps);
+            }
+            for (int64_t j = 0; j < k; ++j) {
+                w[j] /= sum;
+            }
+        }
+        if (r.weights->op == GGML_OP_SCALE) {
+            for (int64_t j = 0; j < k; ++j) {
+                w[j] *= r.scale;
+            }
+        }
+    }
+    if (stage) {
+        ggml_barrier(params->threadpool);
+        for (int64_t t = params->ith; t < n; t += params->nth) {
+            memcpy((int32_t *) r.sort->data + t*e, sorted + t*e, e*sizeof(int32_t));
+            memcpy((float *) r.weights->data + t*k, weights + t*k, k*sizeof(float));
+        }
+    }
+    if (trace && params->ith == 0) {
+        fprintf(stderr, "router-fused: node=%d skipped_compute=%d extra_barriers=%d tokens=%lld\n",
+                start, r.compute - 1, (int) stage, (long long) n);
+    }
+    return r.count - 1;
+}
+
 void ggml_compute_forward_argsort(
     const ggml_compute_params * params,
     ggml_tensor * dst) {

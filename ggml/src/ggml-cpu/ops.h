@@ -80,6 +80,8 @@ void ggml_compute_forward_pad_reflect_1d(const struct ggml_compute_params * para
 void ggml_compute_forward_roll(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_arange(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_timestep_embedding(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+size_t ggml_cpu_router_fusion_work_size(const struct ggml_cgraph * graph, int start, int nth);
+int ggml_cpu_try_router_fusion(const struct ggml_compute_params * params, const struct ggml_cgraph * graph, int start, bool trace);
 void ggml_compute_forward_argsort(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_top_k(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_leaky_relu(const struct ggml_compute_params * params, struct ggml_tensor * dst);
