@@ -118,6 +118,11 @@ On the tiny DSV4.1 MXFP4-MoE model (`GGML_NUMA_TRACE=1`): 49 Q8_0 weights in CPU
 MXFP4 expert tensors in CPU_NUMA_SHARD/mxfp4_r4_snb, and in CPU_NUMA_REPL 4 F32 router weights plus the 4 Q8_0
 `attn_output_a` (`wo_a`). `wo_a` is a *3-D* grouped weight (`{.., o_lora_rank, o_groups}`) and #32's kernel is 2-D
 only, so it is standard layout with or without NUMA (follow-up).
+**Task 081:** the Q8_0 R4 layout now covers batched weights whose slices hold a multiple of 4 rows, so `wo_a` is in
+CPU_NUMA_REPL_PACKED/q8_0_r4_snb (x1: CPU_SNB_Q8_0) and CPU_NUMA_REPL keeps only the router weights. Because the layout
+then exists for every 3-D Q8_0 tensor, CPU_NUMA_SHARD's probe treats a layout that does not run the op at all
+(`layout_supports_op` false, e.g. Q8_0 R4 for MUL_MAT_ID) like no layout: standard-layout shards, which is what its
+`init_tensor` stores for a layout without `numa_shard_ok`. Q8_0 experts therefore stay in CPU_NUMA_SHARD.
 
 ### 3.3 Data and compute
 
