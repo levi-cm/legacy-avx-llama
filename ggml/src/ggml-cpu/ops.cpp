@@ -9625,8 +9625,8 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
 
     // work items: (batch, KV head, head block) x KV chunk; the chunk is the outer index so that the
     // threads of one wave walk the same K/V rows (different head blocks) and hit the shared L3
-    const int64_t n_q      = neq1;
-    const int64_t n_h      = h_blk;
+    const int n_q = (int) neq1;
+    const int n_h = h_blk;
     const int64_t n_state  = n_q*n_h;
     const int64_t n_units  = ggml_fa_q8_0_hc_units(rk2, nek2*neq3, h_blk);
     const int64_t n_items  = n_units*n_chunks;
@@ -9643,14 +9643,14 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
     float * partials = (float *) ((char *) params->wdata + ggml_fa_q8_0_hc_partials_off(nb_k, nb_v, n_q, n_h,
             nth, col_cap > 0 ? (int64_t) col_cap*sizeof(int32_t) : 0));
 
-    const size_t f_bytes = sizeof(float)*(n_state*DV + n_state*nb_k + nb_k + nb_v + n_state + 4);
+    const size_t f_bytes = sizeof(float)*(n_state*DV + n_state*nb_k + nb_k + GGML_FA_HC_V_KEYS*nb_v + n_state + 4);
     const size_t f_size  = (f_bytes + 15) & ~(size_t) 15;
 
     float        * VKQ = (float       *) base;                 // [n_state][DV] accumulators
     float        * dq  = VKQ + n_state*DV;                     // [n_state][nb_k] quantized Q block scales
     float        * dk  = dq  + n_state*nb_k;                   // [nb_k] K row block scales
-    float        * dv  = dk  + nb_k;                           // [nb_v] V row block scales
-    float        * wsc = dv  + nb_v;                           // [n_state] per head softmax weight
+    float        * dv  = dk  + nb_k;                           // [key][nb_v] buffered V row block scales
+    float        * wsc = dv  + GGML_FA_HC_V_KEYS*nb_v;                           // [n_state] per head softmax weight
     block_q8_0   * qp  = (block_q8_0 *) (base + f_size);       // [n_state][nb_k] quantized Q rows
 
     // sparse K/V set (task 037): per-thread int32 list of the visible mask columns, placed after this
@@ -9670,7 +9670,7 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
         const int64_t iq3   = unit.iq3;
         const int64_t ik2   = unit.ik2;
         const int64_t iq2_0 = unit.iq2_0;
-        const int64_t nh    = unit.nh;
+        const int nh = (int) unit.nh;
 
         if (nh <= 0) {
             continue;
@@ -9737,6 +9737,19 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
             cols_ok = !cols.full;
         }
 
+        ggml_fa_vrow pending[GGML_FA_HC_V_KEYS];
+        int n_pending = 0;
+        // A new maximum must scale VKQ *after* all preceding keys. Chunk ends
+        // also drain the tail before the partial is published.
+        const auto flush_tail = [&]() {
+            switch (n_pending) {
+                case 1: ggml_fa_q8_0_vmad_keys<1>(nb_v, n_q, n_h, nh, pending, dv, VKQ); break;
+                case 2: ggml_fa_q8_0_vmad_keys<2>(nb_v, n_q, n_h, nh, pending, dv, VKQ); break;
+                case 3: ggml_fa_q8_0_vmad_keys<3>(nb_v, n_q, n_h, nh, pending, dv, VKQ); break;
+            }
+            n_pending = 0;
+        };
+
         // online softmax / attention
         // ref: https://arxiv.org/pdf/2112.05682.pdf
         const int64_t n_iter = cols_ok ? cols.n : (ic1 - ic0);
@@ -9776,7 +9789,6 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
             const char * v_data = v_src + (ik1*nbv1 + iv2*nbv2 + iv3*nbv3);
 
             ggml_fa_q8_0_row_scales((const block_q8_0 *) k_data, nb_k, dk);
-            ggml_fa_q8_0_row_scales((const block_q8_0 *) v_data, nb_v, dv);
 
             float kq[GGML_FA_HC_MAX_Q*GGML_FA_HC_MAX_HEADS];
             for (int64_t iq1 = 0; iq1 < n_q; ++iq1) {
@@ -9821,6 +9833,9 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
                 if (s > M[t]) {
                     M[t] = s;
                     ms = expf(Mold - M[t]);
+                    if (n_pending > 0) {
+                        flush_tail();
+                    }
                     ggml_vec_scale_f32(DV, VKQ + t*DV, ms);
                 } else {
                     vs = expf(s - M[t]);
@@ -9829,24 +9844,18 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
                 S[t] = S[t]*ms + vs;
             }
 
-            // V += v*expf(s - M), one dequantized V block for all (query row, head) accumulators
-            {
-                __m256 wv[GGML_FA_HC_MAX_Q*GGML_FA_HC_MAX_HEADS];
-                for (int64_t t = 0; t < n_state; ++t) {
-                    wv[t] = _mm256_set1_ps(wsc[t]);
-                }
-                switch (nh) {
-                    case 1: ggml_fa_q8_0_vmad_hc<1>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
-                    case 2: ggml_fa_q8_0_vmad_hc<2>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
-                    case 3: ggml_fa_q8_0_vmad_hc<3>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
-                    case 4: ggml_fa_q8_0_vmad_hc<4>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
-                    case 5: ggml_fa_q8_0_vmad_hc<5>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
-                    case 6: ggml_fa_q8_0_vmad_hc<6>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
-                    case 7: ggml_fa_q8_0_vmad_hc<7>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
-                    default: ggml_fa_q8_0_vmad_hc<8>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
-                }
+            ggml_fa_vrow & row = pending[n_pending];
+            row.v = (const block_q8_0 *) v_data;
+            ggml_fa_q8_0_row_scales(row.v, nb_v, dv + n_pending*nb_v);
+            for (int64_t t = 0; t < n_state; ++t) {
+                row.w[t] = _mm256_set1_ps(wsc[t]);
+            }
+            if (++n_pending == GGML_FA_HC_V_KEYS) {
+                ggml_fa_q8_0_vmad_keys<GGML_FA_HC_V_KEYS>(nb_v, n_q, n_h, nh, pending, dv, VKQ);
+                n_pending = 0;
             }
         }
+        flush_tail();
 
         // write this chunk's partials; the merge (ggml_fa_q8_0_hc_reduce) applies the sinks, the
         // log-sum-exp combine and the 1/S normalization once per (query row, head)

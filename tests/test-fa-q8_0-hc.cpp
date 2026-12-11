@@ -13,8 +13,8 @@
 // The KQ comparison is not bit-exact by design: the vector kernel accumulates the block products
 // in a different order, which is the "summation order inside the dot product may change" of the
 // task spec, so it is checked to a relative 1e-5 (far below the nmse 5e-4 of the backend-ops
-// flash-attention test). The V mad uses identical operands in identical order and is checked to
-// a last-bit wobble.
+// flash-attention test). The V mad uses identical operands in identical order and is checked for
+// bit identity across keys.
 //
 // Task 041 adds ggml_fa_q8_0_hc_merge_state(), the log-sum-exp combine of the per-KV-chunk
 // partials, and with it three properties the batch-invariance contract of task 027/031 rests on:
@@ -107,49 +107,43 @@ static void test_kq(int nb, std::mt19937 & rng) {
     }
 }
 
-template <int H>
-static void test_vmad(int nb, int n_q, int n_h, std::mt19937 & rng) {
-    const int64_t DV = (int64_t) nb*QK8_0;
-    const int     n_state = n_q*n_h;
+template <int K>
+static void test_vmad(int nb, int n_q, int n_h, int nh, std::mt19937 & rng) {
+    const int DV = nb*QK8_0;
+    const int n_state = n_q*n_h;
 
-    std::vector<block_q8_0> v(nb);
-    std::vector<float> dv(nb), w(n_state), y0((size_t) n_state*DV), got, want;
-
-    fill_row(v.data(), nb, rng, 1e-2f);
-    ggml_fa_q8_0_row_scales(v.data(), nb, dv.data());
-
-    std::uniform_real_distribution<float> wi(0.0f, 1.0f);
-    std::uniform_real_distribution<float> yi(-1.0f, 1.0f);
-    for (int t = 0; t < n_state; ++t) {
-        w[t] = wi(rng);
+    ggml_fa_vrow rows[K];
+    std::vector<block_q8_0> v(K*nb);
+    std::vector<float> dv(K*nb), want(n_state*DV), storage(want.size() + 7);
+    float * got = (float *) (((uintptr_t) storage.data() + 31) & ~(uintptr_t) 31);
+    std::uniform_real_distribution<float> yi(-1.0f, 1.0f), wi(0.0f, 1.0f);
+    for (float & initial : want) {
+        initial = yi(rng);
     }
-    for (size_t i = 0; i < y0.size(); ++i) {
-        y0[i] = yi(rng);
-    }
+    std::copy(want.begin(), want.end(), got);
 
-    std::vector<__m256> wv(n_state);
-    for (int t = 0; t < n_state; ++t) {
-        wv[t] = _mm256_set1_ps(w[t]);
-    }
-
-    got = y0;
-    ggml_fa_q8_0_vmad_hc<H>(nb, n_q, n_h, DV, v.data(), dv.data(), wv.data(), got.data());
-
-    want = y0;
-    for (int i_q1 = 0; i_q1 < n_q; ++i_q1) {
-        for (int i_h = 0; i_h < H; ++i_h) {
-            const int t = i_q1*n_h + i_h;
-            for (int b = 0; b < nb; ++b) {
-                const float d = dv[b];
-                for (int i = 0; i < QK8_0; ++i) {
-                    const size_t at = (size_t) t*DV + b*QK8_0 + i;
-                    want[at] += w[t]*(d*(float) v[b].qs[i]);
+    for (int k = 0; k < K; ++k) {
+        // Walk nonconsecutive V addresses in key order as sparse attention can.
+        block_q8_0 * row = v.data() + (K - 1 - k)*nb;
+        fill_row(row, nb, rng, 1e-2f);
+        rows[k].v = row;
+        ggml_fa_q8_0_row_scales(row, nb, dv.data() + k*nb);
+        for (int t = 0; t < n_state; ++t) {
+            const float w = (t + k)%5 == 0 ? 0.0f : wi(rng); // masked for just this state
+            rows[k].w[t] = _mm256_set1_ps(w);
+            if (t%n_h < nh) {
+                for (int d = 0; d < DV; ++d) {
+                    const int b = d/QK8_0;
+                    want[t*DV + d] += w*(dv[k*nb + b]*(float) row[b].qs[d%QK8_0]);
                 }
             }
         }
     }
-    for (size_t i = 0; i < got.size(); ++i) {
-        check_close("vmad", i, got[i], want[i], 1e-7);
+    ggml_fa_q8_0_vmad_keys<K>(nb, n_q, n_h, nh, rows, dv.data(), got);
+    if (memcmp(got, want.data(), want.size()*sizeof(float)) != 0) {
+        printf("  FAIL vmad keys=%d nb=%d n_q=%d heads=%d/%d: differs from scalar key order\n",
+               K, nb, n_q, nh, n_h);
+        ++n_fail;
     }
 }
 
@@ -386,15 +380,16 @@ int main() {
         test_kq<8>(nb, rng);
     }
 
-    printf("V mad: one shared q8_0 V row into n_q x H accumulators\n");
-    for (int nb : { 1, 2, 3, 4, 16 }) {
-        test_vmad<1>(nb, 1, 1, rng);
-        test_vmad<2>(nb, 1, 2, rng);
-        test_vmad<4>(nb, 1, 4, rng);
-        test_vmad<4>(nb, 3, 4, rng);
-        test_vmad<8>(nb, 1, 8, rng);
-        test_vmad<3>(nb, 2, 8, rng); // partial head block: 3 of 8 heads, 2 query rows
-        test_vmad<5>(nb, 4, 8, rng);
+    printf("V mad: 1..4 ordered keys vs bit-exact scalar, including partial head blocks\n");
+    for (int nb : { 1, 2, 3, 4, 16, 18 }) {
+        for (int nh = 1; nh <= GGML_FA_HC_MAX_HEADS; ++nh) {
+            for (int nq = 1; nq <= GGML_FA_HC_MAX_Q; ++nq) {
+                test_vmad<1>(nb, nq, nh, nh, rng);
+                test_vmad<2>(nb, nq, 8, nh, rng);
+                test_vmad<3>(nb, nq, 8, nh, rng);
+                test_vmad<4>(nb, nq, 8, nh, rng);
+            }
+        }
     }
 
     test_merge(rng);

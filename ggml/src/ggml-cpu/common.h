@@ -17,6 +17,8 @@
 // heads per KQ pass: the KQ dot keeps one float accumulator per head, and 5+ of them spill the
 // SNB register file (4: 5.8 MAC/cycle, 8: 4.4 MAC/cycle by uiCA/llvm-mca, see the task 026 PR)
 #define GGML_FA_HC_KQ_HEADS  4
+// Visible V rows accumulated together between online-softmax rescales.
+#define GGML_FA_HC_V_KEYS    4
 
 // KV rows per chunk of that path (task 041). A work unit is (batch, KV head, head block, KV chunk):
 // the KV range is split over threads instead of the head block, so the head block stays at the
@@ -106,7 +108,7 @@ static inline int64_t ggml_fa_q8_0_hc_kv_chunks(int64_t n_kv_cols, int64_t chunk
 // weights. ggml_compute_forward_flash_attn_ext_q8_0_hc in ops.cpp lays its scratch out the same way.
 static inline size_t ggml_fa_q8_0_hc_thread_size(int64_t nb_k, int64_t nb_v, int64_t n_q, int64_t n_h) {
     const int64_t n_state  = n_q*n_h;
-    const int64_t n_floats = n_state*(nb_v*32) + n_state*nb_k + nb_k + nb_v + n_state + 4;
+    const int64_t n_floats = n_state*(nb_v*32) + n_state*nb_k + nb_k + GGML_FA_HC_V_KEYS*nb_v + n_state + 4;
     const int64_t q_bytes  = n_state*nb_k*ggml_type_size(GGML_TYPE_Q8_0);
     // + 2*32: the VKQ accumulators are 32-byte aligned (one load instead of a 128-bit load plus an
     // insert per accumulator), the Q pack follows at a 16-byte boundary
