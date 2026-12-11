@@ -1,6 +1,6 @@
 // snb-tune: topology probe + bandwidth/latency/barrier microbenchmarks.
 //
-// Writes a profile JSON (schema v1, see PROFILE.md) that the engine loads
+// Writes a profile JSON (schema v2, see PROFILE.md) that the engine loads
 // later. Standalone tool: no libnuma, no ggml/llama dependencies. The only
 // ISA used is Sandy Bridge (AVX1 float 256-bit, 128-bit integer).
 #pragma once
@@ -13,8 +13,8 @@
 
 namespace snbtune {
 
-constexpr int k_schema_version = 1;
-constexpr const char * k_tool_version = "0.1.0";
+constexpr int k_schema_version = 2;
+constexpr const char * k_tool_version = "0.2.0";
 
 // ---------------------------------------------------------------------------
 // host
