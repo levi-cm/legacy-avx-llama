@@ -49,6 +49,20 @@ constants (defaults come from `target.json` and from the profile's own NUMA node
 of a tiny dev model is explicitly flagged as a format check: the byte columns are only a
 calibration when the profile came from the model the config describes.
 
+### Expert prefetch after top-k: `expert_prefetch.py` (task 051)
+
+```
+python tools/costmodel/expert_prefetch.py                  # DSV4.1 d26 + GLM-5.3 q4k, hier barrier
+python tools/costmodel/expert_prefetch.py --barrier flat   # sensitivity
+python tools/costmodel/expert_prefetch.py --selftest
+```
+
+This script gives the TG ceiling for prefetching each node's expert row-shards (task 032 layout) once
+the router's top-k is known. Per layer it adds two things: the DRAM-idle barrier gap between `ARGSORT`
+and the expert `MUL_MAT_ID`, fully filled, and every slice's cold start, fully hidden. It then divides
+by the token time of `costmodel.py`'s recommended configuration. Result and derivation:
+`docs/research/expert-prefetch-model.md` (≤ 0.5 % with the default hierarchical barrier).
+
 ## What it reports
 
 1. **Per-component table** per generated token: logical params, GFLOPs, bytes. Components:
