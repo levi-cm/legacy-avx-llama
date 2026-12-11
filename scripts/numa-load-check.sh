@@ -24,16 +24,21 @@ for arch in deepseek41 glm-dsa; do
         esac
         stem="$OUT/$arch-n$n"
         args=(-m "$model" --numa replicate -t 2 --threads-batch 2 --ctx-size 128
-              --fit off --no-warmup "${profile[@]}")
+              --fit off --no-warmup --log-verbosity 4 --no-log-prefix
+              --batch-size 128 --ubatch-size 128 "${profile[@]}")
         bash scripts/oracle-run.sh --sde --timeout 300 -- "$BIN" "${args[@]}" --numa-plan-dry-run > "$stem.dry.log" 2>&1
         bash scripts/oracle-run.sh --timeout 300 -- "$BIN" "${args[@]}" -f scripts/tiny-models/kld-text.txt \
             --chunks 1 --save-all-logits "$stem.new.bin" > "$stem.new.log" 2>&1
-        ! grep -q "model buffer size =" "$stem.dry.log"
-        grep '^numa-plan tensor:' "$stem.dry.log" | sort > "$stem.dry.plan"
-        grep '^numa-plan tensor:' "$stem.new.log" | sort > "$stem.new.plan"
+        if grep -q "model buffer size =" "$stem.dry.log"; then
+            echo "$stem: dry-run allocated a model buffer" >&2
+            exit 1
+        fi
+        # The common logger is asynchronous; its prefix may precede a direct plan line.
+        grep -oE 'numa-plan tensor: [^ ]+ [^ ]+( [0-9]+)+' "$stem.dry.log" | sort > "$stem.dry.plan"
+        grep -oE 'numa-plan tensor: [^ ]+ [^ ]+( [0-9]+)+' "$stem.new.log" | sort > "$stem.new.plan"
         cmp "$stem.dry.plan" "$stem.new.plan"
         # Existing trace records actual placement for every initialized NUMA tensor.
-        awk '/^numa-plan tensor: CPU_NUMA_/ {print $3, $4}' "$stem.new.log" | sort > "$stem.expected"
+        awk '/^numa-plan tensor: CPU_NUMA_/ {print $3, $4}' "$stem.new.plan" | sort > "$stem.expected"
         awk '/numa-trace: CPU_NUMA_/ {for(i=1;i<=NF;i++) if($i=="numa-trace:"){print $(i+1),$(i+2);break}}' "$stem.new.log" | sort > "$stem.actual"
         cmp "$stem.expected" "$stem.actual"
         if [ "$n" != 1 ]; then
@@ -58,10 +63,13 @@ PY
 export GGML_NUMA_FAKE_NODES=4
 if bash scripts/oracle-run.sh --timeout 60 -- "$BIN" -m "$MODELS/tiny-deepseek41-f32-mxfp4-moe.gguf" \
     --numa replicate --tune-profile "$OUT/too-small.json" -t 1 --threads-batch 1 \
-    --ctx-size 128 --fit off > "$OUT/refusal.log" 2>&1; then
+    --ctx-size 128 --fit off --log-verbosity 4 > "$OUT/refusal.log" 2>&1; then
     echo "expected over-budget refusal" >&2
     exit 1
 fi
 grep -q "NUMA plan exceeds per-node free RAM budget" "$OUT/refusal.log"
-! grep -q "model buffer size =" "$OUT/refusal.log"
+if grep -q "model buffer size =" "$OUT/refusal.log"; then
+    echo "over-budget load allocated a model buffer" >&2
+    exit 1
+fi
 echo "over-budget fixture: rejected before weight allocation"
