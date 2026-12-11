@@ -1,5 +1,7 @@
 #include "ops.h"
 
+#include "fa-q8_0-hc.h" // Q8_0 flash-attention decode kernels (task 026)
+
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "binary-ops.h"
@@ -9442,6 +9444,347 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// flash attention decode on a Q8_0 K/V cache: heads as columns (task 026)
+// ---------------------------------------------------------------------------------------------
+// The inner kernels (q8_0 K row x H Q rows, q8_0 V row -> H accumulators, fp16 block scale
+// conversion) live in fa-q8_0-hc.h, where tests/test-fa-q8_0-hc.cpp checks them against scalar
+// references. This file only walks the KV rows and keeps the online softmax, unchanged, per head.
+// Without AVX1 the per-head path below is used instead.
+
+#if defined(__AVX__)
+
+// number of query heads that share a K/V row to process together; 0 keeps the per-head path
+// n_groups = number of (batch, KV head) pairs, i.e. the number of independent KV row sequences
+static int ggml_fa_q8_0_hc_heads(int64_t rk2, int64_t n_groups, int n_q, int nth, int64_t DV) {
+    if (rk2 < 2) {
+        return 0;
+    }
+
+    int h_blk = (int) MIN(rk2, (int64_t) GGML_FA_HC_MAX_HEADS);
+
+    // the accumulators are n_q*h_blk*DV floats: keep them within about half of the 32 KB L1
+    while (h_blk > 1 && (int64_t) h_blk*n_q*DV > 4096) {
+        h_blk >>= 1;
+    }
+
+    // never idle threads: a work unit is one (batch, KV head, head block) and every unit walks the
+    // whole KV range by itself. Splitting the KV range over threads as well would need the
+    // partials reduction of the f16/f32 split path - follow-up, it is what lets h_blk stay at 8
+    // with more threads than head blocks.
+    while (h_blk > 1 && n_groups*((rk2 + h_blk - 1)/h_blk) < nth) {
+        h_blk >>= 1;
+    }
+
+    return h_blk > 1 ? h_blk : 0;
+}
+
+// decode on a Q8_0 K/V cache with heads as columns: all query heads that share a K/V row are
+// processed together, the row is dequantized once and the online softmax stays per head
+static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        int h_blk) {
+
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
+    const ggml_tensor * bias      = dst->src[6];
+    const ggml_tensor * bias_idxs = dst->src[7];
+
+    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
+    GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
+    GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
+
+    const int64_t DK = nek0;
+    const int64_t DV = nev0;
+
+    GGML_ASSERT(ne0 == DV);
+    GGML_ASSERT(ne2 == neq1);
+    GGML_ASSERT(k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(neq1 >= 1 && neq1 <= GGML_FA_HC_MAX_Q);
+
+    const int64_t nb_k = DK/QK8_0; // blocks per K row (and per quantized Q row)
+    const int64_t nb_v = DV/QK8_0; // blocks per V row
+
+    GGML_ASSERT(nb_k*QK8_0 == DK && nb_v*QK8_0 == DV);
+
+    // broadcast factors
+    const int64_t rk2 = neq2/nek2;
+    const int64_t rk3 = neq3/nek3;
+
+    const int64_t rv2 = neq2/nev2;
+    const int64_t rv3 = neq3/nev3;
+
+    GGML_ASSERT(rk2 == rv2 && rk3 == rv3 && nek2 == nev2); // K and V must share their rows
+    GGML_ASSERT(rk2 >= (int64_t) h_blk);
+
+    const int64_t n_bins = bias ? bias->ne[0] : 0;
+
+    float scale         = 1.0f;
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+
+    memcpy(&scale,         (float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias,      (float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (float *) dst->op_params + 2, sizeof(float));
+
+    if (logit_softcap != 0) {
+        scale /= logit_softcap;
+    }
+
+    const uint32_t n_head      = neq2;
+    const uint32_t n_head_log2 = 1u << (uint32_t) floor(log2(n_head));
+
+    const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
+    const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+
+    ggml_type         const k_vec_dot_type = ggml_get_type_traits_cpu(k->type)->vec_dot_type;
+    ggml_from_float_t const q_to_vec_dot   = ggml_get_type_traits_cpu(k_vec_dot_type)->from_float;
+
+    GGML_ASSERT(k_vec_dot_type == GGML_TYPE_Q8_0 && q_to_vec_dot);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // with kv_rows the loop runs over the mask columns and reads K/V rows through kv_rows
+    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+
+    // work units: (batch, KV head, head block); one unit walks the whole KV range for its heads
+    const int64_t n_q      = neq1;
+    const int64_t n_h      = h_blk;
+    const int64_t n_state  = n_q*n_h;
+    const int64_t n_hb     = (rk2 + h_blk - 1)/h_blk;
+    const int64_t n_units  = neq3*nek2*n_hb;
+
+    // per-thread scratch (see ggml_fa_q8_0_hc_thread_size)
+    const size_t thread_size = ggml_fa_q8_0_hc_thread_size(nb_k, nb_v, n_q, n_h);
+    char * base = (char *) params->wdata + ith*thread_size;
+    base = (char *) ((uintptr_t) (base + 31) & ~(uintptr_t) 31);
+
+    const size_t f_bytes = sizeof(float)*(n_state*DV + n_state*nb_k + nb_k + nb_v + n_state + 4);
+    const size_t f_size  = (f_bytes + 15) & ~(size_t) 15;
+
+    float        * VKQ = (float       *) base;                 // [n_state][DV] accumulators
+    float        * dq  = VKQ + n_state*DV;                     // [n_state][nb_k] quantized Q block scales
+    float        * dk  = dq  + n_state*nb_k;                   // [nb_k] K row block scales
+    float        * dv  = dk  + nb_k;                           // [nb_v] V row block scales
+    float        * wsc = dv  + nb_v;                           // [n_state] per head softmax weight
+    block_q8_0   * qp  = (block_q8_0 *) (base + f_size);       // [n_state][nb_k] quantized Q rows
+
+    for (int64_t iu = ith; iu < n_units; iu += nth) {
+        const int64_t i_hb  = iu % n_hb;
+        const int64_t i_rest = iu / n_hb;
+        const int64_t ik2   = i_rest % nek2;
+        const int64_t iq3   = i_rest / nek2;
+
+        const int64_t iq2_0 = ik2*rk2 + i_hb*h_blk;
+        const int     nh    = (int) MIN((int64_t) h_blk, (ik2 + 1)*rk2 - iq2_0);
+
+        if (nh <= 0) {
+            continue;
+        }
+
+        // k/v indices, shared by all heads of this block
+        const int64_t ik3 = iq3/rk3;
+        const int64_t iv3 = iq3/rv3;
+        const int64_t iv2 = iq2_0/rv2;
+
+        const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
+
+        // per head: quantized Q row, its block scales, mask/bias pointers, softmax state, alibi slope
+        const ggml_fp16_t * mp[GGML_FA_HC_MAX_Q][GGML_FA_HC_MAX_HEADS];
+        const float       * bias_row[GGML_FA_HC_MAX_Q][GGML_FA_HC_MAX_HEADS];
+        const int32_t     * bins[GGML_FA_HC_MAX_Q];
+        float slope[GGML_FA_HC_MAX_HEADS];
+
+        for (int64_t iq1 = 0; iq1 < n_q; ++iq1) {
+            bins[iq1] = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*n_q + iq1)*bias_idxs->nb[1]) : nullptr;
+            for (int64_t ih = 0; ih < nh; ++ih) {
+                const int64_t iq2 = iq2_0 + ih;
+                mp[iq1][ih] = mask ? (const ggml_fp16_t *) ((const char *) mask->data + iq1*mask->nb[1] +
+                        (iq2 % mask->ne[2])*mask->nb[2] + (iq3 % mask->ne[3])*mask->nb[3]) : nullptr;
+                bias_row[iq1][ih] = bias ? (const float *) ((const char *) bias->data +
+                        (iq3*n_q + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
+
+                const int64_t t   = iq1*n_h + ih;
+                const float * pq = (const float *) ((const char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
+                q_to_vec_dot(pq, qp + t*nb_k, DK);
+                ggml_fa_q8_0_row_scales(qp + t*nb_k, nb_k, dq + t*nb_k);
+            }
+        }
+        for (int64_t ih = 0; ih < n_h; ++ih) {
+            const int64_t iq2 = iq2_0 + MIN(ih, nh - 1);
+            const uint32_t h  = (uint32_t) iq2;
+            slope[ih] = (max_bias > 0.0f) ? h < n_head_log2 ? powf(m0, h + 1) : powf(m1, 2*(h - n_head_log2) + 1) : 1.0f;
+        }
+
+        memset(VKQ, 0, n_state*DV*sizeof(float));
+
+        float M[GGML_FA_HC_MAX_Q*GGML_FA_HC_MAX_HEADS];
+        float S[GGML_FA_HC_MAX_Q*GGML_FA_HC_MAX_HEADS];
+        for (int64_t t = 0; t < n_state; ++t) {
+            M[t] = -INFINITY;
+            S[t] = 0.0f;
+        }
+
+        // online softmax / attention
+        // ref: https://arxiv.org/pdf/2112.05682.pdf
+        for (int64_t ic = 0; ic < n_kv_cols; ++ic) {
+            const int64_t ik1 = rows ? rows[ic] : ic;
+            if (ik1 < 0) {
+                continue;
+            }
+
+            // mask / bias of this KV column for every (query row, head)
+            float mv[GGML_FA_HC_MAX_Q*GGML_FA_HC_MAX_HEADS];
+            bool any = false;
+            for (int64_t iq1 = 0; iq1 < n_q; ++iq1) {
+                for (int64_t ih = 0; ih < n_h; ++ih) {
+                    const int64_t t = iq1*n_h + ih;
+                    if (ih >= nh) {
+                        mv[t] = -INFINITY;
+                        continue;
+                    }
+                    float m = mp[iq1][ih] ? GGML_CPU_FP16_TO_FP32(mp[iq1][ih][ic]) : 0.0f;
+                    if (bins[iq1]) {
+                        GGML_ASSERT(bins[iq1][ic] >= 0 && bins[iq1][ic] < n_bins);
+                        m += bias_row[iq1][ih][bins[iq1][ic]];
+                    }
+                    mv[t] = m*slope[ih];
+                    any = any || (mv[t] != -INFINITY);
+                }
+            }
+            if (!any) {
+                continue;
+            }
+
+            const char * k_data = (const char *) k->data + (ik1*nbk1 + ik2*nbk2 + ik3*nbk3);
+            const char * v_data = (const char *) v->data + (ik1*nbv1 + iv2*nbv2 + iv3*nbv3);
+
+            ggml_fa_q8_0_row_scales((const block_q8_0 *) k_data, nb_k, dk);
+            ggml_fa_q8_0_row_scales((const block_q8_0 *) v_data, nb_v, dv);
+
+            float kq[GGML_FA_HC_MAX_Q*GGML_FA_HC_MAX_HEADS];
+            for (int64_t iq1 = 0; iq1 < n_q; ++iq1) {
+                float * kq_row = kq + iq1*n_h;
+                const block_q8_0 * qp_row = qp + iq1*n_h*nb_k;
+                const float      * dq_row = dq + iq1*n_h*nb_k;
+                // at most GGML_FA_HC_KQ_HEADS heads per pass: the KQ dot keeps one accumulator per
+                // head, and 5 or more of them spill on SNB (measured: 5.8 MAC/cycle with 4 heads,
+                // 4.4 with 8, for the two extra reads of the row from L1 this costs nothing)
+                for (int h0 = 0; h0 < nh; h0 += GGML_FA_HC_KQ_HEADS) {
+                    const int nh1 = MIN(nh - h0, GGML_FA_HC_KQ_HEADS);
+                    const block_q8_0 * qp_h = qp_row + (int64_t) h0*nb_k;
+                    const float      * dq_h = dq_row + (int64_t) h0*nb_k;
+                    float            * kq_h = kq_row + h0;
+                    switch (nh1) {
+                        case 1: ggml_fa_q8_0_kq_hc<1>(nb_k, (const block_q8_0 *) k_data, dk, qp_h, dq_h, kq_h); break;
+                        case 2: ggml_fa_q8_0_kq_hc<2>(nb_k, (const block_q8_0 *) k_data, dk, qp_h, dq_h, kq_h); break;
+                        case 3: ggml_fa_q8_0_kq_hc<3>(nb_k, (const block_q8_0 *) k_data, dk, qp_h, dq_h, kq_h); break;
+                        default: ggml_fa_q8_0_kq_hc<4>(nb_k, (const block_q8_0 *) k_data, dk, qp_h, dq_h, kq_h); break;
+                    }
+                }
+            }
+
+            // online softmax update, per head, exactly as the per-head path does it
+            for (int64_t t = 0; t < n_state; ++t) {
+                if (mv[t] == -INFINITY) {
+                    wsc[t] = 0.0f;
+                    continue;
+                }
+
+                float s = kq[t]*scale;
+                if (logit_softcap != 0.0f) {
+                    s = logit_softcap*tanhf(s);
+                }
+                s += mv[t];
+
+                const float Mold = M[t];
+
+                float ms = 1.0f;
+                float vs = 1.0f;
+
+                if (s > M[t]) {
+                    M[t] = s;
+                    ms = expf(Mold - M[t]);
+                    ggml_vec_scale_f32(DV, VKQ + t*DV, ms);
+                } else {
+                    vs = expf(s - M[t]);
+                }
+                wsc[t] = vs;
+                S[t] = S[t]*ms + vs;
+            }
+
+            // V += v*expf(s - M), one dequantized V block for all (query row, head) accumulators
+            {
+                __m256 wv[GGML_FA_HC_MAX_Q*GGML_FA_HC_MAX_HEADS];
+                for (int64_t t = 0; t < n_state; ++t) {
+                    wv[t] = _mm256_set1_ps(wsc[t]);
+                }
+                switch (nh) {
+                    case 1: ggml_fa_q8_0_vmad_hc<1>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
+                    case 2: ggml_fa_q8_0_vmad_hc<2>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
+                    case 3: ggml_fa_q8_0_vmad_hc<3>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
+                    case 4: ggml_fa_q8_0_vmad_hc<4>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
+                    case 5: ggml_fa_q8_0_vmad_hc<5>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
+                    case 6: ggml_fa_q8_0_vmad_hc<6>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
+                    case 7: ggml_fa_q8_0_vmad_hc<7>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
+                    default: ggml_fa_q8_0_vmad_hc<8>(nb_v, (int) n_q, (int) n_h, DV, (const block_q8_0 *) v_data, dv, wv, VKQ); break;
+                }
+            }
+        }
+
+        // sinks
+        if (sinks) {
+            for (int64_t iq1 = 0; iq1 < n_q; ++iq1) {
+                for (int64_t ih = 0; ih < nh; ++ih) {
+                    const int64_t t  = iq1*n_h + ih;
+                    const int64_t iq2 = iq2_0 + ih;
+                    const float s = ((const float *)((char *) sinks->data))[iq2];
+
+                    float ms = 1.0f;
+                    float vs = 1.0f;
+
+                    if (s > M[t]) {
+                        ms = expf(M[t] - s);
+                        M[t] = s;
+                        ggml_vec_scale_f32(DV, VKQ + t*DV, ms);
+                    } else {
+                        vs = expf(s - M[t]);
+                    }
+                    S[t] = S[t]*ms + vs;
+                }
+            }
+        }
+
+        // normalize and write
+        for (int64_t iq1 = 0; iq1 < n_q; ++iq1) {
+            for (int64_t ih = 0; ih < nh; ++ih) {
+                const int64_t t   = iq1*n_h + ih;
+                const int64_t iq2 = iq2_0 + ih;
+
+                const float S_inv = S[t] == 0.0f ? 0.0f : 1.0f/S[t];
+                ggml_vec_scale_f32(DV, VKQ + t*DV, S_inv);
+
+                // permute(0, 2, 1, 3)
+                memcpy((char *) dst->data + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1, VKQ + t*DV, nb1);
+            }
+        }
+    }
+}
+
+#endif // __AVX__
+
 static void ggml_compute_forward_flash_attn_ext_tiled(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9931,6 +10274,34 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         ggml_barrier(params->threadpool);
 
         const int64_t dr = (nr + nchunk - 1) / nchunk;
+
+#if defined(__AVX__)
+        // Q8_0 K/V: process all query heads that share a K/V row together (heads as columns)
+        {
+            const int64_t rk2 = neq2/nek2;
+            const int64_t rk3 = neq3/nek3;
+            const int64_t rv2 = neq2/nev2;
+            const int64_t rv3 = neq3/nev3;
+
+            const bool hc_ok = !use_ref &&
+                k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+                nek2 == nev2 && rk2 == rv2 && rk3 == rv3 &&
+                neq1 <= GGML_FA_HC_MAX_Q;
+
+            if (hc_ok) {
+                const int h_blk = ggml_fa_q8_0_hc_heads(rk2, nek2*neq3, (int) neq1, nth, DV);
+                if (h_blk > 0) {
+                    if (getenv("GGML_FA_HC_DEBUG")) {
+                        fprintf(stderr, "[fa-hc] DK=%lld DV=%lld n_q=%lld nh=%lld groups=%lld h_blk=%d nth=%d rows=%lld\n",
+                                (long long) DK, (long long) DV, (long long) neq1, (long long) neq2,
+                                (long long) nek2*neq3, h_blk, nth, (long long) n_kv_cols);
+                    }
+                    ggml_compute_forward_flash_attn_ext_q8_0_hc(params, dst, h_blk);
+                    return;
+                }
+            }
+        }
+#endif
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
         bool use_tiled = !use_ref &&
