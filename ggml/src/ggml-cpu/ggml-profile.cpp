@@ -519,8 +519,8 @@ void ggml_cpu_prof_node(int ith, int slot, const struct ggml_tensor * node, int6
     }
 }
 
-void ggml_cpu_prof_graph_finish(int ith) {
-    if (!g_prof.recording || ith != 0) {
+void ggml_cpu_prof_graph_finish(void) {
+    if (!g_prof.recording) {
         return;
     }
     g_prof.recording = false;
