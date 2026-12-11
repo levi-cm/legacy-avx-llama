@@ -392,8 +392,10 @@ void tg_worker(TgThreadArg * a) {
     const double t0 = platform::now_seconds();
     long done = 0;
     double acc = 0.0;
+    // Every thread streams its own disjoint slice: starting at `begin`, `count` 4-row groups.
+    const std::uint8_t * w = a->part.w + (std::size_t) a->part.begin * (std::size_t) a->nb * k_block_bytes;
     for (;;) {
-        dispatch_gemv(a->n_cols, a->cols, a->part.w, a->part.count, a->nb, sinks, a->pf_bytes);
+        dispatch_gemv(a->n_cols, a->cols, w, a->part.count, a->nb, sinks, a->pf_bytes);
         for (int i = 0; i < 4 * a->n_cols; ++i) {
             acc += (double) sinks[i];
         }
@@ -724,6 +726,8 @@ TgResults run_tg_benchmarks(const Topology & topo, const TgParams & params,
         const double w_ht   = mean_wps(2 * best_cores, 4);
         if (w_base > 0.0) {
             res.chosen_ht_pp = w_ht > w_base * 1.05 ? 1 : 0;
+            // the thread count the comparison was made at, per node: this is what the engine applies
+            res.chosen_pp_threads_per_node = best_cores * (res.chosen_ht_pp > 0 ? 2 : 1);
         } else {
             warnings.push_back("TG benchmark: no 4-column point, PP hyperthreading left undecided");
         }

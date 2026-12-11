@@ -728,7 +728,7 @@ tpn = t.get("threads_per_node") or 0
 if not tpn:
     print("")
 else:
-    per = 2 * tpn if t.get("ht_pp") == 1 else tpn
+    per = t.get("pp_threads_per_node") or (2 * tpn if t.get("ht_pp") == 1 else tpn)
     print("%d %d" % (tpn * n, per * n))
 PYEOF
 )

@@ -91,6 +91,7 @@ static void test_parse_target_v2() {
     CHECK(p.threads_per_node == 8);
     CHECK(p.ht_tg == 0);
     CHECK(p.ht_pp == 1);
+    CHECK(p.pp_threads_per_node == 16);
     CHECK(p.numa_mode == "replicate");
     CHECK(p.barrier == "hier");
     CHECK(p.prefetch_bytes == 1024);
@@ -218,6 +219,7 @@ static void test_target_v2_plan() {
     CHECK(has_env(plan, "GGML_BARRIER", "hier"));
 
     // 4. GGML_BARRIER / prefetch already in the environment win, and so does a user cpumask
+    //    (the engine's NUMA strategies pin a thread to a whole node, which would replace the mask)
     llama_tune_user u4;
     u4.barrier_set = true;
     u4.prefetch_set = true;
@@ -227,6 +229,15 @@ static void test_target_v2_plan() {
     CHECK(!has_env(plan, "GGML_BARRIER"));
     CHECK(!has_env(plan, "GGML_MXFP4_SNB_PREFETCH"));
     CHECK(plan.pin == "user cpumask");
+    CHECK(plan.numa.empty());
+    CHECK(notes_contain(plan, "explicit CPU mask wins"));
+
+    // 4b. ... unless the user also asked for --numa explicitly
+    llama_tune_user u4b = u4;
+    u4b.numa_set = true;
+    plan = llama_tune_plan_compute(p, u4b);
+    CHECK(plan.numa.empty());          // explicit --numa wins over the profile: leave it alone
+    CHECK(notes_contain(plan, "--numa kept"));
 
     // 5. clamping to this host's logical CPUs
     llama_tune_user u5;
@@ -281,7 +292,7 @@ static void test_single_node_plans() {
         user.logical_cpus = 12;
         const llama_tune_plan plan = llama_tune_plan_compute(p2, user);
         CHECK(plan.n_threads == 2);         // the dev profile was measured with --max-threads 2
-        CHECK(plan.n_threads_batch == 2);   // HT off for PP in that profile
+        CHECK(plan.n_threads_batch == 2);   // pp_threads_per_node = 2 in that profile
         CHECK(plan.numa.empty());
         CHECK(!has_env(plan, "GGML_BARRIER"));   // flat is the default on one node
         CHECK(has_env(plan, "GGML_MXFP4_SNB_PREFETCH", "1024"));

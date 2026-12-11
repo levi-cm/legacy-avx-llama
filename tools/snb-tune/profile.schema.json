@@ -384,6 +384,7 @@
         "threads_per_node": { "type": "integer", "minimum": 0 },
         "ht_tg": { "enum": [-1, 0, 1] },
         "ht_pp": { "enum": [-1, 0, 1] },
+        "pp_threads_per_node": { "type": "integer", "minimum": 0 },
         "numa_mode": { "type": ["string", "null"], "enum": [null, "distribute", "replicate", "isolate", "numactl"] },
         "barrier": { "type": ["string", "null"], "enum": [null, "flat", "hier"] },
         "prefetch_bytes": { "type": "integer", "minimum": -1 },

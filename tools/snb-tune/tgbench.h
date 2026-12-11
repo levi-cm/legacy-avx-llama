@@ -71,6 +71,7 @@ struct TgResults {
     int    chosen_threads_per_node = 0;   // 0 = not measured
     bool   chosen_ht               = false;
     int    chosen_ht_pp            = -1;  // 1 on, 0 off, -1 undecided (no 4-column point)
+    int    chosen_pp_threads_per_node = 0; // the 4-column winner per node (0 = undecided)
     int    best_prefetch_bytes     = -1;  // -1 = not swept
 };
 

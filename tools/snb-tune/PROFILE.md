@@ -162,6 +162,7 @@ TG sweep ran (so absent with `--no-bench` and with `--no-tg`, and absent from v1
 | `threads_per_node` | best threads **per NUMA node** for TG, out of the swept set (`tg.thread_counts`) |
 | `ht_tg` | `1`/`0`/`-1`: does TG want both hyperthreads of a core |
 | `ht_pp` | `1`/`0`/`-1`: does the 4-column (PP proxy) measurement want them |
+| `pp_threads_per_node` | the thread count the 4-column comparison was won at, per node (0/absent = derive from `ht_pp` and `threads_per_node`) |
 | `numa_mode` | `replicate` when remote/local read bandwidth < 0.5, else `distribute`; `null` on one node |
 | `barrier` | `hier` when the hierarchical barrier beats flat by > 2 % at the chosen thread count, else `flat`; `null` on one node |
 | `prefetch_bytes` | best MXFP4 GEMV prefetch distance of the sweep; `0` = off, `-1` = not swept |
@@ -190,20 +191,24 @@ llama-bench   -tp profile.json ...
               --no-tune-profile                   # never apply one, not even the default location
 ```
 
-- **Default location** (used when the flag is absent): `kit/profile.json`, looked up next to the
-  binary (`build/bin/llama-cli` -> `<repo>/kit/profile.json`) and in the working directory. The kit
-  writes it there after its tune stage, so `kit/serve.sh` needs no extra flag.
+- **Default location** (used when the flag is absent): `kit/profile.json`, found by walking up from
+  the binary's directory to the repository root (the directory with `CMakeLists.txt`, at most 6
+  levels), then `kit/profile.json` in the working directory. `build-kit/bin/llama-cli`,
+  `.dev/build-snb/bin/llama-cli` and a run from the repo root all find it. The kit writes it there
+  after its tune stage, so `kit/serve.sh` needs no extra flag.
 - **Explicit flags always win.** `-t`, `-tb`, `--numa`, `-C`/`-Cr`/`--cpu-strict` and the
   `GGML_BARRIER` / `GGML_MXFP4_SNB_PREFETCH` environment variables are never overridden; the profile
   only fills what is unset, and the engine logs each decision:
   `common_apply_tune_profile: machine profile ... -> -t 32, -tb 64, numa replicate, GGML_BARRIER=hier`
   (plus one line per decision at `-lv 3`).
-- **What is applied**: `-t` = `threads_per_node × nodes`, `-tb` = PP threads (HT doubles the per-node
-  count when `ht_pp` is set), the NUMA strategy, `GGML_BARRIER` (multi-node only), and
-  `GGML_MXFP4_SNB_PREFETCH` (runtime override of the kernel's compile-time distance; `0` = off).
+- **What is applied**: `-t` = `threads_per_node × nodes`, `-tb` = `pp_threads_per_node × nodes` (a
+  profile without that field falls back to doubling `threads_per_node` when `ht_pp` is set), the NUMA
+  strategy, `GGML_BARRIER` (multi-node only), and `GGML_MXFP4_SNB_PREFETCH` (runtime override of the
+  kernel's compile-time distance; `0` = off).
 - **Pinning**: with more than one node the engine pins thread *i* to node *i % nodes* through the
   NUMA strategy (the same mapping `--numa replicate` uses for its per-node weight copies). A user
-  cpumask or `--cpu-strict` disables that and wins.
+  cpumask (`-C`/`-Cr`) or `--cpu-strict` wins: the profile's NUMA strategy is then **not** applied at
+  all (it would replace the user's mask with a whole node), unless the user also passed `--numa`.
 - **One node** (dev host, Windows): nothing NUMA-specific is applied and the flat barrier stays; the
   thread counts and the prefetch distance still apply.
 - **Clamping**: a thread count above this host's logical CPUs is clamped, with a log line, so a

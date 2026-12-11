@@ -92,6 +92,7 @@
     "threads_per_node": 2,
     "ht_tg": 0,
     "ht_pp": 0,
+    "pp_threads_per_node": 2,
     "numa_mode": null,
     "barrier": null,
     "prefetch_bytes": 1024,
@@ -120,7 +121,7 @@
     },
     "why": [
       "TG: 2 thread(s)/node, one thread per core (measured over 2 point(s), 7 MB of synthetic MXFP4 R4 weights per node)",
-      "PP: hyperthreading off for prompt processing (4-column GEMV proxy)",
+      "PP: 2 thread(s)/node for prompt processing, hyperthreading off (4-column GEMV proxy)",
       "single NUMA node: nothing NUMA-specific to apply",
       "barrier: single node, flat 0.08 us / hier 0.12 us -> keep the default",
       "MXFP4 GEMV prefetch: 1024 B ahead (swept over 4 distance(s))"

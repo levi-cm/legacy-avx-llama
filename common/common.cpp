@@ -360,14 +360,25 @@ std::string tune_exe_dir() {
 #endif
 }
 
-// The kit writes its profile to <repo>/kit/profile.json; the engine looks next to its own binary
-// (<build>/bin/llama-cli -> <repo>/kit/profile.json) and in the working directory.
+// The kit writes its profile to <repo>/kit/profile.json. The engine walks up from its own directory
+// until it reaches the repository root (the directory with CMakeLists.txt, at most 6 levels), so
+// <repo>/build-kit/bin/llama-cli, <repo>/.dev/build-snb/bin/llama-cli and a run from <repo> itself
+// all find it; the working directory is the last fallback.
 std::string tune_find_default_profile() {
     std::vector<std::filesystem::path> candidates;
     const std::string exe = tune_exe_dir();
-    if (!exe.empty()) {
-        candidates.push_back(std::filesystem::path(exe) / ".." / "kit" / "profile.json");
-        candidates.push_back(std::filesystem::path(exe) / "kit" / "profile.json");
+    std::filesystem::path dir = exe.empty() ? std::filesystem::path() : std::filesystem::path(exe);
+    for (int level = 0; level < 6 && !dir.empty(); ++level) {
+        candidates.push_back(dir / "kit" / "profile.json");
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(dir / "CMakeLists.txt", ec)) {
+            break; // reached the repository root
+        }
+        const std::filesystem::path parent = dir.parent_path();
+        if (parent == dir) {
+            break;
+        }
+        dir = parent;
     }
     candidates.push_back(std::filesystem::path("kit") / "profile.json");
     for (const std::filesystem::path & p : candidates) {

@@ -70,6 +70,7 @@ struct llama_tune_profile {
     int32_t     threads_per_node  = 0;         // chosen threads per NUMA node for TG
     int32_t     ht_tg             = -1;        // 1 on, 0 off, -1 unknown
     int32_t     ht_pp             = -1;
+    int32_t     pp_threads_per_node = 0;     // 0 = derive from ht_pp and threads_per_node
     std::string numa_mode;                     // "distribute" | "replicate" | ""
     std::string barrier;                       // "flat" | "hier" | ""
     int32_t     prefetch_bytes    = -1;        // -1 unknown, 0 off, > 0 bytes ahead

@@ -77,6 +77,7 @@ TuningDecision decide_tuning(const Topology & topo, const BenchResults & bench, 
     d.threads_per_node = tg.chosen_threads_per_node;
     d.ht_tg            = tg.chosen_threads_per_node > 0 ? (tg.chosen_ht ? 1 : 0) : -1;
     d.ht_pp            = tg.chosen_ht_pp;
+    d.pp_threads_per_node = tg.chosen_pp_threads_per_node;
     if (d.threads_per_node > 0) {
         d.why.push_back(fmt("TG: %d thread(s)/node, %s (measured over %zu point(s), %.0f MB of synthetic "
                             "MXFP4 R4 weights per node)",
@@ -86,8 +87,9 @@ TuningDecision decide_tuning(const Topology & topo, const BenchResults & bench, 
         d.why.push_back("TG: no thread measurement, the engine keeps its default");
     }
     if (d.ht_pp >= 0) {
-        d.why.push_back(fmt("PP: hyperthreading %s for prompt processing (4-column GEMV proxy)",
-                            d.ht_pp > 0 ? "on" : "off"));
+        d.why.push_back(fmt("PP: %d thread(s)/node for prompt processing, hyperthreading %s "
+                            "(4-column GEMV proxy)",
+                            d.pp_threads_per_node, d.ht_pp > 0 ? "on" : "off"));
     }
 
     // --- NUMA mode --------------------------------------------------------------------------
