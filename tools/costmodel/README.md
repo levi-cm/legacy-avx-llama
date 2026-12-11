@@ -63,6 +63,19 @@ and the expert `MUL_MAT_ID`, fully filled, and every slice's cold start, fully h
 by the token time of `costmodel.py`'s recommended configuration. Result and derivation:
 `docs/research/expert-prefetch-model.md` (≤ 0.5 % with the default hierarchical barrier).
 
+## Current M1 execution audit (task 064)
+
+`python tools/costmodel.py --m1-budget` prints the 4K/32K/128K, 32/64-thread
+TG and 128K PP (512/2048 ubatch) execution budgets for DSV4.1 d26 and GLM-5.3
+q4k. See [perf-budget-m1.md](../../docs/research/perf-budget-m1.md) for the
+code anchors and assumptions. Unlike the historical checkpoint-shape v2
+scenarios, it uses runtime Q8 KV, actual R4 rates, per-component competing
+compute/DRAM/QPI ceilings, non-NUMA R4 fallback, 32-head indexer compute,
+FA repeated-row bounds and the old (default) PP attention path. The default
+projection is conditional on #42, with pre-42 alternatives also emitted.
+`m1_tg` and `m1_pp` expose explicit placement and throughput sensitivities;
+`--selftest` checks these independently. No target timing is implied.
+
 ## What it reports
 
 1. **Per-component table** per generated token: logical params, GFLOPs, bytes. Components:

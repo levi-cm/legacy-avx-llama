@@ -3404,6 +3404,7 @@ def selftest(args) -> int:
                        all(r["bytes"] >= 0 and r["macs"] >= 0 for r in noz.rows)))
 
     structural.extend(prefill_selftest(target))
+    structural.extend(m1_selftest(target))
     fails += selftest_v2(target, structural)
 
     # --- speculative decoding (task 031) -------------------------------------------
@@ -3550,7 +3551,7 @@ def _avg(f, n_tokens: int, samples: int = 2048) -> float:
 
 
 def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: dict, pf: dict,
-                  ubatch: int | None = None, fa: str = "new", overrides: dict | None = None) -> dict:
+                  ubatch: int | None = None, fa: str = "old", overrides: dict | None = None) -> dict:
     """Per-prompt-token time of prefilling an n_prompt-token prompt from an empty cache.
 
     Every component is costed as max(compute, DRAM) on the whole box (compute-bound GEMMs, all
@@ -3638,7 +3639,7 @@ def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: 
         macs = comp.params * layer_frac(comp)
         by_type.setdefault(t, [0.0, 0.0])
         by_type[t][0] += macs
-        by_type[t][1] += macs * type_bits(t) / 8 / U      # dense weights: read once per ubatch
+        by_type[t][1] += macs * type_bits(t) / 8 / (1 if comp.key == "head" else U)      # dense weights: read once per ubatch
     for t, (macs, nbytes) in sorted(by_type.items(), key=lambda kv: -kv[1][0]):
         key = t if t in W else ("f32" if t in ("bf16", "f32", "f16", "fp8_blk32", "fp8_blk128") else "q8_0")
         r = rate(key)
@@ -3669,8 +3670,8 @@ def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: 
             if key == "mxfp4":
                 r = float(ov["mxfp4_gemm8"])
             else:
-                r = rate(key)
-            unpack = float(ov.get(key + "_unpack", W.get(key, {}).get("unpack_cycles_per_weight", 0.0)))                 if key in ("q4_k", "q6_k") else 0.0
+                r = float(ov.get("expert_" + key, rate(key)))
+            unpack = float(ov.get("expert_" + key + "_unpack", ov.get(key + "_unpack", W.get(key, {}).get("unpack_cycles_per_weight", 0.0))))                 if key in ("q4_k", "q6_k") else 0.0
             # unpack is per expert call: amortized over that expert's columns
             cpm = 1.0 / r + unpack * cols["p_used"] / cols["mean"]
             note = f"{cols['mean']:.1f} tokens/expert, {1 / cpm:.2f} MAC/cycle effective"
@@ -3698,6 +3699,7 @@ def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: 
         return float(min(N, (p // U + 1) * U))       # KV cells in the cache when p's ubatch runs
 
     fa_cyc = 0.0
+    fa_visible = 0.0
     mask_bytes = 0.0
     gb = pf["graph_bytes"]
     if model.kv.kind == "csa2":
@@ -3706,17 +3708,21 @@ def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: 
             r = ratios[il] if il < len(ratios) else 0
             if r == 0:
                 fa_cyc += _avg(lambda p: fa_cost(min(swa, p + 1), n_raw), N)
+                fa_visible += _avg(lambda p: min(swa, p+1), N)
             else:
                 fa_cyc += _avg(lambda p, r=r: fa_cost(min(swa, p + 1) + min(topk_attn, (p + 1) / r),
                                                      n_raw + cells(p) / r), N)
+                fa_visible += _avg(lambda p, r=r: min(swa,p+1)+min(topk_attn,(p+1)/r),N)
                 mask_bytes += _avg(lambda p, r=r: gb["dsv41_mask_bytes_per_comp_row"] * cells(p) / r, N)
         # the last `keep` prompt tokens also run the decoder layers (window + top-k, cost ~ constant)
         fa_cyc += dec_frac * sum(fa_cost(swa + topk_attn, n_raw + N / max(1, ratios[il] or 1))
                                  for il in range(l_enc, nl))
+        fa_visible += dec_frac * (nl-l_enc)*(swa+topk_attn)
     else:
+        fa_visible = nl*_avg(lambda p: min(topk_attn,p+1),N)
         fa_cyc = nl * _avg(lambda p: fa_cost(min(topk_attn, p + 1), cells(p)), N)
         mask_bytes = nl * _avg(lambda p: gb["glm_mask_bytes_per_cell"] * cells(p), N)
-    add("fa", f"attention core (flash attn, {'per-row path' if fa == 'old' else 'task-039 path'})", fa_cyc, 0.0,
+    add("fa", f"attention core (flash attn, {'per-row path' if fa == 'old' else 'task-039 path'})", fa_cyc, fa_visible*dk*type_bits(profile["kv"])/8,
         f"{heads} heads, DK {dk} / DV {dv}, top-{topk_attn}")
     add("mask", "attention masks (top-k mask build + concat)", 0.0, mask_bytes,
         "materialized f16 masks per query row and layer")
@@ -3735,7 +3741,7 @@ def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: 
         n_sc = _avg(lambda p, r=r: cells(p) / r, N)                              # scored elements per query
         tk_el += n_sc + (n_sc / cand_bs if (cand is not None and il == cand) else 0.0)
         sc_bytes += gb["score_bytes_per_element"] * n_sc
-    add("indexer", "indexer score pass (fused lightning indexer)", idx_mac / idx_rate, 0.0,
+    add("indexer", "indexer score pass (fused lightning indexer)", idx_mac / idx_rate, idx_mac/idx_heads*type_bits(profile["kv_index"])/8,
         f"{idx_mac / 1e9:.3f} GMAC/token at {idx_rate:g} MAC/cycle")
     add("top_k", "indexer top-k (partial sort over the scores)", tk_el * tk, sc_bytes,
         f"{tk_el / 1e3:.0f}k elements/token")
@@ -3868,6 +3874,212 @@ def prefill_selftest(target: dict) -> list[tuple[str, bool]]:
     return checks
 
 
+# --------------------------------------------------------------------------------------
+# M1 audit (task 064): execution roofline with per-op serialization, not a global max.
+# The older profiles/placement scenarios remain checkpoint-shape comparisons.
+# --------------------------------------------------------------------------------------
+
+M1_R4_TG = {"mxfp4": 7.7, "q8_0": 5.1, "q4_k": 7.88,
+             "q4_0": 6.67, "iq4_nl": 4.57, "iq4_xs": 4.15}
+
+
+def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 32,
+          packed_numa: bool = True, r4_numa: bool = False, kv_local: bool = False,
+          kv_split: bool = False, imbalance_us: float = 0.0,
+          barrier_savings: int = 0, index_rate: float | None = None) -> dict:
+    """M1 target projection under --numa replicate; #42 composition is conditional.
+
+    DRAM cache reuse of repeated FA loads is unknown: charge between one physical
+    read and all head-block reads. Source-node QPI is an interleaved estimate;
+    first-touch concentration is reported separately. No HT compute multiplier.
+    """
+    p = build_profile(model, preset, {}, "q8_0", None)
+    c = compute_cost(model, p, ctx, "sparse")
+    n = target["machine"]["nodes"]
+    C = n * target["machine"]["cores_per_socket"] * target["machine"]["clock_ghz_all_core"] * 1e9
+    bw = target["memory"]["bw_total_gbps"] * 1e9
+    link = target["remote"]["bw_all_cores_serving_one_node_gbps"] * 1e9
+    pf, comp = load_prefill(), load_compute()
+    heads = model.extra["cfg"]["num_attention_heads"]
+    idx_heads = model.extra["cfg"].get("index_n_heads", 32)
+    head_block = min(8, max(1, heads // threads))
+    if kv_split:
+        head_block = 8
+    # #28 shares within each head block; ranges are independently scanned.
+    repeats = math.ceil(heads / head_block)
+    if kv_split:
+        repeats = 1   # task 041 target: each selected row fetched once
+    components = []
+
+    def add(key, b, cycles, remote_fraction=0.0, repeats=1):
+        logical = b
+        b *= repeats
+        local = b * (1 - remote_fraction) / n
+        remote = b * remote_fraction / n
+        dram = 1e3 * b / bw
+        qpi = 1e3 * remote / link
+        cpu = 1e3 * cycles / C
+        # Interleaved source bound, assuming overlap. Serial bound is also given.
+        time = max(dram, qpi, cpu)
+        components.append(dict(key=key, logical_bytes=logical, local_bytes_node=local,
+                               remote_bytes_node=remote, dram_ms=dram, qpi_ms=qpi,
+                               compute_ms=cpu, ms=time,
+                               serial_ms=max(dram+qpi, cpu),
+                               bound=max(("DRAM", dram), ("QPI", qpi), ("compute", cpu), key=lambda x: x[1])[0]))
+
+    for row in c.rows:
+        key = row["key"]
+        typ = p.get(row["cls"], "bf16")
+        if key == "attn_core":
+            # #28 uiCA 5-6 MAC/cycle, use conservative 5; at HT h=1 falls back
+            # to old per-head path, whose per-visible-row costs are in prefill.json.
+            macs = row["macs"]
+            b = row["bytes"]
+            if model.kv.kind == "csa2":
+                # layers 0/1 are SWA-only. Others gather top-k + SWA.
+                b -= 2 * model.kv.index_topk * model.kv.latent_dim * type_bits("q8_0") / 8
+                macs -= 2 * model.kv.index_topk * model.attn_macs_per_position
+            if head_block > 1:
+                cycles = macs / 5.0
+            else:
+                o = pf["attention"]["old"]
+                dk = model.kv.latent_dim
+                dv = dk if model.kv.kind == "csa2" else dk - 64
+                cycles = macs / (dk + dv) * (dk / 64 * o["kq_cycles_per_64_mac"] +
+                    dv / 32 * (o["v_dequant_cycles_per_32"] + o["v_mad_cycles_per_32"]) +
+                    o["exp_cycles_per_key"] + o["loop_cycles_per_key"])
+            # GLM builds the full top-k mask, and each head scans it.
+            # The DSV4.1 gathered path uses compact selected rows.
+            if model.kv.kind == "mla_dsa":
+                visible = min(ctx, model.kv.index_topk)
+                mask_heads = 1 if kv_split else heads
+                cycles += (ctx-visible)*model.n_layers*mask_heads*pf["attention"]["old"]["mask_cycles_per_key"]
+            # Physical DRAM lower bound, plus separate no-cache upper bound below.
+            add(key, b, cycles, 0 if kv_local else .75)
+            components[-1]["head_block_reads_bytes"] = b * repeats
+        elif key == "indexer_scan":
+            # One K-row read, but every head dots it (#16); v2 counted one head.
+            elems = c.kv["index_read_elems"]
+            if model.kv.kind == "csa2":
+                # candidate source itself scores the entire prefix, only consumers capped.
+                cfg = model.extra["cfg"]
+                source = cfg["candidate_source_layer_id"]
+                full = ctx / (cfg["compress_ratios"][source] or 1)
+                cap = cfg["candidate_topk_blocks"] * cfg["candidate_block_size"]
+                elems += max(0, full-cap)*model.kv.index_head_dim
+            macs = elems * idx_heads
+            add(key, elems*type_bits("q8_0")/8, macs / (index_rate or pf["indexer"]["mac_per_cycle"]),
+                0 if kv_local else .75)
+        elif row["params"]:
+            # Pre-#42 Q8_0 dense uses plain replicas. Q4_K dense R4 is x1,
+            # experts R4 x1 in CPU_REPACK until task 060 (no node-aware split).
+            r4 = typ in M1_R4_TG
+            if typ == "q8_0" and not packed_numa:
+                r4 = False
+            remote = .75 if typ in ("q4_k", "iq4_nl", "iq4_xs", "q4_0") and not r4_numa else 0.0
+            if r4:
+                cycles = row["params"] / M1_R4_TG[typ]
+                if key == "attn" and model.kv.kind == "csa2" and typ == "q8_0":
+                    # grouped wo_a is 3-D; the Q8_0 R4 trait only accepts 2-D.
+                    cfg = model.extra["cfg"]
+                    grouped = cfg["o_groups"]**2 * cfg["head_dim"] * cfg["o_lora_rank"] * model.n_layers
+                    tc = type_cycles(comp, typ, "lut")
+                    cycles += grouped * ((tc["cycles_per_32w"]+tc["lut_cycles_per_32w"])/32 - 1/M1_R4_TG[typ])
+            else:
+                tc = type_cycles(comp, typ, "lut")
+                cycles = row["params"] * (tc["cycles_per_32w"] + tc["lut_cycles_per_32w"]) / 32
+            add(key, row["bytes"], cycles, remote)
+    add("engram_rows", c.totals["random_bytes"], 0, .75 if not kv_local else 0)
+    idx = next(r for r in components if r["key"] == "indexer_scan")
+    scored_rows = idx["logical_bytes"] / (type_bits("q8_0")/8 * model.kv.index_head_dim)
+    add("top_k", scored_rows*pf["graph_bytes"]["score_bytes_per_element"],
+        scored_rows*pf["top_k"]["cycles_per_element"])
+    if model.kv.kind == "mla_dsa":
+        add("mask", ctx*model.n_layers*pf["graph_bytes"]["glm_mask_bytes_per_cell"], 0)
+    # Pack reuse is real but its ideal distinct-input count is not: #23 tiny
+    # graph reductions 28-41%, including the required MMID mapping barrier.
+    # Use midpoint 34.5% for eligible generic packs; #17 saves 3 barriers per MXFP4 layer.
+    entry = load_sync()["counts"][model.key]
+    fused = model.n_moe_layers if p["experts"] == "mxfp4" else 0
+    node = entry["node_barriers"] - 2 * fused
+    pack = entry["pack_barriers"] - fused
+    # R4 extra buffers pack into private wdata, outside the generic slot cache.
+    # Before #42 dense Q8_0 is generic; after #42 mostly R4. GLM Q4_K is R4.
+    generic_frac = (.15 if packed_numa else .65) if model.key == "dsv41" else .15
+    pack = round(pack * (1 - .345*generic_frac))
+    count = max(0, node + pack + entry["split_end_barriers"] - barrier_savings)
+    sync_ms = count * target["sync"]["barrier_us"] / 1000
+    imbalance_ms = count * imbalance_us / 1000
+    # Same activation exchange approximation as v2 rows, independent of weight traffic.
+    qpi_ms = 1e3 * (2 * model.n_layers * 2 * model.hidden * 4 + swiglu_act_bytes(c) * (n-1)/n) / (target["remote"]["bw_8thread_one_hop_gbps"] * 1e9)
+    total = sum(r["ms"] for r in components) + sync_ms + imbalance_ms + qpi_ms
+    serial = sum(r["serial_ms"] for r in components) + sync_ms + imbalance_ms + qpi_ms
+    a = next(r for r in components if r["key"] == "attn_core")
+    fa_uncached = a["head_block_reads_bytes"]
+    fa_worst_ms = max(a["compute_ms"], fa_uncached/bw*1e3,
+                      fa_uncached*(0 if kv_local else .75)/n/link*1e3)
+    ideal = sum(r["logical_bytes"] for r in components)/bw*1e3
+    # RAM is placement-dependent; table and KV have one copy (055 pending).
+    ram = c.ram["engram_table_bytes"]/n+c.ram["kv_bytes_at_ctx"]/n
+    for cls, params in c.ram["store_params_by_class"].items():
+        typ = p.get(cls,"bf16")
+        one_copy = cls == "experts" or (typ in ("q4_k","q4_0","iq4_nl","iq4_xs") and not r4_numa)
+        ram += params * type_bits(typ)/8 / (n if one_copy else 1)
+    return dict(model=model.key, ctx=ctx, threads=threads, components=components, ram_bytes_node=ram,
+                barriers=count, sync_ms=sync_ms, imbalance_ms=imbalance_ms,
+                activation_qpi_ms=qpi_ms, ms=total, tps=1000/total,
+                serial_ms=serial, uncached_fa_ms=total-a["ms"]+fa_worst_ms,
+                ideal_ms=ideal, ideal_tps=1000/ideal, head_block=head_block,
+                first_touch_qpi_ms=sum(r["remote_bytes_node"]*n/link*1e3 for r in components
+                                       if r["key"] in ("attn_core", "indexer_scan", "engram_rows")))
+
+
+def m1_pp(model: Model, preset: str, target: dict, ubatch: int, *, packed_numa=True,
+          r4_numa=False, fa="old", overrides=None) -> dict:
+    """Use #39's component model, with actual M1 kernel rates and Q8 KV."""
+    p = build_profile(model, preset, {}, "q8_0", None)
+    ov = {"q8_0": 4.44 if packed_numa else 4.83,
+          "q4_k": 10.65, "q4_k_unpack": 0.0,
+          "expert_q4_k": 10.65, "expert_q4_k_unpack": 0.0}
+    ov.update(overrides or {})
+    result = prefill_model(model, p, 131072, target, load_prefill(), ubatch, fa, ov)
+    n = target["machine"]["nodes"]
+    link = target["remote"]["bw_all_cores_serving_one_node_gbps"] * 1e9
+    for c in result["components"]:
+        remote = 0.75 if model.key == "glm53" and not r4_numa and c["key"] in ("w_q4_k", "experts") else 0
+        if c["key"] in ("fa", "indexer"):
+            remote = .75  # one logical K row/query; cache residency is unmeasured
+        if c["key"] == "qpi":
+            remote = 1.0
+        c["local_bytes_node"] = c["bytes"]*(1-remote)/n
+        c["remote_bytes_node"] = c["bytes"]*remote/n
+        if remote and c["key"] != "qpi":
+            qpi_ms = 1000*c["remote_bytes_node"]/link
+            if qpi_ms > c["ms"]:
+                c["ms"], c["bound"] = qpi_ms, "QPI"
+    result["ms_per_token"] = sum(c["ms"] for c in result["components"])
+    result["tok_s"] = 1000/result["ms_per_token"]
+    result["prompt_s"] = result["ms_per_token"]*result["n_prompt"]/1000
+    return result
+
+
+def m1_selftest(target: dict) -> list[tuple[str, bool]]:
+    ds, gl = load_model("dsv41", None), load_model("glm53", None)
+    a = m1_tg(ds, "d26", 131072, target)
+    b = m1_tg(gl, "q4k", 131072, target)
+    k = next(r for r in b["components"] if r["key"] == "indexer_scan")
+    expected = gl.kv.index_read_elems(131072)*gl.extra["cfg"]["index_n_heads"] / load_prefill()["indexer"]["mac_per_cycle"] / (32*2.9e9)*1000
+    return [("M1: indexer scores all 32 heads", math.isclose(k["compute_ms"], expected)),
+            ("M1: HT does not double physical cores; h=1 fallback", m1_tg(ds,"d26",131072,target,threads=64)["head_block"] == 1),
+            ("M1: all-local opt-in removes Q4_K remote reads", all(r["remote_bytes_node"] == 0 for r in m1_tg(gl,"q4k",131072,target,r4_numa=True,kv_local=True)["components"])),
+            ("M1: fused MoE reduces barriers", a["barriers"] < 4004-3*40),
+            ("M1: Q8 KV bytes per row", math.isclose(k["logical_bytes"], gl.kv.index_read_elems(131072)*34/32)),
+            ("M1: FA cold repetition >= best", a["uncached_fa_ms"] >= a["ms"]),
+            ("M1: prefill default is old", prefill_model(ds, build_profile(ds,"d26",{},"q8_0",None),8192,target,load_prefill())["fa"] == "old"),
+            ("M1: R4 Q4_K opt-in removes PP remote weight bytes", next(c for c in m1_pp(gl,"q4k",target,512,r4_numa=True)["components"] if c["key"]=="experts")["remote_bytes_node"] == 0),
+            ("M1: R4 Q4_K opt-in cannot worsen PP model", m1_pp(gl,"q4k",target,512,r4_numa=True)["prompt_s"] <= m1_pp(gl,"q4k",target,512)["prompt_s"])]
+
+
 def load_target() -> dict:
     return json.loads(TARGET_JSON.read_text(encoding="utf-8"))
 
@@ -3918,6 +4130,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kv-path", default="sparse", choices=["sparse", "dense"],
                     help="KV read path for the component table (default sparse)")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--m1-budget", action="store_true", help="task 064 current TG/PP budget, post-#42 conditional")
     ap.add_argument("--selftest", action="store_true", help="assert against docs/research/models.md")
     ap.add_argument("--list-models", action="store_true")
     ap.add_argument("--no-v2", action="store_true",
@@ -3978,6 +4191,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.selftest:
         return selftest(args)
+    if args.m1_budget:
+        target = load_target()
+        out = {}
+        for key, preset in (("dsv41", "d26"), ("glm53", "q4k")):
+            model = load_model(key, None)
+            out[key] = {"tg": [m1_tg(model, preset, ctx, target, threads=t)
+                                for ctx in (4096,32768,131072) for t in (32,64)],
+                        "pp": [m1_pp(model,preset,target,u) for u in (512,2048)],
+                        "pre42_tg": m1_tg(model,preset,131072,target,packed_numa=False),
+                        "pre42_pp": m1_pp(model,preset,target,512,packed_numa=False)}
+        print(json.dumps(out, indent=2))
+        return 0
     if args.scenarios:
         target = load_target()
         cspec = load_scenarios()
