@@ -626,8 +626,13 @@ struct ggml_numa_nodes {
     enum ggml_numa_strategy numa_strategy;
     struct ggml_numa_node nodes[GGML_NUMA_MAX_NODES];
     uint32_t n_nodes;
+    // task 056: nodes[n] is sysfs node node_id[n]. Only nodes with CPUs inside the inherited affinity
+    // (numactl -N/-C, taskset, cgroup cpuset) are kept, and their CPU lists are cut to that affinity,
+    // so pinning never leaves it; replicas, expert parts and barrier groups follow n_nodes.
+    uint32_t node_id[GGML_NUMA_MAX_NODES];
+    uint32_t n_nodes_sysfs; // nodes in /sys/devices/system/node before the affinity cut
     uint32_t total_cpus; // hardware threads on system
-    uint32_t current_node; // node on which main process is execting
+    uint32_t current_node; // node on which main process is execting (index into nodes[])
 #if defined(__gnu_linux__)
     cpu_set_t cpuset; // cpuset from numactl
 #else
@@ -876,6 +881,81 @@ static cpu_set_t ggml_get_numa_affinity(void) {
     pthread_getaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
     return cpuset;
 }
+
+// CPU and NUMA node (sysfs id) the calling thread runs on; 0 on success
+static int ggml_numa_getcpu(unsigned * cpu, unsigned * node) {
+#if __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ > 33) || defined(__COSMOPOLITAN__)
+    return getcpu(cpu, node);
+#else
+#   if !defined(SYS_getcpu) && defined(SYS_get_cpu)
+#       define SYS_getcpu SYS_get_cpu // some older glibc versions use this name
+#   endif
+    return syscall(SYS_getcpu, cpu, node, NULL) == 0 ? 0 : -1;
+#endif
+}
+
+// task 056: keep only the CPUs of the inherited affinity and drop nodes left without CPUs (memory-only
+// nodes, nodes outside numactl -N / taskset / a cgroup cpuset). Before this, pinning replaced such a
+// restriction (threads ran on the forbidden nodes; under a cgroup every pin failed with EINVAL) and
+// replicas / expert parts / barrier groups were made for nodes that had no threads.
+static void ggml_numa_cut_to_affinity(void) {
+    struct ggml_numa_nodes * s = &g_state.numa;
+    s->n_nodes_sysfs = s->n_nodes;
+    for (uint32_t n = 0; n < s->n_nodes; ++n) {
+        s->node_id[n] = n;
+    }
+    if (CPU_COUNT(&s->cpuset) == 0) {
+        return; // affinity unknown: keep the sysfs view
+    }
+    uint32_t allowed = 0;
+    for (uint32_t n = 0; n < s->n_nodes; ++n) {
+        for (uint32_t i = 0; i < s->nodes[n].n_cpus; ++i) {
+            allowed += s->nodes[n].cpus[i] < CPU_SETSIZE && CPU_ISSET(s->nodes[n].cpus[i], &s->cpuset);
+        }
+    }
+    if (allowed == 0) {
+        return; // affinity and sysfs disagree completely: keep the sysfs view
+    }
+    char kept[96] = "", cut[96] = "";
+    uint32_t n_keep = 0;
+    uint32_t cur = 0;
+    bool restricted = false;
+    for (uint32_t n = 0; n < s->n_nodes; ++n) {
+        struct ggml_numa_node * node = &s->nodes[n];
+        const uint32_t n_all = node->n_cpus;
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < n_all; ++i) {
+            if (node->cpus[i] < CPU_SETSIZE && CPU_ISSET(node->cpus[i], &s->cpuset)) {
+                node->cpus[k++] = node->cpus[i];
+            }
+        }
+        node->n_cpus = k;
+        if (k < n_all) {
+            restricted = true;
+            snprintf(cut + strlen(cut), sizeof(cut) - strlen(cut), " %u:%u/%u", n, k, n_all);
+        }
+        if (k == 0) {
+            continue;
+        }
+        if (n == s->current_node) {
+            cur = n_keep;
+        }
+        if (n_keep != n) {
+            s->nodes[n_keep] = *node;
+        }
+        s->node_id[n_keep] = n;
+        snprintf(kept + strlen(kept), sizeof(kept) - strlen(kept), "%s%u", n_keep ? "," : "", n);
+        n_keep++;
+    }
+    s->n_nodes      = n_keep;
+    s->current_node = cur;
+    if (restricted) {
+        fprintf(stderr, "NUMA-CHECK WARN affinity: the process may use only part of the machine (cpus allowed/total "
+                "per node:%s); the engine uses node(s) %s (%u of %u) for pinning, replicas, expert parts and barrier "
+                "groups. Expected under numactl/taskset/cgroups; on the full box run without them.\n",
+                cut, kept, n_keep, s->n_nodes_sysfs);
+    }
+}
 #else
 static uint32_t ggml_get_numa_affinity(void) {
     return 0; // no NUMA support
@@ -920,20 +1000,15 @@ static void ggml_numa_init_impl(enum ggml_numa_strategy numa_flag) {
     GGML_PRINT_DEBUG("found %u numa nodes, %u CPUs\n", g_state.numa.n_nodes, g_state.numa.total_cpus);
 
     // figure out which node we're on
-    uint current_cpu;
-    int getcpu_ret = 0;
-#if __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ > 33) || defined(__COSMOPOLITAN__)
-    getcpu_ret = getcpu(&current_cpu, &g_state.numa.current_node);
-#else
-    // old glibc doesn't have a wrapper for this call. Fall back on direct syscall
-#   if !defined(SYS_getcpu) && defined(SYS_get_cpu)
-#       define SYS_getcpu SYS_get_cpu // some older glibc versions use this name
-#   endif
-    getcpu_ret = syscall(SYS_getcpu, &current_cpu, &g_state.numa.current_node);
-#endif
+    unsigned current_cpu;
+    const int getcpu_ret = ggml_numa_getcpu(&current_cpu, &g_state.numa.current_node);
 
     if (g_state.numa.n_nodes < 1 || g_state.numa.total_cpus < 1 || getcpu_ret != 0) {
         g_state.numa.n_nodes = 0;
+        if (numa_flag != GGML_NUMA_STRATEGY_DISABLED) {
+            fprintf(stderr, "NUMA-CHECK WARN init: no usable NUMA topology (%s): no pinning, no per-node placement\n",
+                    getcpu_ret != 0 ? "getcpu failed" : "no /sys/devices/system/node/node*");
+        }
         return;
     }
 
@@ -952,6 +1027,16 @@ static void ggml_numa_init_impl(enum ggml_numa_strategy numa_flag) {
             }
         }
         GGML_PRINT_DEBUG("\n");
+    }
+
+    ggml_numa_cut_to_affinity();
+
+    if (numa_flag != GGML_NUMA_STRATEGY_DISABLED && g_state.numa.n_nodes_sysfs <= 1) {
+        // a 4-socket box showing one node: BIOS memory interleaving ("NUMA" off) or numa=off - every
+        // NUMA feature is a silent no-op then
+        fprintf(stderr, "NUMA-CHECK WARN init: --numa requested but the kernel shows %u NUMA node(s) for %u CPUs: "
+                "no pinning, no per-node placement (multi-socket box? BIOS node interleaving on / numa=off)\n",
+                g_state.numa.n_nodes_sysfs, g_state.numa.total_cpus);
     }
 
     if (ggml_is_numa()) {
@@ -980,6 +1065,10 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 
 bool ggml_is_numa(void) {
     return g_state.numa.n_nodes > 1;
+}
+
+int ggml_cpu_numa_node_id(int k) {
+    return (k >= 0 && (uint32_t) k < g_state.numa.n_nodes) ? (int) g_state.numa.node_id[k] : k;
 }
 
 #if defined(__ARM_ARCH)
@@ -2953,6 +3042,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
 
 // Android's libc implementation "bionic" does not support setting affinity
 #if defined(__gnu_linux__)
+// task 056: pinning self-check. Every thread verifies once per target node (getcpu right after its
+// own pthread_setaffinity_np, which migrates synchronously) that it runs on that node; failures are
+// counted and reported once instead of one line per thread per graph.
+static atomic_int g_numa_pin_ok     = 0;
+static atomic_int g_numa_pin_wrong  = 0;
+static atomic_int g_numa_pin_failed = 0;
+static GGML_THREAD_LOCAL int g_numa_pin_checked = -1; // node index this thread was last verified on
+
 static void set_numa_thread_affinity(int thread_n) {
     if (!ggml_is_numa()) {
         return;
@@ -2980,9 +3077,12 @@ static void set_numa_thread_affinity(int thread_n) {
             break;
         case GGML_NUMA_STRATEGY_NUMACTL:
             // use the cpuset that numactl gave us
-            rv = pthread_setaffinity_np(pthread_self(), setsize, &g_state.numa.cpuset);
-            if (rv) {
-                fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n",strerror(rv));
+            rv = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &g_state.numa.cpuset);
+            if (rv && g_numa_pin_checked != INT_MAX) {
+                g_numa_pin_checked = INT_MAX;
+                if (atomic_fetch_add(&g_numa_pin_failed, 1) == 0) {
+                    fprintf(stderr, "NUMA-CHECK FAIL pin: pthread_setaffinity_np(numactl cpuset) failed: %s (reported once)\n", strerror(rv));
+                }
             }
             return;
         default:
@@ -2998,15 +3098,44 @@ static void set_numa_thread_affinity(int thread_n) {
     }
 
     rv = pthread_setaffinity_np(pthread_self(), setsize, cpus);
-    if (rv) {
-            fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n", strerror(rv));
-    }
-
     CPU_FREE(cpus);
+
+    if (g_numa_pin_checked == node_num) {
+        return; // this thread was already verified on this node (pools re-pin on every graph)
+    }
+    g_numa_pin_checked = node_num;
+    const unsigned want = g_state.numa.node_id[node_num];
+    if (rv) {
+        if (atomic_fetch_add(&g_numa_pin_failed, 1) == 0) {
+            fprintf(stderr, "NUMA-CHECK FAIL pin: pthread_setaffinity_np(thread %d -> node %u, %u cpus) failed: %s; "
+                    "the thread runs unpinned and reads its node's data remotely (first failure, see the summary)\n",
+                    thread_n, want, node->n_cpus, strerror(rv));
+        }
+        return;
+    }
+    unsigned cpu = 0, got = 0;
+    if (ggml_numa_getcpu(&cpu, &got) == 0 && got != want) {
+        if (atomic_fetch_add(&g_numa_pin_wrong, 1) == 0) {
+            fprintf(stderr, "NUMA-CHECK FAIL pin: thread %d pinned to node %u runs on cpu %u of node %u (first mismatch, see the summary)\n",
+                    thread_n, want, cpu, got);
+        }
+        return;
+    }
+    atomic_fetch_add(&g_numa_pin_ok, 1);
 }
 
 static void clear_numa_thread_affinity(void) {
     if (!ggml_is_numa()) {
+        return;
+    }
+
+    // task 056: back to the affinity the process started with (numactl/taskset/cgroup restrictions
+    // included), not to "all CPUs", which used to let the main thread escape such a restriction
+    if (CPU_COUNT(&g_state.numa.cpuset) > 0) {
+        const int rv = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &g_state.numa.cpuset);
+        if (rv) {
+            fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n", strerror(rv));
+        }
         return;
     }
 
@@ -3025,11 +3154,66 @@ static void clear_numa_thread_affinity(void) {
 
     CPU_FREE(cpus);
 }
+
+// task 056: startup self-check summary, printed by the main thread after a graph: once, again when the
+// thread count changes (TG vs PP) and whenever new pin failures appear. One line per topic, prefix
+// "NUMA-CHECK OK|WARN|FAIL" (kit/lib/report.py collects them from the kit's logs).
+static void ggml_numa_selfcheck(const struct ggml_threadpool * tp, int n_threads) {
+    static int printed = 0;
+    static int last_threads = -1;
+    static int last_bad = 0;
+    const enum ggml_numa_strategy st = g_state.numa.numa_strategy;
+    if (st == GGML_NUMA_STRATEGY_DISABLED || g_state.numa.n_nodes == 0) {
+        return;
+    }
+    // placement: returns at once unless weights were bound since the last check
+    ggml_cpu_numa_placement_check();
+
+    // the static state assumes one compute call at a time (one context); a race only repeats or skips a line
+    const int bad = atomic_load(&g_numa_pin_wrong) + atomic_load(&g_numa_pin_failed);
+    if (bad == last_bad && (n_threads == last_threads || printed >= 8)) {
+        return;
+    }
+    printed++;
+    last_threads = n_threads;
+    last_bad     = bad;
+
+    const int n = (int) g_state.numa.n_nodes;
+    char nodes[64] = "";
+    for (int k = 0; k < n; ++k) {
+        snprintf(nodes + strlen(nodes), sizeof(nodes) - strlen(nodes), "%s%u", k ? "," : "", g_state.numa.node_id[k]);
+    }
+    const bool per_node = n > 1 && (st == GGML_NUMA_STRATEGY_DISTRIBUTE || st == GGML_NUMA_STRATEGY_REPLICATE);
+    const bool fake     = st == GGML_NUMA_STRATEGY_REPLICATE && ggml_cpu_numa_repl_is_fake();
+    char split[64] = "";
+    bool uneven = false;
+    if (per_node) {
+        for (int k = 0; k < n; ++k) {
+            const int t = (n_threads - k + n - 1) / n; // threads with ith % n == k
+            snprintf(split + strlen(split), sizeof(split) - strlen(split), "%s%d", k ? "/" : "", t > 0 ? t : 0);
+        }
+        uneven = n_threads % n != 0;
+    }
+    const int hier_groups = tp->barrier_mode == GGML_BARRIER_MODE_HIER ? tp->barrier_hier.n_groups : 0;
+    const bool groups_off = per_node && !fake && hier_groups > 0 && hier_groups != n;
+    const char * level = bad > 0 ? "FAIL" : (uneven || groups_off ? "WARN" : "OK");
+    static const char * names[] = { "disabled", "distribute", "isolate", "numactl", "mirror", "replicate" };
+    const char * name = (int) st >= 0 && (int) st < (int) (sizeof(names) / sizeof(names[0])) ? names[st] : "?";
+    fprintf(stderr, "NUMA-CHECK %s threads: --numa %s, %d thread(s) on node(s) %s of %u%s%s%s; pinned ok %d, wrong node %d, "
+            "pin failed %d; barrier %s%s%s\n",
+            level, name, n_threads, nodes, g_state.numa.n_nodes_sysfs,
+            per_node ? ", per node " : "", split, fake ? " (fake replica nodes: no pinning)" : "",
+            atomic_load(&g_numa_pin_ok), atomic_load(&g_numa_pin_wrong), atomic_load(&g_numa_pin_failed),
+            hier_groups > 0 ? "hier" : "flat",
+            hier_groups > 0 ? (groups_off ? " (groups != nodes: GGML_BARRIER_FAKE_NODES?)" : " (one group per node)") : "",
+            uneven ? "; threads not a multiple of the node count: the node with fewer threads is the critical path" : "");
+}
 #else
 // TODO: Windows etc.
 // (the linux implementation may also work on BSD, someone should test)
 static void set_numa_thread_affinity(int thread_n) { UNUSED(thread_n);  }
 static void clear_numa_thread_affinity(void) {}
+static void ggml_numa_selfcheck(const struct ggml_threadpool * tp, int n_threads) { UNUSED(tp); UNUSED(n_threads); }
 #endif
 
 static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
@@ -4358,6 +4542,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();
+
+    // task 056: NUMA startup self-check (pinning, placement), cheap after the first report
+    ggml_numa_selfcheck(threadpool, n_threads);
 
     enum ggml_status ret = threadpool->ec;
 

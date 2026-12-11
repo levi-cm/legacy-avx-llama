@@ -412,6 +412,21 @@ std::string common_tune_default_profile_path() {
     return tune_find_default_profile();
 }
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
+int32_t common_tune_logical_cpus() {
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0) {
+        return (int32_t) CPU_COUNT(&set);
+    }
+#endif
+    return (int32_t) std::thread::hardware_concurrency();
+}
+
 std::string common_tune_env_profile_path() {
     const char * names[] = { "LLAMA_TUNE_PROFILE", "LLAMA_ARG_TUNE_PROFILE" };
     for (const char * name : names) {
@@ -464,7 +479,7 @@ void common_apply_tune_profile(common_params & params) {
     user.barrier_set     = tune_env_set("GGML_BARRIER");
     user.prefetch_set    = tune_env_set("GGML_MXFP4_SNB_PREFETCH");
     // a profile from another (bigger) box must not ask this host for more threads than it has
-    user.logical_cpus    = (int32_t) std::thread::hardware_concurrency();
+    user.logical_cpus    = common_tune_logical_cpus();
 
     const llama_tune_plan plan = llama_tune_plan_compute(profile, user);
 

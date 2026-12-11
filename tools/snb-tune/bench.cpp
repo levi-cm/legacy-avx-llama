@@ -599,7 +599,14 @@ BenchResults run_benchmarks(const Topology & topo, const BenchParams & params, s
             ++bind_unavailable;
         }
         node_bufs[i] = static_cast<float *>(raw);
+        // task 056: without a binding the first touch places the pages - do it from the node (like the TG
+        // bench), else every "node" buffer lands on the main thread's node and the remote/local matrix
+        // (the NUMA mode decision) measures nothing
+        const bool touch_pinned = rc != 0 && !node.cpus.empty() && platform::pin_current_thread(node.cpus.front());
         touch_buffer(node_bufs[i], buffer_bytes / sizeof(float));
+        if (touch_pinned) {
+            platform::unpin_current_thread();
+        }
     }
     res.mbind = mbind_status(bind_ok, bind_failed, bind_unavailable);
     if (bind_unavailable > 0) {
@@ -723,8 +730,16 @@ BenchResults run_benchmarks(const Topology & topo, const BenchParams & params, s
             LatencyRegion region;
             std::vector<std::string> region_warnings;
             const bool bind = res.mbind == "ok" || res.mbind == "partial";
-            if (!build_latency_region(region, params.latency_region_bytes, params.latency_stride_bytes,
-                                      params.seed + 7919 * j, bind, topo.nodes[j].id, region_warnings)) {
+            // task 056: build (first-touch) the region on its node: measure_latency leaves the main thread
+            // pinned to the previous node, so an unbound region would land there
+            const std::vector<int> home = select_cpus(topo, {topo.nodes[j].id}, 1);
+            const bool home_pinned = !home.empty() && platform::pin_current_thread(home.front());
+            const bool built = build_latency_region(region, params.latency_region_bytes, params.latency_stride_bytes,
+                                                    params.seed + 7919 * j, bind, topo.nodes[j].id, region_warnings);
+            if (home_pinned) {
+                platform::unpin_current_thread();
+            }
+            if (!built) {
                 for (const std::string & w : region_warnings) {
                     warnings.push_back(w);
                 }
@@ -757,6 +772,7 @@ BenchResults run_benchmarks(const Topology & topo, const BenchParams & params, s
             free_bytes(region.base);
             res.latency_done = true;
         }
+        platform::unpin_current_thread(); // measure_latency pins the main thread
         res.latency.permutation_ok = any_perm_ok && res.latency_done;
         res.latency_complete = complete;
         res.thp_granted = any_thp;

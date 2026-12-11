@@ -49,6 +49,9 @@ extern "C" {
     // Exact allocation size of a node part, including page padding (also valid on metadata-only tensors).
     GGML_BACKEND_API size_t ggml_backend_cpu_numa_shard_alloc_size(const struct ggml_tensor * tensor, int node);
     GGML_BACKEND_API bool ggml_backend_cpu_numa_is_fake(void);
+    // task 056: sysfs id of executor node k (replica/part k). Nodes outside the process affinity (numactl,
+    // taskset, cgroup) and CPU-less nodes are not executor nodes, so k == id only on an unrestricted box.
+    GGML_BACKEND_API int  ggml_backend_cpu_numa_node_id(int k);
     // address of a tensor's copy on node `node`, NULL if the tensor is not in a replica buffer (tests/diagnostics)
     GGML_BACKEND_API void *                     ggml_backend_cpu_numa_repl_replica_data(const struct ggml_tensor * tensor, int node);
     // routed experts row-sharded by node (task 032; on by default with REPLICATE, GGML_NUMA_SHARD_EXPERTS=0 turns it off):
