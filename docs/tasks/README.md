@@ -121,7 +121,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 030 | mxfp4-pp-gemm | M3 | (008) | merged #21 |
 | 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | merged #27 |
 | 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | merged #29 |
-| 033 | autotune-apply | M1 | (006, 015, 009) | open |
+| 033 | autotune-apply | M1 | (006, 015, 009) | merged #26 |
 | 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
 | 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | merged #33 |
 | 036 | multi-stream-serving | B | (008, 013) | merged #30 |
