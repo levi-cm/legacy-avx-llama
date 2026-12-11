@@ -11,7 +11,9 @@ add_executable(${TARGET}
     barrier.cpp
     json.cpp
     platform.cpp
-    topology.cpp)
+    tgbench.cpp
+    topology.cpp
+    tuning.cpp)
 
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 

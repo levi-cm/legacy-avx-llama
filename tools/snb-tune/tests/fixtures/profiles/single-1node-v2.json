@@ -1,0 +1,132 @@
+{
+  "schema": 2,
+  "tool_version": "0.2.0",
+  "timestamp": "2026-12-11T01:40:00Z",
+  "mode": "dev",
+  "config": {
+    "max_threads": 2,
+    "max_seconds": 20.0,
+    "buffer_bytes": 4194304,
+    "latency_region_bytes": 2097152,
+    "latency_stride_bytes": 64,
+    "barrier_rounds": 200,
+    "bw_reps_local": 2,
+    "bw_reps_matrix": 1,
+    "seed": 1592525364,
+    "sysfs_root": null,
+    "benchmarks": true
+  },
+  "host": {
+    "hostname": "PCALINA",
+    "os": "windows",
+    "kernel": "Windows 10.0.26300",
+    "cpu_model": "12th Gen Intel(R) Core(TM) i5-12400F",
+    "arch": "x86_64",
+    "logical_cpus": 12,
+    "flags_source": "cpuid",
+    "flags_ok": false,
+    "flags": {
+      "avx": true, "avx2": true, "fma": true, "f16c": true, "avx512f": false,
+      "bmi1": true, "bmi2": true, "lzcnt": true, "ssse3": true, "sse4_2": true, "popcnt": true
+    }
+  },
+  "topology": {
+    "source": "windows-api",
+    "packages": 1,
+    "cores": 6,
+    "threads_per_core": 2,
+    "distance_known": false,
+    "l3_bytes_total": 18874368,
+    "nodes": [
+      { "id": 0, "cpus": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "mem_bytes": null }
+    ],
+    "distance": [[10]],
+    "caches": [
+      { "level": 1, "type": "data", "size_bytes": 49152, "line_bytes": 64, "ways": 12, "shared_cpus": [0, 6] },
+      { "level": 2, "type": "unified", "size_bytes": 1310720, "line_bytes": 64, "ways": 10, "shared_cpus": [0, 6] },
+      { "level": 3, "type": "unified", "size_bytes": 18874368, "line_bytes": 64, "ways": 12, "shared_cpus": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] }
+    ]
+  },
+  "kernel_knobs": {
+    "numa_balancing": null,
+    "thp_enabled": null,
+    "thp_defrag": null,
+    "cpufreq_governor": null,
+    "intel_idle_max_cstate": null,
+    "zone_reclaim_mode": null
+  },
+  "placement": { "mbind": "unavailable", "madvise_hugepage": false, "thp_granted": null },
+  "bw_gbs": {
+    "local": [
+      { "node": 0, "results": [
+        { "threads": 1, "read": 12.1, "nt_store": 9.4, "read_seconds": 0.0007, "store_seconds": 0.0009, "read_bytes": 8388608, "store_bytes": 8388608 },
+        { "threads": 2, "read": 19.6, "nt_store": 14.2, "read_seconds": 0.0009, "store_seconds": 0.0012, "read_bytes": 16777216, "store_bytes": 16777216 }
+      ] }
+    ],
+    "matrix": [[19.6]],
+    "matrix_1t": [[12.1]],
+    "matrix_nt_store": [[14.2]],
+    "matrix_threads": [2]
+  },
+  "latency_ns": [[92.0]],
+  "latency_meta": {
+    "region_bytes": 2097152,
+    "stride_bytes": 64,
+    "hops": 32768,
+    "permutation_ok": true,
+    "thp_granted": [[-1]]
+  },
+  "barrier_ns": {
+    "flat": { "rounds": 200, "points": [
+      { "threads": 2, "nodes": 1, "threads_per_core": 1, "rounds": 200, "ns_per_round": 78.5 }
+    ] },
+    "hier": { "rounds": 200, "points": [
+      { "threads": 2, "nodes": 1, "threads_per_core": 1, "rounds": 200, "ns_per_round": 123.0 }
+    ] },
+    "pernode": { "rounds": 200, "points": [
+      { "node": 0, "threads": 2, "nodes": 1, "threads_per_core": 1, "rounds": 200, "ns_per_round": 78.5 }
+    ] }
+  },
+  "tuning": {
+    "timestamp": "2026-12-11T01:40:10Z",
+    "threads_per_node": 2,
+    "ht_tg": 0,
+    "ht_pp": 0,
+    "numa_mode": null,
+    "barrier": null,
+    "prefetch_bytes": 1024,
+    "tg": {
+      "weights_bytes": 8381952,
+      "k": 4096,
+      "columns": [1, 4],
+      "thread_counts": [2],
+      "kernel_selftest_ok": true,
+      "points": [
+        { "node": 0, "threads": 2, "cores": 2, "ht": false, "columns": 1, "reps": 190, "weights_per_s": 19400000000.0, "gbs": 10.3, "seconds": 0.2, "weights": 3879731200, "bytes": 2060451840 },
+        { "node": 0, "threads": 2, "cores": 2, "ht": false, "columns": 4, "reps": 120, "weights_per_s": 12300000000.0, "gbs": 6.5, "seconds": 0.2, "weights": 2449420800, "bytes": 1301270528 }
+      ],
+      "all_nodes": { "threads": 2, "threads_per_node": 2, "ht": false, "columns": 1, "weights_per_s": 20100000000.0, "gbs": 10.7, "seconds": 0.2, "weights": 4014080000, "bytes": 2131689472 }
+    },
+    "barrier_at": { "threads": 2, "flat_ns": 78.5, "hier_ns": 123.0 },
+    "prefetch": {
+      "swept": true,
+      "best_bytes": 1024,
+      "points": [
+        { "bytes": 0, "weights_per_s": 18100000000.0, "gbs": 9.6 },
+        { "bytes": 512, "weights_per_s": 19200000000.0, "gbs": 10.2 },
+        { "bytes": 1024, "weights_per_s": 20100000000.0, "gbs": 10.7 },
+        { "bytes": 2048, "weights_per_s": 18700000000.0, "gbs": 9.9 }
+      ]
+    },
+    "why": [
+      "TG: 2 thread(s)/node, one thread per core (measured over 2 point(s), 7 MB of synthetic MXFP4 R4 weights per node)",
+      "PP: hyperthreading off for prompt processing (4-column GEMV proxy)",
+      "single NUMA node: nothing NUMA-specific to apply",
+      "barrier: single node, flat 0.08 us / hier 0.12 us -> keep the default",
+      "MXFP4 GEMV prefetch: 1024 B ahead (swept over 4 distance(s))"
+    ]
+  },
+  "selftest": { "read_reduce": "ok", "barrier_rounds": "ok", "tg_kernel": "ok" },
+  "timing": { "total_seconds": 1.2, "budget_seconds": 20.0 },
+  "warnings": ["dev mode: tiny buffers (< L3) and short runs; bandwidth numbers are a sanity check only, never target performance"]
+}
