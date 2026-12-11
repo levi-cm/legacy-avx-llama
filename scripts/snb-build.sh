@@ -11,10 +11,22 @@
 # SNB_SLOT_STALE_MIN minutes (default 60) are treated as stale and removed.
 # SNB_BUILD_PROFILE=ref builds the scalar/SSE2 reference (GGML_AVX=OFF, GGML_SSE42=OFF) for KLD baselines.
 # Extra cmake args: SNB_CMAKE_ARGS="-DFOO=ON ...".
-# Exit codes: 0 ok, 2 configure failed, 3 build failed, 4 no slot within SNB_SLOT_WAIT_MIN.
+# Exit codes: 0 ok, 2 configure failed, 3 build failed, 4 no slot within SNB_SLOT_WAIT_MIN,
+#             5 not enough free disk (C: below SNB_MIN_FREE_GB, default 30; PCAlina once ran to 0 bytes free).
 set -u
+
 ROOT=$(git rev-parse --show-toplevel) || exit 1
 cd "$ROOT" || exit 1
+
+# Disk guard (planning thread, 2026-12-11): refuse to start a build when the drive is nearly full.
+MIN_FREE_GB=${SNB_MIN_FREE_GB:-30}
+# Available is the 3rd field from the end (the filesystem name can contain spaces, e.g. "C:/Program Files/Git")
+free_gb=$(df -Pk "$ROOT" 2>/dev/null | awk 'NR == 2 { printf "%d", $(NF-2) / 1048576 }')
+if [ -n "$free_gb" ] && [ "$free_gb" -lt "$MIN_FREE_GB" ]; then
+  echo "snb-build: only ${free_gb} GB free on the build drive (need ${MIN_FREE_GB} GB; SNB_MIN_FREE_GB overrides)."
+  echo "snb-build: free space first: delete .dev/build-* and tmp/ of finished lane worktrees (scripts/lane-cleanup.sh)."
+  exit 5
+fi
 BUILD_DIR=${1:-.dev/build-snb-msvc}
 shift || true
 TARGETS=${*:-test-backend-ops test-quantize-fns llama-cli llama-bench llama-server}
