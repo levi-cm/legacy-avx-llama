@@ -2,6 +2,7 @@
 
 #include "ggml-cpu.h"
 #include "llama-impl.h"
+#include "llama-memory.h"
 
 #include <cerrno>
 #include <cstring>
@@ -13,6 +14,17 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
+
+// CPU_NUMA_KV reports the size of one replica. Charge x1 KV buffers in full as well.
+inline uint64_t numa_kv_bytes_per_node(const llama_memory_i * memory) {
+    uint64_t bytes = 0;
+    if (memory) {
+        for (const auto & entry : memory->memory_breakdown()) {
+            bytes += entry.second;
+        }
+    }
+    return bytes;
+}
 
 // Single-copy weights and KV/state use interleaved first-touch for ordinary CPU and x1 repack buffers.
 // The existing replica/shard buffers override this task policy with their explicit mbind ranges.

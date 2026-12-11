@@ -173,12 +173,14 @@ const char * llama_numa_load_class_name(llama_numa_load_class cls) {
 llama_numa_load_budget llama_numa_load_check(
         const std::vector<llama_numa_profile_node> & nodes,
         const std::vector<llama_numa_load_item> & items,
-        uint64_t kv_reserve_per_node) {
+        uint64_t kv_reserve_per_node,
+        const std::vector<uint64_t> & target_remaining) {
     llama_numa_load_budget out;
     const size_t n = nodes.size();
-    if (n == 0) {
+    if (n == 0 || (!target_remaining.empty() && target_remaining.size() != n)) {
         return out;
     }
+    out.available.resize(n);
     out.budget.resize(n);
     out.used.resize(n);
     out.by_placement.assign(LLAMA_NUMA_PLACE_COUNT, std::vector<uint64_t>(n));
@@ -189,7 +191,10 @@ llama_numa_load_budget llama_numa_load_check(
         // D20: leave 5% of available memory, and the caller's KV reserve.
         const uint64_t free = nodes[i].mem_bytes;
         const uint64_t margin = free / 20 + (free % 20 != 0);
-        out.budget[i] = free - margin > kv_reserve_per_node ? free - margin - kv_reserve_per_node : 0;
+        // Live free RAM already reflects resident pages. Independently enforce the remaining
+        // capacity of the original target plan (also meaningful with a fixed profile or dry run).
+        out.available[i] = target_remaining.empty() ? free - margin : std::min(free - margin, target_remaining[i]);
+        out.budget[i] = out.available[i] - std::min(out.available[i], kv_reserve_per_node);
     }
     for (const auto & item : items) {
         if (item.node_bytes.size() != n || item.placement < 0 || item.placement >= LLAMA_NUMA_PLACE_COUNT ||
@@ -206,8 +211,7 @@ llama_numa_load_budget llama_numa_load_check(
     }
     out.feasible = true;
     for (size_t i = 0; i < n; ++i) {
-        const uint64_t free = nodes[i].mem_bytes;
-        if (out.used[i] > out.budget[i] || kv_reserve_per_node > free - (free / 20 + (free % 20 != 0))) {
+        if (out.used[i] > out.budget[i] || kv_reserve_per_node > out.available[i]) {
             out.feasible = false;
         }
     }

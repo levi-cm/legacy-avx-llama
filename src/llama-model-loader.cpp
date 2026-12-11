@@ -1226,7 +1226,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 }
 
 // find the first buffer type in the list that can use the tensor
-static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
+static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list, bool interleave_dense) {
     GGML_ASSERT(!buft_list->empty());
     const bool numa = ggml_backend_cpu_numa_repl_n_replicas() > 0;
     const bool override_cap = std::getenv("GGML_NUMA_REPL_MAX_MIB") != nullptr;
@@ -1248,6 +1248,11 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
         }
     }
     for (const auto & cur : *buft_list) {
+        if (interleave_dense && op != GGML_OP_MUL_MAT_ID &&
+                (cur.second == ggml_backend_cpu_numa_repl_buffer_type() ||
+                 cur.second == ggml_backend_cpu_numa_repl_packed_buffer_type())) {
+            continue; // use the first compatible single-copy layout for this operation
+        }
         if (numa && !override_cap && !(op == GGML_OP_MUL_MAT_ID && override_experts)) {
             const bool repl = cur.second == ggml_backend_cpu_numa_repl_buffer_type() ||
                               cur.second == ggml_backend_cpu_numa_repl_packed_buffer_type();
@@ -1492,7 +1497,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 if (std::regex_search(tensor_name, pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
-                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
+                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu, interleave_dense);
                         if (use_mmap) {
                             static std::once_flag once;
                             std::call_once(once, [] {
@@ -1513,7 +1518,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         if (!buft) {
-            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
+            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list, interleave_dense);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
             }
