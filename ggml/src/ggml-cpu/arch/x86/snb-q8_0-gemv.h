@@ -1,10 +1,13 @@
 #pragma once
 
 //
-// SNB (Sandy Bridge) Q8_0 TG path: Q8_0_R4 repacked layout with fp32 block scales and a
-// batch-1..4 GEMV kernel, plus a dequant-to-fp32 fallback for n > 4 columns.
+// SNB (Sandy Bridge) Q8_0 path: Q8_0_R4 repacked layout (byte-neutral, fp16 block scales converted
+// in registers), a batch-1..4 GEMV kernel for token generation, a per-column loop for 5..16
+// columns (speculative-decoding verification batches) and a 4-column GEMM for n > 16 (PP).
 //
-// Design note: docs/research/kernel-q8_0-tg.md.  Task: docs/tasks/020-q8_0-tg-kernel.md.
+// Design notes: docs/research/kernel-q8_0-tg.md (layout + GEMV, task 020) and
+// docs/research/kernel-q8_0-pp-gemm.md (PP GEMM, task 043).  Tasks:
+// docs/tasks/020-q8_0-tg-kernel.md, docs/tasks/043-q8_0-pp-gemm.md.
 //
 // This header is self-contained (only <immintrin.h> + the repo's SNB fp16 converter) so that
 // tests/test-q8-0-tg-snb.cpp compiles *the same* kernels the backend runs; the backend glue
@@ -64,6 +67,7 @@
 #include <immintrin.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "simd-fp16-snb.h"   // ggml_snb_f16_to_f32_x4: the repo's bit-exact SNB fp16->fp32
@@ -319,6 +323,246 @@ static inline void snb_q8_0_gemm_q8(int64_t k, int64_t nrows, int64_t ncols,
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// n > GGML_CPU_BATCH_INVARIANT_N (PP): 4-column GEMM on the same Q8_0_R4 weights and Q8_0_A4
+// activations. Task docs/tasks/043-q8_0-pp-gemm.md, numbers docs/research/kernel-q8_0-pp-gemm.md.
+//
+// Why a GEMM instead of more columns in the loop above: one weight block (128 B of quants) is
+// decoded once per row group and then reused by SNB_Q8_0_GEMM_COLS columns, so the weight loads and
+// `pabsb` (the |w| operand pmaddubsw needs) are paid once per 4 columns instead of once per column,
+// and four columns share two 256-bit fp32 accumulators (lanes 0-3 = column 2cp, lanes 4-7 = column
+// 2cp+1), which is what keeps the float epilogue at half a p0 uop per column. Every (row, column)
+// dot is still accumulated over the k blocks in ascending order with one multiply per block, so the
+// result is **bit-identical to the GEMV** - PP and decode differ in speed only, and dispatch at
+// GGML_CPU_BATCH_INVARIANT_N stays a pure speed decision (tests/test-q8-0-tg-snb.cpp checks it).
+//
+// p0 budget per 128 weights x column (pmaddubsw/pmaddwd/vmulps are p0-only and SNB issues 1 uop on
+// p0 per cycle, so p0 is the number that matters):
+//
+//   8 pmaddubsw   16 u8*s8 MAC each = 128 MAC                             8
+//   8 pmaddwd     widen int16 -> int32, one lane per row                  8
+//   1 vmulps      dx*dy of the block        (1 per 2 columns, 256-bit)  0.5
+//   1 vmulps      int32 sum * (dx*dy)       (1 per 2 columns, 256-bit)  0.5
+//                                                                     -----
+//                                                                      17.0
+//
+// 128 MAC / 17 p0 cycles = 7.5 MAC/cycle; uiCA 6ebeeab -arch SNB measures 68.50 cycles per
+// 512 MAC (4 columns x 128) = 17.13 per 128 MAC, against 26.57 for the per-column loop this
+// replaces (4.82 MAC/cycle, docs/tasks/020) and 31.00 for llamafile's tinyBLAS Q8_0 GEMM in the
+// same build (4.13 MAC/cycle) - 1.55x and 1.81x. p0 is what binds:
+// the loop's p15 ports carry 18 uops (8 pabsb + 8 psignb + 7 paddd, 9 cycles), p1 carries 1 and the
+// body is 48 instructions per 128 MAC, all under 17 cycles. The int8 MACs alone are 16 p0 uops
+// (8.0 MAC/cycle); the exact per-block fp32 weight scale is the last 1 p0. Going past 8.0 needs
+// either int16 chaining of two pmaddubsw (impossible: Q8_0 blocks always contain a 127, and
+// 4*127*127 overflows int16, so the block dot would stop being exact) or chaining at 6 bits
+// (lossy activation quantizer), or the fp32 weight scale moved into the layout (bytes rule 6a).
+// Dropping the chunks that follow the pmaddwd box onto p15 instead (pmovsxwd + paddd) was written
+// and measured: 85.5 cycles per 512 MAC, i.e. worse - SNB's 16 B/cycle predecoder and p15 saturate
+// before p0 falls below 16, the same conclusion as docs/research/kernel-mxfp4-pp.md section 2.1.
+//
+// Cache blocking: a row tile of ~128 KB of weights stays in L2 while the 4-column chunks pass over
+// it, so the weights are read from DRAM once and the activation slice is re-read once per row tile
+// (the same structure as the MXFP4 PP GEMM, task 030 section 3). The per-block scales are converted
+// once per row tile into a per-thread scratch instead of once per (block, column chunk).
+// ---------------------------------------------------------------------------------------------
+
+// columns per GEMM pass (two 256-bit fp32 accumulators; 8 weight + 4 int32 live registers)
+#define SNB_Q8_0_GEMM_COLS       4
+// weight bytes of one row tile that should stay in L2 while the column chunks pass over it
+#define SNB_Q8_0_GEMM_TILE_BYTES (128 * 1024)
+// cap of the per-thread row-tile scale scratch
+#define SNB_Q8_0_GEMM_SCALE_CAP  (32 * 1024)
+
+#if defined(__GNUC__) || defined(__clang__)
+#define SNB_Q8_0_GEMM_UNROLL _Pragma("GCC unroll 8")   // gcc -O2 does not unroll the 8 chunks by itself
+#else
+#define SNB_Q8_0_GEMM_UNROLL
+#endif
+
+// The row-group kernel is kept out of line on purpose: inlined into the row-tile/column driver the
+// compiler adds the driver's loop bookkeeping (~10 instructions, longer encodings) to the body and
+// SNB's 16 B/cycle predecoder then ties with p0 (72.75 instead of 68.50 cycles per 512 MAC by uiCA).
+// One call per (row group, 4 columns) over nb blocks costs nothing.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SNB_Q8_0_GEMM_NOINLINE __declspec(noinline)
+#else
+#define SNB_Q8_0_GEMM_NOINLINE __attribute__((__noinline__))
+#endif
+
+// First column count that takes the PP GEMM. Everything below stays on the per-column path so that
+// a speculative-decoding verification batch (n <= GGML_CPU_BATCH_INVARIANT_N, task 031/#27) is
+// bit-identical to n = 1 decode; snb-q8_0.cpp static_asserts the two agree.
+#define SNB_Q8_0_PP_GEMM_MIN_COLS 17
+
+// A/B switch for the target: GGML_CPU_SNB_Q8_0_GEMM=0 keeps PP on the per-column path.
+static inline bool snb_q8_0_gemm_enabled(void) {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_CPU_SNB_Q8_0_GEMM");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// row groups per tile: bounded by the L2 weight budget and by the scale scratch, and always a
+// multiple of SNB_Q8_0_ROWS so that every tile starts on a row-group boundary (a tile that started
+// mid-group would read the weights with the wrong group index)
+static inline int64_t snb_q8_0_gemm_tile_groups(int64_t k) {
+    int64_t tg = (int64_t) (SNB_Q8_0_GEMM_TILE_BYTES / snb_q8_0_group_bytes(k));
+    const int64_t scale_per_group = snb_q8_0_nblocks(k) * 8 * (int64_t) sizeof(float);
+    const int64_t scale_limit     = (int64_t) (SNB_Q8_0_GEMM_SCALE_CAP / (size_t) scale_per_group);
+    if (tg > scale_limit) {
+        tg = scale_limit;
+    }
+    tg &= ~(int64_t) (SNB_Q8_0_ROWS - 1);
+    if (tg < SNB_Q8_0_ROWS) {
+        tg = SNB_Q8_0_ROWS;
+    }
+    if (tg > 64) {
+        tg = 64;
+    }
+    return tg;
+}
+
+// per-thread scratch: one [dx4|dx4] fp32 vector per block per row group of a tile
+static inline size_t snb_q8_0_gemm_scale_bytes(int64_t k) {
+    return (size_t) snb_q8_0_gemm_tile_groups(k) * (size_t) snb_q8_0_nblocks(k) * 8 * sizeof(float);
+}
+
+// per-thread work buffer: the Q8_0 quantizer scratch, plus the PP GEMM's scale scratch when the
+// GEMM is going to run (snb_q8_0_gemm_r4 walks a row tile at a time)
+static inline size_t snb_q8_0_thread_scratch_bytes(int64_t k, int64_t ncols) {
+    return snb_q8_0_act_scratch_bytes(k) +
+           (ncols >= SNB_Q8_0_PP_GEMM_MIN_COLS ? snb_q8_0_gemm_scale_bytes(k) : (size_t) 0);
+}
+
+// One row tile of per-row block deltas: fp16 -> fp32 with the same converter the GEMV and the plain
+// vec_dot use (exact, byte-neutral - the weight layout does not change, no fp16 in the inner loop),
+// stored as [dx0..dx3 | dx0..dx3] so the inner loop loads one 32-byte scale vector per block.
+static inline void snb_q8_0_gemm_scale_tile(int64_t k, const uint8_t * w, int64_t g0, int64_t g1,
+                                            size_t gstride, float * dst) {
+    const int64_t nb = snb_q8_0_nblocks(k);
+    for (int64_t g = g0; g < g1; ++g) {
+        const uint8_t * gs = w + (size_t) (g / SNB_Q8_0_ROWS) * gstride +
+                                 (size_t) nb * SNB_Q8_0_QRUN;
+        for (int64_t b = 0; b < nb; ++b) {
+            const __m128 d4 = ggml_snb_f16_to_f32_x4(gs + 8 * b);
+            _mm_storeu_ps(dst + (size_t) b * 8,     d4);
+            _mm_storeu_ps(dst + (size_t) b * 8 + 4, d4);
+        }
+        dst += (size_t) nb * 8;
+    }
+}
+
+// One row group (4 rows) x 2*NCP columns. `gq` is the group's packed weights, `dsx` its converted
+// block scales (nb * 8 floats), act[] the Q8_0_A4 columns, dst[] the output row windows (already
+// offset by g). Writes 4 floats per column (a partial last group writes nrows - g).
+template <int NCP>
+static SNB_Q8_0_GEMM_NOINLINE void snb_q8_0_gemm_r4_group(int64_t k, int64_t nrows, const uint8_t * gq,
+                                          const float * dsx, const uint8_t * const * act,
+                                          float * const * dst, int64_t g) {
+    const int64_t nb      = snb_q8_0_nblocks(k);
+    const __m128i ones    = _mm_set1_epi16(1);
+    const size_t  qoff    = (size_t) nb * SNB_Q8_0_QRUN;
+    const size_t  nc      = (size_t) 2 * NCP;
+
+    const uint8_t * yp[2 * NCP];
+    const float *   ydp[2 * NCP];
+    for (size_t c = 0; c < nc; ++c) {
+        yp[c]  = act[c];
+        ydp[c] = (const float *) (act[c] + qoff);
+    }
+
+    __m256 acc[NCP];
+    for (int cp = 0; cp < NCP; ++cp) {
+        acc[cp] = _mm256_setzero_ps();
+    }
+
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t * xb = gq + (size_t) b * SNB_Q8_0_QRUN;
+        const __m256    dx = _mm256_loadu_ps(dsx + (size_t) b * 8);   // [dx4 | dx4]
+
+        __m128i isum[2 * NCP];
+        for (size_t c = 0; c < nc; ++c) {
+            isum[c] = _mm_setzero_si128();
+        }
+
+        _mm_prefetch((const char *) (xb + 2048), _MM_HINT_T0);
+
+        SNB_Q8_0_GEMM_UNROLL
+        for (int j = 0; j < 8; ++j) {
+            const __m128i wj = _mm_loadu_si128((const __m128i *) (xb + 16 * j));
+            const __m128i aw = _mm_abs_epi8(wj);   // unsigned operand, reused by all columns
+            for (size_t c = 0; c < nc; ++c) {
+                const __m128i y = _mm_loadu_si128((const __m128i *) (yp[c] + (size_t) b * SNB_Q8_0_QRUN + 16 * j));
+                // |w| * (sign(w) * y): int8 x int8 -> 8 int16 pair sums -> 4 int32, one per row
+                isum[c] = _mm_add_epi32(isum[c], _mm_madd_epi16(
+                            _mm_maddubs_epi16(aw, _mm_sign_epi8(y, wj)), ones));
+            }
+        }
+
+        // lanes 0-3 = column 2cp, lanes 4-7 = column 2cp+1: one vmulps pair for two columns
+        for (int cp = 0; cp < NCP; ++cp) {
+            const __m256 fi = _mm256_cvtepi32_ps(_mm256_insertf128_si256(
+                                _mm256_castsi128_si256(isum[2 * cp + 0]), isum[2 * cp + 1], 1));
+            const __m256 dy = _mm256_insertf128_ps(_mm256_broadcast_ss(ydp[2 * cp + 0] + b),
+                                                   _mm_broadcast_ss(ydp[2 * cp + 1] + b), 1);
+            acc[cp] = _mm256_add_ps(acc[cp], _mm256_mul_ps(fi, _mm256_mul_ps(dx, dy)));
+        }
+    }
+
+    const int64_t nr = (nrows - g < SNB_Q8_0_ROWS) ? (nrows - g) : SNB_Q8_0_ROWS;
+    for (int cp = 0; cp < NCP; ++cp) {
+        for (int h = 0; h < 2; ++h) {
+            float * o = dst[2 * cp + h];
+            if (nr == SNB_Q8_0_ROWS) {
+                _mm_storeu_ps(o, h ? _mm256_extractf128_ps(acc[cp], 1) : _mm256_castps256_ps128(acc[cp]));
+            } else {
+                float t[SNB_Q8_0_ROWS];
+                _mm_storeu_ps(t, h ? _mm256_extractf128_ps(acc[cp], 1) : _mm256_castps256_ps128(acc[cp]));
+                for (int64_t i = 0; i < nr; ++i) {
+                    o[i] = t[i];
+                }
+            }
+        }
+    }
+}
+
+// PP GEMM entry point for rows [g0, g1) (multiples of 4, g1 may run past nrows by the padding of
+// the last group) and all `ncols` columns: 4 columns per pass for the bulk, the per-column path for
+// the ncols % 4 tail (same int8 arithmetic, so the tail is bit-identical to the GEMV as well).
+static inline void snb_q8_0_gemm_r4(int64_t k, int64_t nrows, int64_t ncols,
+                                    const uint8_t * w, const uint8_t * act, size_t act_col,
+                                    float * dst, size_t dst_col, int64_t g0, int64_t g1,
+                                    float * scale_scratch) {
+    const size_t   gstride = snb_q8_0_group_bytes(k);
+    const int64_t  nb      = snb_q8_0_nblocks(k);
+    const int64_t  tg      = snb_q8_0_gemm_tile_groups(k);
+    const int64_t  cgemm   = ncols & ~(int64_t) (SNB_Q8_0_GEMM_COLS - 1);
+
+    for (int64_t gt = g0; gt < g1; gt += tg) {
+        const int64_t ge = (gt + tg < g1) ? gt + tg : g1;
+        snb_q8_0_gemm_scale_tile(k, w, gt, ge, gstride, scale_scratch);
+        for (int64_t c = 0; c < cgemm; c += SNB_Q8_0_GEMM_COLS) {
+            for (int64_t g = gt; g < ge; g += SNB_Q8_0_ROWS) {
+                const uint8_t * gq = w + (size_t) (g / SNB_Q8_0_ROWS) * gstride;
+                const float *   dsx = scale_scratch + (size_t) (g - gt) * (size_t) nb * 8;
+                const uint8_t * a[4];
+                float *         o[4];
+                for (int i = 0; i < 4; ++i) {
+                    a[i] = act + (size_t) (c + i) * act_col;
+                    o[i] = dst + (size_t) (c + i) * dst_col + g;
+                }
+                snb_q8_0_gemm_r4_group<SNB_Q8_0_GEMM_COLS / 2>(k, nrows, gq, dsx, a, o, g);
+            }
+        }
+    }
+
+    for (int64_t c = cgemm; c < ncols; ++c) {
+        snb_q8_0_gemm_q8(k, nrows, 1, w, act + (size_t) c * act_col, act_col,
+                         dst + (size_t) c * dst_col, dst_col, g0, g1);
     }
 }
 
