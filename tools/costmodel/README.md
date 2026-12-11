@@ -127,6 +127,8 @@ fallback; GLM-5.3 `positions = min(2048, ctx)` / `ctx`.
 | `replicate` | `Bt/4` (full copy per node, everything row-split, all reads local) | `(Bt/4) / 30 GB/s` + QPI + barrier | 2 / layer |
 | `shard` | `(dense+KV)/4 + E[max experts on a node] x expert bytes` | `per-node / 30 GB/s` + QPI + barrier | 3 / layer |
 | `naive` | `Bt/4` issued, `1/4` local, `3/4` remote | `max(local/120 GB/s, per-source remote/12.5 GB/s)` | 2 / layer |
+| `repl_dense` (#18) | dense + KV `/4` local, experts x1 interleaved (`3/4` remote) | `max(node DRAM, per-source remote/12.5 GB/s)`; no-overlap bound in the detail | 2 / layer |
+| `expert_rows` (task 032) | `Bt/4`, all local (dense replicated, experts x1 row-sharded by node) | `(Bt/4) / 30 GB/s` + QPI (per-node share of the SwiGLU exchange) + barrier | 2 / layer |
 
 * `E[max]` is the **exact** expectation of the largest bin when `top-k` distinct experts are drawn
   uniformly into 4 nodes from a balanced placement (DSV4.1 `k=6` -> 2.807, GLM-5.3 `k=8` -> 3.512).
@@ -149,6 +151,27 @@ Weights are amortized over the batch, KV is not.
 **KV** storage per token is the *cached* form: DSV4.1 keeps only 4 source layers' worth
 (`2.5` latents x 512 dims + `2.5 x 128` index K), GLM-5.3 one 576-d latent per layer (78) plus
 21 x 128 index K. Bytes read per token = `layers x positions x latent dims x bits/8`.
+
+**`expert_rows` (task 032).** Node k holds rows R_k of every routed expert and its threads compute
+exactly those rows, so the per-node bytes equal `replicate`'s at x1 expert RAM. Cross-socket bytes =
+`replicate`'s activation broadcasts + the SwiGLU vector `down` reads on every node:
+`act = MoE layers x top-k x moe_inter x 4 B` (`swiglu_act_bytes`; DSV4.1 2.21 MB, GLM-5.3 4.92 MB per token),
+`(N-1)/N` of it remote per node -> `act x (N-1)` bytes in total. The nodes fetch their share in parallel over
+their own links, so the QPI *time* is the per-node share (`act x (N-1)/N / 4.4 GB/s`); the detail line prints
+the serialized bound too (DSV4.1 9.14 vs 9.24 t/s). In v2 (sections 6 and the scenario grid) the same
+placement is the `rows` routing at `r = 1`: `E[max] = top-k / N` exactly, RAM = r=1, no expert all-reduce.
+
+| model / profile, ctx 128K | `naive` | `repl_dense` (#18, overlap ... no-overlap) | **`expert_rows`** | `replicate` (x4, does not fit) |
+|---|---:|---:|---:|---:|
+| DSV4.1 `d26` TG t/s (memory + 2 syncs/layer) | 5.19 | 9.33 ... 6.82 | **9.24** | 9.27 |
+| DSV4.1 `d26` cross-socket bytes/token | 9.63 GB | 3.38 GB | **9.9 MB** | 3.3 MB |
+| GLM-5.3 `q4k` TG t/s | 2.83 | 5.10 ... 3.25 | **5.03** | 5.05 |
+| GLM-5.3 `q4k` cross-socket bytes/token | 17.65 GB | 9.56 GB | **22.4 MB** | 7.7 MB |
+
+With the v2 sync term (hierarchical barrier, fp32 scales; scenario grid below): DSV4.1 `rows` **8.84 t/s**
+vs x2 `least-loaded` 7.80 t/s; GLM-5.3 **4.88** vs 4.16 t/s. `repl_dense` relies on the remote expert reads
+overlapping with local DRAM time; `expert_rows` removes those 3.4 / 9.6 GB/token of remote reads, so its
+number does not depend on that assumption.
 
 ## v2 (task 021): expert replication, sync term, per-type compute
 
@@ -291,14 +314,16 @@ row whose RAM fits (ties -> fewer replicas, then fp32 scales, then the hierarchi
 |---:|---|---:|---:|:--:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 1 | owner | 2.81 | 133 GB | yes | 4.19 GB | 7.08 | 6.29 | 6.29 | 6.84 | 6.84 | 11 % | memory |
 | 1 | least-loaded | 2.81 | 133 GB | yes | 4.19 GB | 7.08 | 6.29 | 6.29 | 6.84 | 6.84 | 11 % | memory |
+| 1* | rows | 1.50 | 133 GB | yes | 3.21 GB | 9.26 | 7.94 | 7.94 | 8.85 | 8.85 | 14 % | memory |
 | 2 | owner | 2.81 | 205 GB | yes | 4.19 GB | 7.08 | 6.29 | 6.29 | 6.84 | 6.84 | 11 % | memory |
-| 2* | least-loaded | 2.09 | 205 GB | yes | 3.65 GB | 8.12 | 7.09 | 7.09 | 7.81 | 7.81 | 13 % | memory |
+| 2 | least-loaded | 2.09 | 205 GB | yes | 3.65 GB | 8.12 | 7.09 | 7.09 | 7.81 | 7.81 | 13 % | memory |
 | 4 | owner | 2.81 | 349 GB | NO | 4.19 GB | 7.08 | 6.29 | 6.29 | 6.84 | 6.84 | 11 % | memory |
 | 4 | least-loaded | 1.50 | 349 GB | NO | 3.21 GB | 9.22 | 7.91 | 7.91 | 8.82 | 8.82 | 14 % | memory |
+
 - compute ceiling (32 cores, 2.9 GHz): 39.6 t/s with fp16-scale LUTs, 55.9 t/s after the D4 repack with fp32 scales. The scales axis moves compute only, so the lut/fp32 columns differ only when compute binds.
 - Engram table 203 GB stored once (sharded 51 GB/node); a x4 copy would not fit
 - NO = RAM/node exceeds 243 GB (1 TB x 95 % / 4, D20)
-- **RECOMMENDED**: experts x2, least-loaded, hier barrier, fp32 scales -> **7.81 TG t/s**, 128.1 ms/token, 205 GB RAM/node, bound memory
+- **RECOMMENDED**: experts x1, row-sharded by node, hier barrier, fp32 scales -> **8.85 TG t/s**, 113.0 ms/token, 133 GB RAM/node, bound memory
 
 ### dsv41 - profile `d26` - ctx 131,072
 
@@ -306,14 +331,16 @@ row whose RAM fits (ties -> fewer replicas, then fp32 scales, then the hierarchi
 |---:|---|---:|---:|:--:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 1 | owner | 2.81 | 133 GB | yes | 4.19 GB | 7.08 | 6.28 | 6.28 | 6.84 | 6.84 | 11 % | memory |
 | 1 | least-loaded | 2.81 | 133 GB | yes | 4.19 GB | 7.08 | 6.28 | 6.28 | 6.84 | 6.84 | 11 % | memory |
+| 1* | rows | 1.50 | 133 GB | yes | 3.21 GB | 9.24 | 7.93 | 7.93 | 8.84 | 8.84 | 14 % | memory |
 | 2 | owner | 2.81 | 205 GB | yes | 4.19 GB | 7.08 | 6.28 | 6.28 | 6.84 | 6.84 | 11 % | memory |
-| 2* | least-loaded | 2.09 | 205 GB | yes | 3.65 GB | 8.11 | 7.08 | 7.08 | 7.80 | 7.80 | 13 % | memory |
+| 2 | least-loaded | 2.09 | 205 GB | yes | 3.65 GB | 8.11 | 7.08 | 7.08 | 7.80 | 7.80 | 13 % | memory |
 | 4 | owner | 2.81 | 349 GB | NO | 4.19 GB | 7.08 | 6.28 | 6.28 | 6.84 | 6.84 | 11 % | memory |
 | 4 | least-loaded | 1.50 | 349 GB | NO | 3.21 GB | 9.21 | 7.91 | 7.91 | 8.81 | 8.81 | 14 % | memory |
+
 - compute ceiling (32 cores, 2.9 GHz): 39.5 t/s with fp16-scale LUTs, 55.8 t/s after the D4 repack with fp32 scales. The scales axis moves compute only, so the lut/fp32 columns differ only when compute binds.
 - Engram table 203 GB stored once (sharded 51 GB/node); a x4 copy would not fit
 - NO = RAM/node exceeds 243 GB (1 TB x 95 % / 4, D20)
-- **RECOMMENDED**: experts x2, least-loaded, hier barrier, fp32 scales -> **7.80 TG t/s**, 128.2 ms/token, 205 GB RAM/node, bound memory
+- **RECOMMENDED**: experts x1, row-sharded by node, hier barrier, fp32 scales -> **8.84 TG t/s**, 113.2 ms/token, 133 GB RAM/node, bound memory
 
 ### glm53 - profile `q4k` - ctx 8,192
 
@@ -321,13 +348,15 @@ row whose RAM fits (ties -> fewer replicas, then fp32 scales, then the hierarchi
 |---:|---|---:|---:|:--:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 1 | owner | 3.51 | 114 GB | yes | 8.21 GB | 3.61 | 3.33 | 3.33 | 3.53 | 3.53 | 8 % | memory |
 | 1 | least-loaded | 3.51 | 114 GB | yes | 8.21 GB | 3.61 | 3.33 | 3.33 | 3.53 | 3.53 | 8 % | memory |
+| 1* | rows | 2.00 | 114 GB | yes | 5.80 GB | 5.10 | 4.57 | 4.57 | 4.94 | 4.94 | 10 % | memory |
 | 2 | owner | 3.51 | 216 GB | yes | 8.21 GB | 3.61 | 3.33 | 3.33 | 3.53 | 3.53 | 8 % | memory |
-| 2* | least-loaded | 2.65 | 216 GB | yes | 6.83 GB | 4.33 | 3.94 | 3.94 | 4.21 | 4.21 | 9 % | memory |
+| 2 | least-loaded | 2.65 | 216 GB | yes | 6.83 GB | 4.33 | 3.94 | 3.94 | 4.21 | 4.21 | 9 % | memory |
 | 4 | owner | 3.51 | 420 GB | NO | 8.21 GB | 3.61 | 3.33 | 3.33 | 3.53 | 3.53 | 8 % | memory |
 | 4 | least-loaded | 2.00 | 420 GB | NO | 5.80 GB | 5.08 | 4.55 | 4.55 | 4.92 | 4.92 | 10 % | memory |
+
 - compute ceiling (32 cores, 2.9 GHz): 11.2 t/s with fp16-scale LUTs, 15.9 t/s after the D4 repack with fp32 scales. The scales axis moves compute only, so the lut/fp32 columns differ only when compute binds.
 - NO = RAM/node exceeds 243 GB (1 TB x 95 % / 4, D20)
-- **RECOMMENDED**: experts x2, least-loaded, hier barrier, fp32 scales -> **4.21 TG t/s**, 237.5 ms/token, 216 GB RAM/node, bound memory
+- **RECOMMENDED**: experts x1, row-sharded by node, hier barrier, fp32 scales -> **4.94 TG t/s**, 202.3 ms/token, 114 GB RAM/node, bound memory
 
 ### glm53 - profile `q4k` - ctx 131,072
 
@@ -335,30 +364,37 @@ row whose RAM fits (ties -> fewer replicas, then fp32 scales, then the hierarchi
 |---:|---|---:|---:|:--:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 1 | owner | 3.51 | 116 GB | yes | 8.29 GB | 3.57 | 3.30 | 3.30 | 3.49 | 3.49 | 8 % | memory |
 | 1 | least-loaded | 3.51 | 116 GB | yes | 8.29 GB | 3.57 | 3.30 | 3.30 | 3.49 | 3.49 | 8 % | memory |
+| 1* | rows | 2.00 | 116 GB | yes | 5.88 GB | 5.03 | 4.51 | 4.51 | 4.88 | 4.88 | 10 % | memory |
 | 2 | owner | 3.51 | 218 GB | yes | 8.29 GB | 3.57 | 3.30 | 3.30 | 3.49 | 3.49 | 8 % | memory |
-| 2* | least-loaded | 2.65 | 218 GB | yes | 6.91 GB | 4.28 | 3.89 | 3.89 | 4.16 | 4.16 | 9 % | memory |
+| 2 | least-loaded | 2.65 | 218 GB | yes | 6.91 GB | 4.28 | 3.89 | 3.89 | 4.16 | 4.16 | 9 % | memory |
 | 4 | owner | 3.51 | 421 GB | NO | 8.29 GB | 3.57 | 3.30 | 3.30 | 3.49 | 3.49 | 8 % | memory |
 | 4 | least-loaded | 2.00 | 421 GB | NO | 5.88 GB | 5.01 | 4.49 | 4.49 | 4.86 | 4.86 | 10 % | memory |
+
 - compute ceiling (32 cores, 2.9 GHz): 11.2 t/s with fp16-scale LUTs, 15.8 t/s after the D4 repack with fp32 scales. The scales axis moves compute only, so the lut/fp32 columns differ only when compute binds.
 - NO = RAM/node exceeds 243 GB (1 TB x 95 % / 4, D20)
-- **RECOMMENDED**: experts x2, least-loaded, hier barrier, fp32 scales -> **4.16 TG t/s**, 240.3 ms/token, 218 GB RAM/node, bound memory
+- **RECOMMENDED**: experts x1, row-sharded by node, hier barrier, fp32 scales -> **4.88 TG t/s**, 205.1 ms/token, 116 GB RAM/node, bound memory
 
-**Target configuration for the plan: dense replicated x4 + routed experts x2 + `least-loaded`
-routing + hierarchical barrier + fp32 scales after the D4 repack.**
+**Target configuration for the plan (task 032, M2 decision PLAN §2.1): dense replicated x4 + routed experts
+x1 row-sharded by node (`rows`) + hierarchical barrier + fp32 scales after the D4 repack.** Task 021's
+recommendation (experts x2 + `least-loaded`) stays the fallback; `rows` replaces it because it reaches the
+x4 bytes/node at x1 RAM.
 
-* DSV4.1 `d26`: **7.80 t/s** at ctx 128K (7.81 at 8K), 128.2 ms/token, 205 GB RAM/node
-  (dense 8.3 + experts 144.3 + Engram table 50.7 + KV), 3.65 GB read per node per token.
-* GLM-5.3 `q4k`: **4.16 t/s** at ctx 128K (4.21 at 8K), 240.3 ms/token, 218 GB RAM/node.
-* Why not `r=4` (which the model likes better: 8.81 / 4.86 t/s): it needs 349 / 421 GB per node and
-  does not fit. Why not `r=1`: 2.81 of 6 active experts land on the unlucky node (GLM: 3.51 of 8),
-  which costs 15 % (GLM 25 %) of the token. Why `least-loaded` and not more copies: with `owner`
-  routing, `r=2` and `r=4` are *identical* to `r=1` - replication only pays once the routing uses it.
-* The barrier is the second lever: at `r=2` the flat mainline barrier eats 13 % (GLM 9 %) of the
-  token, the hierarchical one 4 % (2 %). The aggregation is additive because a barrier serializes.
-* The fp16-LUT -> fp32-scale axis does not move TG at either profile (compute ceiling 39.5 -> 55.8
-  t/s vs a 7.8 t/s memory bound); it is in the grid because it changes the *bound* at long context
-  and for fp8/FP16 profiles (see "Compute per type" above). The plan should still do the D4 repack:
-  it is what buys the headroom that speculative decoding and PP need.
+* DSV4.1 `d26`: **8.84 t/s** at ctx 128K (8.85 at 8K), 113.2 ms/token, 133 GB RAM/node, 3.21 GB read per node
+  per token - vs **7.80 t/s** / 205 GB for x2 `least-loaded` (+13 %, -72 GB/node).
+* GLM-5.3 `q4k`: **4.88 t/s** at ctx 128K (4.94 at 8K), 116 GB RAM/node - vs **4.16 t/s** / 218 GB for x2
+  `least-loaded` (+17 %).
+* Why `rows` beats every whole-expert placement: node k holds rows R_k of *every* expert and computes them, so
+  each node reads exactly `experts/N` of every active expert from local DRAM - `E[max] = top-k/N` by
+  construction (1.50 of 6, 2.00 of 8), the same bytes/node as x4 `least-loaded` (which does not fit). The
+  price is a small cross-node term: `down` (split by its output rows) reads the whole SwiGLU vector
+  (`top-k x moe_inter x 4 B` per MoE layer = 2.21 MB/token DSV4.1, 4.92 MB/token GLM-5.3), (N-1)/N of it
+  remote, after the barrier that already separates the two MUL_MAT_IDs; the expert all-reduce of the
+  whole-expert placements disappears (each node's output rows are complete).
+* x2 `least-loaded` still needs no kernel split and keeps working with `--numa replicate
+  GGML_NUMA_SHARD_EXPERTS=0` + a holder-aware dispatch (task 024); it is the fallback if the SwiGLU exchange
+  turns out slower on the box than modelled (the box run is the only way to know, D25/D12).
+* The barrier stays the second lever (14 % of the token at the flat mainline barrier for `rows`, 4 % hier).
+* Earlier text (task 021): "experts x2 + least-loaded -> 7.80 / 4.16 t/s" - same numbers as the x2 rows above.
 
 ## Speculative decoding (task 031): `--spec D,A`, `--spec-grid`
 

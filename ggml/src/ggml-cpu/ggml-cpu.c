@@ -2360,12 +2360,33 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        const char * src0_cur = (const char *) ggml_cpu_src_data(params, src0) + cur_a * nb02;
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : wdata_packed;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
         const int64_t nr0 = ne01;
         const int64_t nr1 = cne1;
+
+        if (ggml_cpu_numa_shard_n > 0 && ggml_cpu_numa_is_sharded(src0)) {
+            // experts row-sharded by NUMA node (task 032): node-aligned static row split, all columns per thread,
+            // no chunk stealing (a stolen chunk could lie on another node). Each dst element is still one vec_dot
+            // over the whole row, so the result does not depend on the split.
+            struct ggml_cpu_mmid_work w;
+            ggml_cpu_mmid_work_init(params, src0, 16, &w);
+            for (int s = 0; s < w.n_seg; ++s) {
+                const int64_t ir0_start = w.u0[s] * 16;
+                const int64_t ir0_end   = MIN(w.u1[s] * 16, nr0);
+                if (ir0_start < ir0_end) {
+                    ggml_compute_forward_mul_mat_id_one_chunk(
+                        dst, src0, src1, ids, cur_a,
+                        ir0_start, ir0_end, 0, nr1,
+                        ggml_cpu_mmid_expert_data(params, src0, w.node[s], cur_a), matrix_rows, row_size, src1_cont, wdata
+                    );
+                }
+            }
+            continue;
+        }
+
+        const char * src0_cur = (const char *) ggml_cpu_src_data(params, src0) + cur_a * nb02;
 
         int chunk_size = 16;
         if (nr0 == 1 || nr1 == 1) {
