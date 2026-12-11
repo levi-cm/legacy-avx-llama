@@ -59,6 +59,14 @@ struct ggml_compute_params {
     const void * src1_packed;
 };
 
+// Batch invariance for speculative decoding (task 031). A verification batch of n = 1 + n_draft tokens must give
+// every token bit for bit the logits a plain n = 1 decode gives it, otherwise greedy output with speculation is not
+// token-identical to greedy output without it. The per-column vec_dot / GEMV paths compute each (row, column) dot
+// product the same way for any n; the GEMM paths (llamafile tinyBLAS, the tiled K-quant matmul) block the
+// reduction differently and do not. So matmuls whose src1 has at most this many columns (tokens) never take a GEMM
+// path. 16 covers DSpark (n <= 6), MTP and n-gram drafts up to 15 tokens; prompt batches above it are unaffected.
+#define GGML_CPU_BATCH_INVARIANT_N 16
+
 
 #if defined(_MSC_VER) && !defined(__clang__)
 

@@ -360,6 +360,43 @@ routing + hierarchical barrier + fp32 scales after the D4 repack.**
   and for fp8/FP16 profiles (see "Compute per type" above). The plan should still do the D4 repack:
   it is what buys the headroom that speculative decoding and PP need.
 
+## Speculative decoding (task 031): `--spec D,A`, `--spec-grid`
+
+```
+python tools/costmodel.py --model dsv41 --spec 3,0.7                  # DSpark, d26, ctx 128K
+python tools/costmodel.py --model glm53 --spec 2,0.85 --ctx 8192      # MTP, q4k
+python tools/costmodel.py --model dsv41 --spec 4,0.5 --spec-method ngram --spec-expert-reuse 0.5
+python tools/costmodel.py --spec-grid                                 # all task-031 tables (~8 min, MC)
+```
+
+Always at the recommended target configuration (dense x4 row-split, routed experts x2
+`least-loaded`, hierarchical barrier, fp32 scales). One speculative **step** = one drafter call +
+one target forward over the verification batch of `n = 1 + d` tokens:
+
+* **tokens/step** = `1 + a + ... + a^d` (per-position acceptance `a`, i.i.d.; the first rejected
+  draft ends the step, the target's own token always counts).
+* **verify(n)** (`spec_verify_step`): dense weights + head read **once** (the SNB GEMV paths read a
+  weight once for all n columns; since task 031 no batch of <= 16 tokens takes a GEMM path, which is
+  also what makes the verification lossless); routed experts = the **union** of the n tokens' top-k
+  per layer, `E(1 - (1 - k/E)^n)` for independent routing, placed with the same `E[max node load]`
+  machinery as v2 (MC for large unions); KV and index-K bytes once per step (FA and the fused indexer
+  loop the n queries over the same per-thread KV slice, which stays in L3); Engram rows and the
+  cross-socket activation exchange x n; barriers once per step; compute x n.
+* **draft** (`spec_draft_step`): DSpark = one forward over `d + 1` block positions through 3 full DSV4
+  blocks (each with top-3 of 128 MXFP4 experts), the target's LM head (read once), the Markov head
+  (`markov_w2`, one GEMV per chained position) and the fc injection; drafter replicated x4. MTP = `d`
+  sequential passes through the NextN block (+ `eh_proj`) and the LM head, the first one also catching
+  up the accepted tokens. n-gram = free.
+* `--spec-expert-reuse R` blends independent routing (0, default: the upper bound on the union) with
+  fully shared experts (1). Real text has some token-to-token expert locality; how much is not known
+  for these models (field-kit item).
+
+Main result: on these MoE models the verify batch is **not** almost free - at n = 4 the expert union is
+~3.9x (DSV4.1) / ~3.8x (GLM-5.3) the batch-1 experts per layer, so a verify step costs 1.9x (DSV4.1)
+/ 2.3x (GLM) a batch-1 token. Speculation pays from a per-position acceptance of ~0.43-0.56 (DSpark
+d = 1..3) / ~0.49-0.67 (MTP d = 1..3) with independent routing. Tables and the proposed defaults:
+`docs/research/spec-decoding-snb.md`.
+
 ## Assumptions (and who says so)
 
 1. **1 MAC per weight byte-group per token**, i.e. a GEMV with perfect 100 % utilisation of the
@@ -389,8 +426,8 @@ routing + hierarchical barrier + fp32 scales after the D4 repack.**
 9. **GLM-5.3 indexer**: all 21 "full" layers scan the whole prefix (models.md §2.5) -> 352 MB/token
    at 128K FP8.
 10. **RAM**: D20 (1 TB x 95 %), Engram table at `engram_table` type, KV at `--ctx`.
-11. **Not modelled**: MTP/DSpark speculative decoding (a 1.3-1.5x TG multiplier on top, models.md
-    §4.6), prefill specialities of DSV4.1's CED encoder (`prefill ~ O(NL/2)`, models.md §1.2 -
+11. **Not modelled**: speculative decoding in the default report (see "Speculative decoding
+    (task 031)" above, `--spec` / `--spec-grid`), prefill specialities of DSV4.1's CED encoder (`prefill ~ O(NL/2)`, models.md §1.2 -
     so DSV4.1 PP here is conservative), disk->RAM streaming and mmap paging (D30), kernel
     efficiency (that is what uiCA/llvm-mca budgets are for).
 
