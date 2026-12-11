@@ -70,6 +70,8 @@ class tensor_traits {
     // [r0, r1) at bytes [r0 * nb01, r1 * nb01) of each expert for r0, r1 multiples of GGML_NUMA_SHARD_ROW_ALIGN.
     // Only then may a CPU_NUMA_SHARD buffer hold such weights in the repacked layout (else they stay x1 in CPU_REPACK).
     virtual bool numa_shard_ok() const { return false; }
+    // The packed 2-D MUL_MAT kernel follows the page-aligned CPU_NUMA_ROWS ownership.
+    virtual bool numa_rows_ok() const { return false; }
 };
 
 class extra_buffer_type {

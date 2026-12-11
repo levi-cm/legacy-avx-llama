@@ -110,6 +110,7 @@ static ggml_backend_buffer_type_t numa_shard_buft(void);
 
 // task 055: CPU_NUMA_KV (KV replicas, written by the graph) and CPU_NUMA_ROWS (row-sharded tables), set at init
 static ggml_backend_buffer_type_t g_buft_kv   = nullptr;
+static ggml_backend_buffer_type_t g_buft_rows_packed = nullptr;
 static ggml_backend_buffer_type_t g_buft_rows = nullptr;
 
 // replica buffer types: one byte-identical copy per node (CPU_NUMA_REPL, CPU_NUMA_REPL_PACKED, CPU_NUMA_KV)
@@ -121,7 +122,7 @@ bool ggml_cpu_is_numa_buft(ggml_backend_buffer_type_t buft) {
     if (ggml_cpu_numa_repl_n == 0 || buft == nullptr) {
         return false; // NUMA placement off: never touch the buffer type objects
     }
-    return numa_repl_is_buft(buft) || buft == numa_shard_buft() || (g_buft_rows != nullptr && buft == g_buft_rows);
+    return numa_repl_is_buft(buft) || buft == numa_shard_buft() || buft == g_buft_rows || buft == g_buft_rows_packed;
 }
 
 ggml::cpu::tensor_traits * ggml_cpu_layout_traits(const struct ggml_tensor * t) {
@@ -719,8 +720,8 @@ void ggml_cpu_numa_repl_after_node(const struct ggml_compute_params * params, co
 
 // --- single-copy tables row-sharded by node (task 055) ------------------------------------------------
 //
-// CPU_NUMA_ROWS holds GET_ROWS weights that are too large to replicate. Standard layout (any op may read
-// them); node k's rows [r0_k, r1_k) (ggml_cpu_numa_rows_part: page-aligned byte boundaries) are one
+// CPU_NUMA_ROWS holds lookup tables and float output heads. CPU_NUMA_ROWS_PACKED holds R4 heads.
+// In either buffer, node k's rows [r0_k, r1_k) (ggml_cpu_numa_rows_part: page-aligned byte boundaries) are one
 // contiguous byte range, mbind-ed to node k in init_tensor before the loader touches the pages. GET_ROWS
 // fetches each row on a thread of the node that holds it (ggml_cpu_rows_work, ggml-cpu-impl.h).
 
@@ -728,9 +729,25 @@ int ggml_cpu_numa_rows_n = 0;
 ggml_cpu_numa_rows_trace_t ggml_cpu_numa_rows_trace = nullptr;
 
 static ggml_backend_buffer_type_t numa_rows_buft(void);
+static ggml_backend_buffer_type_t numa_rows_packed_buft(void);
 
 bool ggml_cpu_numa_is_rows(const struct ggml_tensor * t) {
-    return t->buffer != nullptr && t->buffer->buft == g_buft_rows && g_buft_rows != nullptr && t->buffer->context != nullptr;
+    return t->buffer != nullptr && t->buffer->context != nullptr &&
+        (t->buffer->buft == g_buft_rows || t->buffer->buft == g_buft_rows_packed);
+}
+
+static ggml::cpu::tensor_traits * numa_rows_packed_layout(const ggml_tensor * t) {
+    if (!g_numa_repack || (t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q6_K)) {
+        return nullptr;
+    }
+    auto * tr = ggml_cpu_layout_traits(t);
+    return tr != nullptr && tr->numa_rows_ok() ? tr : nullptr;
+}
+
+static size_t numa_rows_buft_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    const auto * traits = buft == g_buft_rows_packed ? numa_rows_packed_layout(tensor) : nullptr;
+    const size_t size = traits ? traits->repacked_size(tensor) : ggml_nbytes(tensor);
+    return GGML_PAD(size, GGML_NUMA_SHARD_PART_ALIGN);
 }
 
 struct numa_rows_buffer_context {
@@ -744,7 +761,7 @@ struct numa_rows_buffer_context {
 // byte range [*o0, *o1) of node k's rows from t->data
 static void numa_rows_part_bytes(const ggml_tensor * t, int n, int k, size_t * o0, size_t * o1) {
     int64_t r0, r1;
-    ggml_cpu_numa_rows_part(t->ne[1], t->nb[1], n, k, &r0, &r1);
+    ggml_cpu_numa_rows_part(t, n, k, &r0, &r1);
     *o0 = (size_t) r0 * t->nb[1];
     *o1 = (size_t) r1 * t->nb[1];
 }
@@ -763,6 +780,10 @@ static enum ggml_status numa_rows_buffer_init_tensor(ggml_backend_buffer_t buffe
     if (tensor->view_src != nullptr) {
         return GGML_STATUS_SUCCESS;
     }
+    if (buffer->buft == g_buft_rows_packed) {
+        tensor->extra = numa_rows_packed_layout(tensor);
+        GGML_ASSERT(tensor->extra != nullptr);
+    }
     numa_trace_tensor(buffer->buft, tensor);
 #if defined(__linux__)
     const auto * ctx = (const numa_rows_buffer_context *) buffer->context;
@@ -772,7 +793,7 @@ static enum ggml_status numa_rows_buffer_init_tensor(ggml_backend_buffer_t buffe
             size_t o0, o1;
             numa_rows_part_bytes(tensor, n, k, &o0, &o1);
             if (k == n - 1) {
-                o1 = GGML_PAD(o1, GGML_NUMA_SHARD_PART_ALIGN); // the tail page (padding is in get_alloc_size)
+                o1 = numa_rows_buft_get_alloc_size(buffer->buft, tensor); // packed tail group and final page
             }
             // task 076: the load planner charged node k with these rows; like the replicas and expert shards (#53),
             // a failed binding on a real multi-node box is a load error, not silent first-touch placement
@@ -794,6 +815,12 @@ static void numa_rows_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_te
 
 static void numa_rows_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     GGML_UNUSED(buffer);
+    if (tensor->extra != nullptr) {
+        GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
+        const int rc = static_cast<ggml::cpu::tensor_traits *>(tensor->extra)->repack(tensor, data, size);
+        GGML_ASSERT(rc == 0);
+        return;
+    }
     memcpy((char *) tensor->data + offset, data, size);
 }
 
@@ -804,7 +831,7 @@ static void numa_rows_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml
 
 static bool numa_rows_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
     GGML_UNUSED(buffer);
-    if (src->buffer == nullptr || !ggml_backend_buffer_is_host(src->buffer)) {
+    if (dst->extra != nullptr || src->buffer == nullptr || !ggml_backend_buffer_is_host(src->buffer)) {
         return false;
     }
     memcpy(dst->data, src->data, ggml_nbytes(src));
@@ -834,8 +861,7 @@ static const ggml_backend_buffer_i numa_rows_buffer_iface = {
 };
 
 static const char * numa_rows_buft_get_name(ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(buft);
-    return "CPU_NUMA_ROWS";
+    return buft == g_buft_rows_packed ? "CPU_NUMA_ROWS_PACKED" : "CPU_NUMA_ROWS";
 }
 
 static ggml_backend_buffer_t numa_rows_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -874,47 +900,56 @@ static size_t numa_rows_buft_get_alignment(ggml_backend_buffer_type_t buft) {
     return GGML_NUMA_SHARD_PART_ALIGN; // tensors start on a page, so every node range does
 }
 
-static size_t numa_rows_buft_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-    GGML_UNUSED(buft);
-    return GGML_PAD(ggml_nbytes(tensor), GGML_NUMA_SHARD_PART_ALIGN); // the last node's tail page is its own
-}
-
 static bool numa_rows_buft_is_host(ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(buft);
-    return true; // standard layout in ordinary memory
+    return buft != g_buft_rows_packed;
 }
 
 namespace ggml::cpu::numa_rows {
 
 class extra_buffer_type : public ggml::cpu::extra_buffer_type {
-    // Placement probe (context-less dummy buffer): take src0 of GET_ROWS when it is a contiguous 2-D table. Which
-    // tables land here: without an explicit cap llama's load planner (task 076) offers only the tables it plans
-    // row-sharded (the Engram/PLE table; CPU_NUMA_REPL is skipped for them); with GGML_NUMA_REPL_MAX_MIB the tables
-    // above the cap (CPU_NUMA_REPL is offered first and takes the rest). Real buffers: standard layout, the normal
-    // CPU checks decide.
+public:
+    explicit extra_buffer_type(bool packed) : packed(packed) {}
+private:
+    bool packed;
+
     bool supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) override {
         GGML_UNUSED(dev);
         for (int i = 0; i < GGML_MAX_SRC; ++i) {
             const ggml_tensor * s = op->src[i];
-            if (s == nullptr || s->buffer == nullptr || s->buffer->buft != numa_rows_buft() || s->buffer->context != nullptr) {
+            if (s == nullptr || s->buffer == nullptr ||
+                s->buffer->buft != (packed ? g_buft_rows_packed : g_buft_rows)) {
                 continue;
             }
-            return i == 0 && op->op == GGML_OP_GET_ROWS &&
-                   (g_repl_max_bytes == SIZE_MAX || ggml_nbytes(s) > g_repl_max_bytes) &&
-                   s->ne[2] == 1 && s->ne[3] == 1 && ggml_is_contiguous(s);
+            const ggml_tensor * base = s->view_src ? s->view_src : s;
+            if (s->buffer->buft == g_buft_rows_packed) {
+                const auto * tr = s->buffer->context == nullptr ? numa_rows_packed_layout(s) :
+                    static_cast<ggml::cpu::tensor_traits *>(base->extra);
+                return i == 0 && op->op == GGML_OP_MUL_MAT && s == base && ggml_n_dims(s) == 2 &&
+                       ggml_is_contiguous(s) && tr && tr->layout_supports_op(op);
+            }
+            if (s->buffer->context == nullptr) {
+                const bool table = op->op == GGML_OP_GET_ROWS &&
+                    (g_repl_max_bytes == SIZE_MAX || ggml_nbytes(s) > g_repl_max_bytes);
+                const bool head = op->op == GGML_OP_MUL_MAT && s->view_src == nullptr &&
+                    (s->type == GGML_TYPE_F16 || s->type == GGML_TYPE_F32);
+                return i == 0 && (table || head) && s->ne[2] == 1 && s->ne[3] == 1 && ggml_is_contiguous(s);
+            }
         }
         return true;
     }
 
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
-        GGML_UNUSED(op);
+        const auto * s = op->src[0];
+        if (packed && op->op == GGML_OP_MUL_MAT && s && s->buffer && s->buffer->buft == g_buft_rows_packed) {
+            return static_cast<ggml::cpu::tensor_traits *>(s->extra);
+        }
         return nullptr;
     }
 };
 
 } // namespace ggml::cpu::numa_rows
 
-static ggml_backend_buffer_type_t numa_rows_buft(void) {
+static ggml_backend_buffer_type_t make_numa_rows_buft(bool packed) {
     static struct ggml_backend_buffer_type buft = {
         /* .iface    = */ {
             /* .get_name         = */ numa_rows_buft_get_name,
@@ -927,9 +962,21 @@ static ggml_backend_buffer_type_t numa_rows_buft(void) {
             /* .is_host          = */ numa_rows_buft_is_host,
         },
         /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
-        /* .context = */ new ggml::cpu::numa_rows::extra_buffer_type(),
+        /* .context = */ new ggml::cpu::numa_rows::extra_buffer_type(false),
     };
-    return &buft;
+    // Distinct buffer types keep repacked data out of direct host reads and writes.
+    static struct ggml_backend_buffer_type packed_buft = {
+        buft.iface, buft.device, new ggml::cpu::numa_rows::extra_buffer_type(true),
+    };
+    return packed ? &packed_buft : &buft;
+}
+
+static ggml_backend_buffer_type_t numa_rows_buft(void) {
+    return make_numa_rows_buft(false);
+}
+
+static ggml_backend_buffer_type_t numa_rows_packed_buft(void) {
+    return make_numa_rows_buft(true);
 }
 
 // --- routed experts row-sharded by node (task 032) -------------------------------------------------
@@ -1237,7 +1284,7 @@ static std::vector<numa_kernel_trace_entry> g_kt;
 
 void ggml_cpu_kernel_trace(ggml_backend_buffer_type_t buft, const ggml::cpu::tensor_traits * traits, const struct ggml_tensor * op) {
     const char * b = ggml_backend_buft_name(buft);
-    const char * l = traits->layout_name();
+    const char * l = traits ? traits->layout_name() : "standard";
     const char * o = ggml_op_desc(op);
     std::lock_guard<std::mutex> lock(g_kt_mutex);
     for (auto & e : g_kt) {
@@ -1247,6 +1294,12 @@ void ggml_cpu_kernel_trace(ggml_backend_buffer_type_t buft, const ggml::cpu::ten
         }
     }
     g_kt.push_back({ b, l, o, 1 });
+}
+
+void ggml_cpu_numa_rows_trace_matmul(const ggml_compute_params * params, const ggml_tensor * op) {
+    if (ggml_cpu_kernel_trace_on && params->ith == 0) {
+        ggml_cpu_kernel_trace(op->src[0]->buffer->buft, nullptr, op);
+    }
 }
 
 static void numa_kernel_trace_print(void) {
@@ -1425,6 +1478,10 @@ void ggml_cpu_numa_repl_init(int n_real_nodes) {
         if (std::find(extra.begin(), extra.end(), numa_rows_buft()) == extra.end()) {
             extra.push_back(numa_rows_buft());
         }
+        g_buft_rows_packed = numa_rows_packed_buft();
+        if (std::find(extra.begin(), extra.end(), g_buft_rows_packed) == extra.end()) {
+            extra.push_back(g_buft_rows_packed);
+        }
     }
     g_repl_kv = numa_repl_env_int("GGML_NUMA_REPL_KV", 1) != 0;
     if (g_repl_kv) {
@@ -1567,15 +1624,23 @@ ggml_backend_buffer_type_t ggml_backend_cpu_numa_rows_buffer_type(void) {
     return ggml_cpu_numa_rows_n > 0 ? numa_rows_buft() : nullptr;
 }
 
+ggml_backend_buffer_type_t ggml_backend_cpu_numa_rows_packed_buffer_type(void) {
+    return ggml_cpu_numa_rows_n > 0 ? g_buft_rows_packed : nullptr;
+}
+
 size_t ggml_backend_cpu_numa_rows_alloc_size(const struct ggml_tensor * tensor, int node) {
+    return ggml_backend_cpu_numa_rows_alloc_size_for(tensor->buffer ? tensor->buffer->buft : g_buft_rows, tensor, node);
+}
+
+size_t ggml_backend_cpu_numa_rows_alloc_size_for(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor, int node) {
     const int n = ggml_cpu_numa_rows_n;
     GGML_ASSERT(node >= 0 && node < n);
     int64_t r0, r1;
-    ggml_cpu_numa_rows_part(tensor->ne[1], tensor->nb[1], n, node, &r0, &r1);
+    ggml_cpu_numa_rows_part(tensor, n, node, &r0, &r1);
     size_t o0 = (size_t) r0 * tensor->nb[1];
     size_t o1 = (size_t) r1 * tensor->nb[1];
     if (node == n - 1) {
-        o1 = GGML_PAD(ggml_nbytes(tensor), GGML_NUMA_SHARD_PART_ALIGN); // the tail page (numa_rows_buft_get_alloc_size)
+        o1 = numa_rows_buft_get_alloc_size(buft, tensor);
     }
     return o1 > o0 ? o1 - o0 : 0;
 }
@@ -1586,7 +1651,7 @@ void * ggml_backend_cpu_numa_rows_part(const struct ggml_tensor * tensor, int no
         return nullptr;
     }
     int64_t r0, r1;
-    ggml_cpu_numa_rows_part(tensor->ne[1], tensor->nb[1], n, node, &r0, &r1);
+    ggml_cpu_numa_rows_part(tensor, n, node, &r0, &r1);
     if (row0) {
         *row0 = r0;
     }

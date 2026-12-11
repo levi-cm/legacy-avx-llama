@@ -231,6 +231,59 @@ static void dump_numa_maps() {
 #endif
 }
 
+static void test_float_head(ggml_backend_t be, ggml_type type, std::mt19937 & rng) {
+    auto * rows = ggml_backend_cpu_numa_rows_buffer_type();
+    if (!rows) {
+        return;
+    }
+    auto * wc = ggml_init({ggml_tensor_overhead(), nullptr, true});
+    auto * weight = ggml_new_tensor_2d(wc, type, 256, 517);
+    ggml_set_name(weight, "output.weight");
+    auto * wb = ggml_backend_alloc_ctx_tensors_from_buft(wc, rows);
+    auto * ctx = ggml_init({6 * ggml_tensor_overhead(), nullptr, true});
+    auto * embedding = ggml_dup_tensor(ctx, weight);
+    ggml_set_name(embedding, "token_embd.weight");
+    auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 8);
+    auto * indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+    auto * lookup = ggml_get_rows(ctx, embedding, indices);
+    auto * actual = ggml_mul_mat(ctx, weight, x);
+    auto * expected = ggml_mul_mat(ctx, embedding, x);
+    auto * buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    CHECK(wb && buf, "%s float head allocation", ggml_type_name(type));
+    if (wb && buf) {
+        const auto w = make_weight(type, weight->ne, rng);
+        ggml_backend_tensor_set(weight, w.data(), 0, w.size());
+        ggml_backend_tensor_set(embedding, w.data(), 0, w.size());
+        std::vector<float> act(ggml_nelements(x), 0.125f);
+        ggml_backend_tensor_set(x, act.data(), 0, act.size() * sizeof(float));
+        const int32_t ids[] = {516, 1, 129};
+        ggml_backend_tensor_set(indices, ids, 0, sizeof(ids));
+
+        compute(be, actual);
+        compute(be, expected);
+        compute(be, lookup);
+        const auto logits = read(actual);
+        CHECK(logits == read(expected), "%s row-split and tied head logits", ggml_type_name(type));
+        std::vector<float> emb(3 * 256), reference(3 * 256);
+        ggml_backend_tensor_get(lookup, emb.data(), 0, emb.size() * sizeof(float));
+        for (int i = 0; i < 3; ++i) {
+            const auto * row = w.data() + ids[i] * weight->nb[1];
+            if (type == GGML_TYPE_F16) {
+                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(row), reference.data() + i * 256, 256);
+            } else {
+                memcpy(reference.data() + i * 256, row, 256 * sizeof(float));
+            }
+        }
+        CHECK(emb == reference, "%s tied embedding lookup", ggml_type_name(type));
+        printf("output.weight %s: %s row-split vs tied head and GET_ROWS\n", ggml_type_name(type),
+                logits == read(expected) && emb == reference ? "byte-identical" : "FAIL");
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_backend_buffer_free(wb);
+    ggml_free(ctx);
+    ggml_free(wc);
+}
+
 int main() {
     const bool real = env_int("GGML_NUMA_REPL_TEST_REAL", 0) != 0;
     if (!real && getenv("GGML_NUMA_FAKE_NODES") == nullptr) {
@@ -253,6 +306,8 @@ int main() {
     ggml_backend_cpu_set_n_threads(be, n_threads);
 
     std::mt19937 rng(42);
+    test_float_head(be, GGML_TYPE_F16, rng);
+    test_float_head(be, GGML_TYPE_F32, rng);
     const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4 };
     for (ggml_type type : types) {
         run_case(be, repl_buft, n_repl, n_threads, type, OP_MUL_MAT,    1, rng);

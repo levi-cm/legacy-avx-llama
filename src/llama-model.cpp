@@ -2005,7 +2005,8 @@ static void numa_load_verify(const llama_model_loader & ml, const llama_model_pa
         const bool repl = buft == ggml_backend_cpu_numa_repl_buffer_type() ||
                           buft == ggml_backend_cpu_numa_repl_packed_buffer_type();
         const bool shard = buft == ggml_backend_cpu_numa_shard_buffer_type();
-        const bool rows = buft != nullptr && buft == ggml_backend_cpu_numa_rows_buffer_type();
+        const bool rows = buft == ggml_backend_cpu_numa_rows_buffer_type() ||
+                          buft == ggml_backend_cpu_numa_rows_packed_buffer_type();
         for (auto * t = ggml_get_first_tensor(entry.second.get()); t; t = ggml_get_next_tensor(entry.second.get(), t)) {
             if (t->view_src) {
                 continue; // alias, not an additional physical allocation
@@ -2023,7 +2024,7 @@ static void numa_load_verify(const llama_model_loader & ml, const llama_model_pa
                 } else if (rows) {
                     // task 076: node i's row range (page-aligned, the last node holds the tail page),
                     // bound to node i by CPU_NUMA_ROWS before the loader writes it
-                    item.node_bytes[i] = ggml_backend_cpu_numa_rows_alloc_size(t, i);
+                    item.node_bytes[i] = ggml_backend_cpu_numa_rows_alloc_size_for(buft, t, i);
                 } else if (repl) {
                     item.node_bytes[i] = padded;
                 } else {
@@ -2098,6 +2099,12 @@ static void numa_load_verify(const llama_model_loader & ml, const llama_model_pa
     // GGML_NUMA_REPL_KV=0 the single copy is interleaved and the same reserve is conservative.
     // The context compares its actual per-node KV bytes with this reserve (llama_context).
     const auto budget = llama_numa_load_check(nodes, items, kv, target_remaining);
+    if (!budget.feasible && !ml.interleave_head && std::any_of(items.begin(), items.end(), [](const auto & item) {
+            return item.cls == LLAMA_NUMA_LOAD_HEAD && item.placement == LLAMA_NUMA_PLACE_SHARD_ROWS;
+        })) {
+        std::fprintf(stderr, "NUMA plan: per-node budget exceeded with row-sharded output.weight; replanning with interleaved output.weight\n");
+        throw llama_model_loader::retry_interleaved_head{};
+    }
     if (!budget.feasible && target && !ml.interleave_dense && !std::getenv("GGML_NUMA_REPL_MAX_MIB") &&
             budget.by_placement[LLAMA_NUMA_PLACE_REPLICATE][0] != 0) {
         std::fprintf(stderr, "NUMA draft: dense replicas exceed the budget; replanning with interleaved dense weights\n");
@@ -2132,7 +2139,7 @@ static void numa_load_verify(const llama_model_loader & ml, const llama_model_pa
     if (!budget.feasible) {
         const char * error = "NUMA plan exceeds per-node free RAM budget; try a smaller context "
                              "or GGML_NUMA_REPL_MAX_MIB=0 (single-copy dense weights); "
-                             "dense row sharding is not implemented";
+                             "most dense weights are replicated";
         // The common CLI logger is asynchronous and can lose its last message on early exit.
         // Always show the actionable refusal alongside the synchronous plan summary.
         std::fprintf(stderr, "%s\n", error);
