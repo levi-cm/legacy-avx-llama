@@ -143,7 +143,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 039 | long-prefill | M3 | — Opus lane | merged #34 |
 | 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | merged #42 |
 | 041 | fa-decode-kv-split | M3 | (026) | merged #66 |
-| 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
+| 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | merged #85 |
 | 043 | q8_0-pp-gemm | M3 | (032, 034) | merged #69 |
 | 045 | iq4-q4_0-pp-gemm | M3 | (035) | merged #39 |
 | 046 | fa-prefill-residual | invest. | (039) | merged #51 (path ON) |
@@ -174,27 +174,28 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | merged #62 |
 | 077 | graph-reference-review | review | (all graph/fusion work) — Opus | merged #67 |
 | 078 | server-lan-review | review | (011, 013, 036, 042) — Opus | merged #64 |
-| 079 | server-request-limits | serving | (078 #64) — Opus | open |
+| 079 | server-request-limits | serving | (078 #64) — Opus | merged #71 |
 | 080 | glm-latent-norm-eps | model | (077 #67) — Opus | merged #72 |
 | 081 | q8_0-r4-3d-wo-a | M3 | (020 #32, 043 #69, 040 #42) — Opus | merged #73 |
-| 082 | fa-decode-vacc | M2 | — Astra | open |
-| 083 | q4k-gemv-gcc | M2 | — Astra | open |
-| 084 | glm-mtp-indexer | M2 | — Astra | open |
-| 085 | threadpool-stress | M2 | — Astra | open |
-| 086 | kv-long-context | M2 | — Astra | open |
-| 087 | linux-gate-athlon | infra | — Astra | open |
-| 088 | kit-calibration | analysis | — Astra | open |
+| 082 | fa-decode-vacc | M2 | — Astra | merged #75 |
+| 083 | q4k-gemv-gcc | M2 | — Astra | gating #86 |
+| 084 | glm-mtp-indexer | M2 | — Astra | PR #92 |
+| 085 | threadpool-stress | M2 | — Astra | PR #76 |
+| 086 | kv-long-context | M2 | — Astra | gating #89 |
+| 087 | linux-gate-athlon | infra | — Astra | merged #84 |
+| 088 | kit-calibration | analysis | — Astra | merged #82 |
 | 089 | gate-wall-time | infra | — Astra | open |
-| 090 | upstream-scan-2 | infra | — Astra | open |
-| 091 | glm-prefill-sparse | M3 | — Astra | open |
-| 092 | ht-thread-policy | analysis | — Astra | open |
-| 093 | serving-determinism | M2 | — Astra | open |
+| 090 | upstream-scan-2 | infra | — Astra | merged #80 |
+| 091 | glm-prefill-sparse | M3 | — Astra | gating #90 |
+| 092 | ht-thread-policy | analysis | — Astra | merged #81 |
+| 093 | serving-determinism | M2 | — Astra | PR #88 |
 | 094 | drafter-numa | M2 | — Astra | merged #78 |
-| 095 | owner-run-guide | docs | — Astra | open |
+| 095 | owner-run-guide | docs | — Astra | merged #91 |
 | 096 | mxfp4-gemv-gcc | M2 | — Sol | open |
 | 097 | margin-audit-2 | analysis | — Sol | merged #74 |
-| 098 | kit-numa-maps | M2 | — Sol | open |
-| 099 | gate-coverage-map | M2 | — Sol | open |
+| 098 | kit-numa-maps | M2 | — Sol | PR #79 (rebase) |
+| 099 | gate-coverage-map | M2 | — Sol | gating #87 |
+| 100 | perf-budget-v3 | analysis | — Sol (D36 medium) | running |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
