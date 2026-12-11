@@ -205,7 +205,8 @@ struct run_state {
 llama_context * make_ctx(llama_model * model, const opts & o, tracer * tr) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 512;
-    cp.n_batch         = o.one_batch ? std::max(o.n_max, o.n_prompt - 1) : 512;
+    // Recurrent/DSV4 split_equal() requires n_ubatch > n_rs_seq + 1.
+    cp.n_batch         = o.one_batch ? std::max({32, o.n_max + 2, o.n_prompt - 1}) : 512;
     cp.n_ubatch        = cp.n_batch;
     cp.n_seq_max       = 1;
     cp.n_threads       = o.threads;
