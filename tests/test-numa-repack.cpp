@@ -7,7 +7,8 @@
 //   2. placement probe, done like llama's weight_buft_supported (first buffer type in the list whose supports_op
 //      accepts the op with the weight in a context-less dummy buffer): which buffer type each kind of weight gets;
 //   3. dense replicas in the repacked layout (Q8_0 MUL_MAT GEMV/PP, rows not a multiple of 4, GET_ROWS, MUL_MAT on an
-//      offset-0 view = tied output; MXFP4 MUL_MAT GEMV/GEMM; replicated MXFP4 experts MUL_MAT_ID and fused MoE FFN):
+//      offset-0 view = tied output, batched 3-D wo_a with a permuted src1 (task 081); MXFP4 MUL_MAT GEMV/GEMM;
+//      replicated MXFP4 experts MUL_MAT_ID and fused MoE FFN):
 //      every replica = the bytes the layout's own buffer type holds (and != the GGUF bytes), result bit-identical to
 //      the layout buffer type's (x1) result, layout reported by ggml_backend_cpu_numa_tensor_layout;
 //   4. poison: zeroing replica 1 changes only (and some of) the outputs computed by node-1 threads, restoring gives
@@ -197,6 +198,8 @@ struct dense_case {
     int64_t      n_cols;    // MUL_MAT columns / GET_ROWS rows / MUL_MAT_ID tokens
     probe_op     op;
     bool         view;      // MUL_MAT on an offset-0 view of the weight (tied output)
+    int64_t      groups = 1; // > 1: batched MUL_MAT like DSV4.1's wo_a (task 081): weight [K, M, groups], src1 the
+                             // permuted [K, n_cols, groups] view of a [K, groups, n_cols] activation
 };
 
 static bool run_dense(const env & E, const dense_case & c) {
@@ -210,18 +213,22 @@ static bool run_dense(const env & E, const dense_case & c) {
     ggml_context * ctx   = ggml_init(ip);
 
     const int n_used = 2;
-    ggml_tensor * wp = c.n_exp > 1 ? ggml_new_tensor_3d(ctx_p, c.type, c.K, c.M, c.n_exp) : ggml_new_tensor_2d(ctx_p, c.type, c.K, c.M);
+    ggml_tensor * wp = c.n_exp > 1  ? ggml_new_tensor_3d(ctx_p, c.type, c.K, c.M, c.n_exp)
+                     : c.groups > 1 ? ggml_new_tensor_3d(ctx_p, c.type, c.K, c.M, c.groups)
+                                    : ggml_new_tensor_2d(ctx_p, c.type, c.K, c.M);
     ggml_tensor * wl = ggml_dup_tensor(ctx_l, wp);
     ggml_tensor * ws = ggml_dup_tensor(ctx_s, wp);
     ggml_tensor * x = nullptr, * ids = nullptr;
     ggml_tensor * yp = nullptr, * yl = nullptr, * ys = nullptr;
     switch (c.op) {
         case P_MUL_MAT: {
-            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.K, c.n_cols);
+            x = c.groups > 1 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.K, c.groups, c.n_cols)
+                             : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.K, c.n_cols);
+            ggml_tensor * xm = c.groups > 1 ? ggml_permute(ctx, x, 0, 2, 1, 3) : x;
             ggml_tensor * a = c.view ? ggml_view_2d(ctx, wp, c.K, c.M, wp->nb[1], 0) : wp;
-            yp = ggml_mul_mat(ctx, a, x);
-            yl = ggml_mul_mat(ctx, wl, x);
-            ys = ggml_mul_mat(ctx, ws, x);
+            yp = ggml_mul_mat(ctx, a, xm);
+            yl = ggml_mul_mat(ctx, wl, xm);
+            ys = ggml_mul_mat(ctx, ws, xm);
         } break;
         case P_GET_ROWS:
             ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c.n_cols);
@@ -247,7 +254,7 @@ static bool run_dense(const env & E, const dense_case & c) {
     CHECK(ok, "%s: alloc failed", c.label);
     size_t d_l = 0, d_s = 0, d_p = 0, d_out = 0, d_back = 0, n_out = 0, n_node1 = 0;
     if (ok) {
-        const std::vector<uint8_t> wq = make_weight(c.type, c.K, c.M * c.n_exp);
+        const std::vector<uint8_t> wq = make_weight(c.type, c.K, c.M * c.n_exp * c.groups);
         ggml_backend_tensor_set(wp, wq.data(), 0, wq.size());
         ggml_backend_tensor_set(wl, wq.data(), 0, wq.size());
         ggml_backend_tensor_set(ws, wq.data(), 0, wq.size());
@@ -302,6 +309,25 @@ static bool run_dense(const env & E, const dense_case & c) {
         if (c.op == P_GET_ROWS) {
             // Q8_0 R4 GET_ROWS: output row j is written by thread j % nth (plain get_rows: contiguous ranges, any)
             node_of = [&](size_t i) { return expect_packed ? (int) ((int64_t) (i / (size_t) c.K) % E.nth) % E.n : -1; };
+        } else if (c.groups > 1) {
+            // batched Q8_0 R4 (task 081): output [M, n_cols, groups]. n <= 16: the threads split the (slice, 4-row
+            // group) pairs of all slices; PP: each slice's row groups (the 2-D split)
+            node_of = [&](size_t i) {
+                if (!expect_packed) {
+                    return -1;
+                }
+                const int64_t row = (int64_t) (i % (size_t) c.M);
+                const int64_t sl  = (int64_t) (i / (size_t) (c.M * c.n_cols));
+                const int64_t ng  = (c.M + 3) / 4;
+                const int64_t ns  = c.n_cols <= 16 ? c.groups : 1;
+                const int64_t gi  = (c.n_cols <= 16 ? sl * ng : 0) + row / 4;
+                for (int t = 0; t < E.nth; ++t) {
+                    if (gi >= ns * ng * t / E.nth && gi < ns * ng * (t + 1) / E.nth) {
+                        return t % E.n;
+                    }
+                }
+                return -1;
+            };
         } else {
             node_of = [&](size_t i) {
                 const int64_t row = (int64_t) (i % (size_t) c.M);
@@ -540,6 +566,11 @@ int main(int argc, char ** argv) {
                 R ? "CPU_NUMA_REPL" : "CPU_NUMA_REPL_PACKED");
     check_probe(E, "MXFP4 experts MUL_MAT_ID 256x512x8", GGML_TYPE_MXFP4, 256, 512, 8, P_MUL_MAT_ID, "CPU_NUMA_SHARD");
     check_probe(E, "Q8_0 experts MUL_MAT_ID 256x512x8", GGML_TYPE_Q8_0, 256, 512, 8, P_MUL_MAT_ID, "CPU_NUMA_SHARD");
+    // task 081: DSV4.1's batched wo_a [k, o_lora_rank, o_groups] takes the Q8_0 R4 layout (replicated); with rows % 4 != 0
+    // a batched weight would need per-slice padding, so it keeps the standard layout
+    check_probe(E, "Q8_0 wo_a 3-D MUL_MAT 512x256x8", GGML_TYPE_Q8_0, 512, 256, 8, P_MUL_MAT, "CPU_NUMA_REPL_PACKED");
+    check_probe(E, "Q8_0 3-D MUL_MAT 512x254x2 (rows % 4 != 0)", GGML_TYPE_Q8_0, 512, 254, 2, P_MUL_MAT,
+                R ? "CPU_NUMA_REPL" : "CPU_NUMA_REPL_PACKED");
     for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
         const std::string name = ggml_type_name(t);
         check_probe(E, (name + " dense MUL_MAT").c_str(), t, 1024, 512, 1, P_MUL_MAT, "CPU_NUMA_REPL_PACKED");
@@ -559,6 +590,9 @@ int main(int argc, char ** argv) {
         { "Q8_0  MUL_MAT 512x318 n=19 (GEMM)",       GGML_TYPE_Q8_0,  512, 318, 1, 19,   P_MUL_MAT,    false },
         { "Q8_0  MUL_MAT view (tied output) n=1",    GGML_TYPE_Q8_0,  256, 256, 1, 1,    P_MUL_MAT,    true  },
         { "Q8_0  GET_ROWS 256x256 1024 rows",        GGML_TYPE_Q8_0,  256, 256, 1, 1024, P_GET_ROWS,   false },
+        { "Q8_0  wo_a 3-D 256x64x4 n=1 (GEMV)",      GGML_TYPE_Q8_0,  256, 64,  1, 1,    P_MUL_MAT,    false, 4 },
+        { "Q8_0  wo_a 3-D 256x64x4 n=9 (per-col)",   GGML_TYPE_Q8_0,  256, 64,  1, 9,    P_MUL_MAT,    false, 4 },
+        { "Q8_0  wo_a 3-D 256x64x4 n=19 (GEMM)",     GGML_TYPE_Q8_0,  256, 64,  1, 19,   P_MUL_MAT,    false, 4 },
         { "MXFP4 MUL_MAT 256x256 n=1 (GEMV)",        GGML_TYPE_MXFP4, 256, 256, 1, 1,    P_MUL_MAT,    false },
         { "MXFP4 MUL_MAT 512x320 n=13 (GEMM)",       GGML_TYPE_MXFP4, 512, 320, 1, 13,   P_MUL_MAT,    false },
         { "MXFP4 MUL_MAT_ID 256x256x8 replicated",   GGML_TYPE_MXFP4, 256, 256, 8, 4,    P_MUL_MAT_ID, false },
