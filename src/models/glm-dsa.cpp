@@ -26,12 +26,28 @@ const std::array<uint32_t, LLAMA_MAX_LAYERS> GLM_5_2_DEFAULT_INDEXER_TYPES = {
     1, 0, 0, 0,
 };
 
+// RMSNorm of an MLA latent (q_a / kv_a) with the latent eps, otherwise exactly build_norm(LLM_NORM_RMS) with a weight
+// (same nodes and names: "norm" after the rms_norm, the caller names the MUL)
+static ggml_tensor * glm_dsa_latent_norm(const llm_graph_context & g, ggml_tensor * cur, ggml_tensor * w, int il) {
+    cur = ggml_rms_norm(g.ctx0, cur, g.hparams.f_norm_rms_eps_latent);
+    g.cb(cur, "norm", il);
+    return ggml_mul(g.ctx0, cur, w);
+}
+
 void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,    hparams.f_norm_rms_eps);
     // eps of the indexer k_norm LayerNorm (the only LLM_NORM in this graph); hparams are zero-initialized, so without
     // this it ran with eps 0. ref: transformers GlmMoeDsaIndexer `nn.LayerNorm(index_head_dim, eps=1e-6)`, as deepseek32
     hparams.f_norm_eps = 1e-6f;
+    // eps of the MLA latent RMSNorms (q_a_layernorm, kv_a_layernorm). The publisher's config.json has no field for it
+    // (only rms_norm_eps = 1e-5, used by the layer/final norms), and the publisher's modeling code builds both norms
+    // without passing config.rms_norm_eps, so they use the class default 1e-6. ref: transformers
+    // modeling_glm_moe_dsa.py GlmMoeDsaRMSNorm(hidden_size, eps=1e-6) L49, q_a_layernorm L416, kv_a_layernorm L424.
+    // (vLLM deepseek_v2.py passes rms_norm_eps = 1e-5 instead; docs/research/graph-reference-review.md difference #4.)
+    // A GGUF may override it with the same key Raon-1 mini uses.
+    hparams.f_norm_rms_eps_latent = 1e-6f;
+    ml.get_key(LLM_KV_ATTENTION_LATENT_NORM_RMS_EPS, hparams.f_norm_rms_eps_latent, false);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
 
     // MoE parameters
@@ -256,7 +272,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
             ggml_tensor * qr = build_lora_mm(model.layers[il].wq_a, cur);
             cb(qr, "qr", il);
 
-            qr = build_norm(qr, model.layers[il].attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+            qr = glm_dsa_latent_norm(*this, qr, model.layers[il].attn_q_a_norm, il);
             cb(qr, "qr", il);
 
             ggml_tensor * top_k = nullptr;
@@ -362,7 +378,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
             k_pe = build_rope(k_pe, inp_pos, il);
             cb(k_pe, "k_pe", il);
 
-            kv_cmpr = build_norm(kv_cmpr, model.layers[il].attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
+            kv_cmpr = glm_dsa_latent_norm(*this, kv_cmpr, model.layers[il].attn_kv_a_norm, il);
             cb(kv_cmpr, "kv_cmpr", il);
 
             // MLA attention
@@ -577,7 +593,7 @@ llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
         ggml_tensor * q = build_lora_mm(layer.wq_a, cur);
         cb(q, "mtp_q", il);
 
-        q = build_norm(q, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+        q = glm_dsa_latent_norm(*this, q, layer.attn_q_a_norm, il);
         cb(q, "mtp_q", il);
 
         q = build_lora_mm(layer.wq_b, q);
@@ -617,7 +633,7 @@ llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
         k_pe = build_rope(k_pe, inp_pos, il);
         cb(k_pe, "mtp_k_pe", il);
 
-        kv_cmpr = build_norm(kv_cmpr, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
+        kv_cmpr = glm_dsa_latent_norm(*this, kv_cmpr, layer.attn_kv_a_norm, il);
         cb(kv_cmpr, "mtp_kv_cmpr", il);
 
         // {n_embd_head_qk_nope, n_tokens, n_head}
