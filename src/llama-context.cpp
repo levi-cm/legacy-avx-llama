@@ -7,6 +7,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache-dsa.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -1758,6 +1759,18 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_mtp_draft_step(int32_t step) {
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.arch != LLM_ARCH_GLM_DSA ||
+            !model.hparams.index_share_for_mtp_iteration || !cparams.fused_top_k_mask) {
+        return;
+    }
+    if (step <= 0) {
+        mtp_top_k.clear();
+    }
+    mtp_capture_top_k = step == 0;
+    cparams.mtp_reuse_top_k = step > 0 && !mtp_top_k.empty() ? &mtp_top_k : nullptr;
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1898,7 +1911,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    if (gparams.cparams.mtp_reuse_top_k) {
+        for (uint32_t t = 0; t < ubatch.n_tokens; ++t) {
+            if (mtp_top_k.count(ubatch.seq_id[t][0]) == 0) {
+                gparams.cparams.mtp_reuse_top_k = nullptr;
+                break;
+            }
+        }
+    }
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -2511,6 +2532,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+
+        if (auto * top_k = mtp_capture_top_k ? res->t_mtp_top_k : nullptr) {
+            const auto * lid = static_cast<const llama_kv_cache_dsa *>(memory.get())->get_lid();
+            GGML_ASSERT(ggml_is_contiguous(top_k) && ggml_nrows(top_k) == ubatch.n_tokens);
+            ggml_backend_sched_synchronize(sched.get());
+            for (uint32_t t = 0; t < ubatch.n_tokens; ++t) {
+                const llama_seq_id seq = ubatch.seq_id[t][0];
+                const auto & cells = lid->get_cells(seq);
+                auto & row = mtp_top_k[seq];
+                row.resize(top_k->ne[0]);
+                ggml_backend_tensor_get(top_k, row.data(), t * top_k->nb[1], row.size() * sizeof(row[0]));
+                // TOP_K can return masked cells when fewer than k keys are visible. A later
+                // draft step may write to those cells, so retain only the original visible keys.
+                row.erase(std::remove_if(row.begin(), row.end(), [&](int32_t cell) {
+                    return cell < 0 || uint32_t(cell) >= cells.size() ||
+                        !cells.seq_has(cell, seq) || cells.pos_get(cell) > ubatch.pos[t];
+                }), row.end());
+                if (row.empty()) {
+                    mtp_top_k.erase(seq);
+                }
+            }
+        }
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
@@ -4935,6 +4978,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_mtp_draft_step(llama_context * ctx, int32_t step) {
+    ctx->set_mtp_draft_step(step);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
