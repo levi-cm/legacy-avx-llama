@@ -18,6 +18,9 @@
 //   5. column independence (identical columns -> identical rows)
 //   6. PP GEMM (ncols >= 17, task 043): vs the same double reference, bit-identical to the
 //      per-column path and to the GEMV for every (row, column), and bit-identical under a row split
+//   7. batched 3-D/4-D src0 through the backend (task 081, DSV4.1 wo_a): repacked, every dst slice
+//      bit-identical to the 2-D R4 path on its (broadcast) weight slice, permuted src1, 1/2/3 threads
+//      bit-identical, n <= 16 batch invariance, vs the double reference; ne01 % 4 != 0 stays plain
 //
 // Exit code 0 = all checks pass, 1 = mismatch (first mismatches are printed).
 //
@@ -561,6 +564,231 @@ static ab_result op_level_ab(int64_t k, int64_t nrows, int ncols) {
     return res;
 }
 
+// --- batched (3-D / 4-D) weights, task 081 --------------------------------------------------
+// DSV4.1's attention output A projection `wo_a` is a 3-D Q8_0 weight [k, o_lora_rank, o_groups]
+// multiplied with a *permuted* activation (ggml_permute(reshape_3d(out, k, groups, nt), 0, 2, 1, 3)).
+// run_matmul_nd builds that op (permuted = true) or a contiguous 4-D src1 with broadcast
+// (ne12 = r2 * ne02, ne13 = r3 * ne03), with the weight in `buft` like the model loader does.
+// `act` is in logical order [k, ncols, ne12, ne13], `out` comes back as [nrows, ncols, ne12, ne13].
+struct nd_shape {
+    int64_t k, nrows, ne02, ne03, ncols, ne12, ne13;
+    bool    permuted;
+};
+
+static bool run_matmul_nd(ggml_backend_t backend, ggml_backend_buffer_type_t buft, const nd_shape & s,
+                          const std::vector<uint8_t> & wplain, const std::vector<float> & act,
+                          std::vector<float> & out, bool * repacked) {
+    ggml_init_params ip = {
+        /* .mem_size   = */ ggml_tensor_overhead() * 8 + ggml_graph_overhead(),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        return false;
+    }
+    ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, s.k, s.nrows, s.ne02, s.ne03);
+    ggml_tensor * xb = s.permuted ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, s.k, s.ne12, s.ncols, s.ne13)
+                                  : ggml_new_tensor_4d(ctx, GGML_TYPE_F32, s.k, s.ncols, s.ne12, s.ne13);
+    ggml_tensor * x = s.permuted ? ggml_permute(ctx, xb, 0, 2, 1, 3) : xb;   // [k, ncols, ne12, ne13]
+    ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+
+    ggml_backend_buffer_t buf_w = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, w));
+    if (buf_w == nullptr) {
+        ggml_free(ctx);
+        return false;
+    }
+    ggml_backend_tensor_alloc(buf_w, w, ggml_backend_buffer_get_base(buf_w));
+    ggml_backend_buffer_t buf_rest = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
+    if (buf_rest == nullptr) {
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        return false;
+    }
+    *repacked = w->extra != nullptr;   // the SNB buffer type's init_tensor marks a repacked tensor
+
+    ggml_backend_tensor_set(w, wplain.data(), 0, ggml_nbytes(w));
+    // logical act[k, c, i12, i13] -> the physical src1 buffer (permuted: base [k, ne12, ncols, ne13])
+    std::vector<float> phys(act.size());
+    for (int64_t i13 = 0; i13 < s.ne13; ++i13) {
+        for (int64_t i12 = 0; i12 < s.ne12; ++i12) {
+            for (int64_t c = 0; c < s.ncols; ++c) {
+                const size_t src = (size_t) (((i13 * s.ne12 + i12) * s.ncols + c) * s.k);
+                const size_t dst = s.permuted ? (size_t) (((i13 * s.ncols + c) * s.ne12 + i12) * s.k) : src;
+                memcpy(&phys[dst], &act[src], (size_t) s.k * sizeof(float));
+            }
+        }
+    }
+    ggml_backend_tensor_set(xb, phys.data(), 0, ggml_nbytes(xb));
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+    const bool ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+    out.resize((size_t) ggml_nelements(y));
+    ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
+
+    ggml_backend_buffer_free(buf_rest);
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx);
+    return ok;
+}
+
+static ggml_backend_t cpu_backend(int n_threads) {
+    ggml_backend_t backend = ggml_backend_dev_init(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr);
+    if (backend == nullptr) {
+        return nullptr;
+    }
+    auto set_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)),
+            "ggml_backend_set_n_threads");
+    if (set_threads) {
+        set_threads(backend, n_threads);
+    }
+    return backend;
+}
+
+static long g_nd_exact_n = 0;   // batched outputs found bit-identical to the 2-D R4 kernel on the slice
+
+// One batched shape: (1) the weight really runs repacked, (2) every dst slice is bit-identical to the
+// 2-D Q8_0_R4 path on its weight slice (i02 = i12 / r2, i03 = i13 / r3) with the slice's columns
+// contiguous -- the batched dispatch changes no arithmetic, (3) vs the exact double reference, as is the
+// plain vec_dot path, (4) 2 and 3 threads (the (slice, row group) split) bit-identical to 1 thread,
+// (5) n <= 16: the first and last column are bit-identical to an n = 1 run of that column (batch invariance).
+static bool op_level_nd(const nd_shape & s) {
+    ggml_backend_buffer_type_t snb = nullptr;
+    if (!find_snb_buft(&snb)) {
+        return false;
+    }
+    const int64_t nb      = s.k / 32;
+    const size_t  rbytes  = (size_t) nb * 34;
+    const int64_t wrows   = s.nrows * s.ne02 * s.ne03;
+    const int64_t nslices = s.ne12 * s.ne13;
+    const int64_t r2      = s.ne12 / s.ne02;
+    const int64_t r3      = s.ne13 / s.ne03;
+
+    std::vector<uint8_t> wplain((size_t) wrows * rbytes);
+    std::vector<float>   wdeq((size_t) wrows * (size_t) s.k);
+    for (int64_t r = 0; r < wrows; ++r) {
+        std::vector<float>   row((size_t) s.k);
+        std::vector<uint8_t> q;
+        std::vector<float>   d;
+        rnd(row, (uint32_t) (29 * r + 11), 2.0f);
+        quantize_q8_0(row.data(), s.k, q, d);
+        memcpy(&wplain[(size_t) r * rbytes], q.data(), rbytes);
+        memcpy(&wdeq[(size_t) r * (size_t) s.k], d.data(), (size_t) s.k * sizeof(float));
+    }
+    const int64_t      ncols_all = s.ncols * nslices;
+    std::vector<float> act((size_t) ncols_all * (size_t) s.k);
+    std::vector<float> adeq(act.size());
+    for (int64_t j = 0; j < ncols_all; ++j) {
+        std::vector<float>   a((size_t) s.k);
+        std::vector<uint8_t> q;
+        std::vector<float>   d;
+        rnd(a, (uint32_t) (577 * j + 5), 2.0f);
+        memcpy(&act[(size_t) j * (size_t) s.k], a.data(), (size_t) s.k * sizeof(float));
+        quantize_q8_0(a.data(), s.k, q, d);
+        memcpy(&adeq[(size_t) j * (size_t) s.k], d.data(), (size_t) s.k * sizeof(float));
+    }
+
+    ggml_backend_t be1 = cpu_backend(1);
+    ggml_backend_t be2 = cpu_backend(2);
+    ggml_backend_t be3 = cpu_backend(3);
+    bool ok = be1 && be2 && be3;
+
+    std::vector<float> o_snb, o_plain, o_t2, o_t3;
+    bool rp_snb = false, rp_plain = false, rp_t = false;
+    ok = ok && run_matmul_nd(be1, snb, s, wplain, act, o_snb, &rp_snb);
+    ok = ok && run_matmul_nd(be1, ggml_backend_cpu_buffer_type(), s, wplain, act, o_plain, &rp_plain);
+    ok = ok && run_matmul_nd(be2, snb, s, wplain, act, o_t2, &rp_t);
+    ok = ok && run_matmul_nd(be3, snb, s, wplain, act, o_t3, &rp_t);
+    if (!ok) {
+        fail("nd: run failed", 0.0, 1.0);
+    }
+    if (ok && !rp_snb) {
+        fail("nd: weight not repacked", 0.0, 1.0);
+        ok = false;
+    }
+
+    double max_rel = 0.0;
+    long   n_exact = 0;
+    if (ok) {
+        for (size_t i = 0; i < o_snb.size(); ++i) {
+            if (memcmp(&o_snb[i], &o_t2[i], 4) != 0 || memcmp(&o_snb[i], &o_t3[i], 4) != 0) {
+                fail("nd: 2/3 threads vs 1", o_t3[i], o_snb[i]);
+            }
+        }
+        for (int64_t sl = 0; sl < nslices; ++sl) {
+            const int64_t i12 = sl % s.ne12;
+            const int64_t i13 = sl / s.ne12;
+            const int64_t wsl = (i13 / r3) * s.ne02 + i12 / r2;   // weight slice
+            // the 2-D path on this slice: weight rows of slice wsl, this slice's columns
+            std::vector<uint8_t> w2(wplain.begin() + (size_t) (wsl * s.nrows) * rbytes,
+                                    wplain.begin() + (size_t) ((wsl + 1) * s.nrows) * rbytes);
+            std::vector<float>   a2(act.begin() + (size_t) (sl * s.ncols * s.k),
+                                    act.begin() + (size_t) ((sl + 1) * s.ncols * s.k));
+            std::vector<float>   o2;
+            if (!run_matmul(be1, snb, s.k, s.nrows, s.ncols, w2, a2, o2)) {
+                fail("nd: 2-D slice run failed", 0.0, 1.0);
+                continue;
+            }
+            for (int64_t c = 0; c < s.ncols; ++c) {
+                for (int64_t r = 0; r < s.nrows; ++r) {
+                    const size_t i3d = (size_t) ((sl * s.ncols + c) * s.nrows + r);
+                    const float  got = o_snb[i3d];
+                    if (memcmp(&got, &o2[(size_t) (c * s.nrows + r)], 4) != 0) {
+                        fail("nd: slice vs 2-D R4", got, o2[(size_t) (c * s.nrows + r)]);
+                    } else {
+                        ++n_exact;
+                    }
+                    double       mag  = 0.0;
+                    const double want = dot_f64(&wdeq[(size_t) ((wsl * s.nrows + r) * s.k)],
+                                                &adeq[(size_t) ((sl * s.ncols + c) * s.k)], s.k, &mag);
+                    check_close("nd: snb vs ref", got, want, mag, 2e-6);
+                    check_close("nd: plain vs ref", o_plain[i3d], want, mag, 2e-6);
+                    max_rel = std::max(max_rel, std::fabs(got - (double) o_plain[i3d]) / std::max(mag, 1e-9));
+                }
+            }
+        }
+        // batch invariance: column c of an n <= 16 batch == the n = 1 run of that column
+        if (s.ncols > 1 && s.ncols <= 16) {
+            for (int64_t c : { (int64_t) 0, s.ncols - 1 }) {
+                nd_shape s1 = s;
+                s1.ncols = 1;
+                std::vector<float> a1((size_t) nslices * (size_t) s.k);
+                for (int64_t sl = 0; sl < nslices; ++sl) {
+                    memcpy(&a1[(size_t) (sl * s.k)], &act[(size_t) ((sl * s.ncols + c) * s.k)], (size_t) s.k * sizeof(float));
+                }
+                std::vector<float> o1;
+                bool rp1 = false;
+                if (!run_matmul_nd(be1, snb, s1, wplain, a1, o1, &rp1) || !rp1) {
+                    fail("nd: n=1 run failed", 0.0, 1.0);
+                    continue;
+                }
+                for (int64_t sl = 0; sl < nslices; ++sl) {
+                    for (int64_t r = 0; r < s.nrows; ++r) {
+                        const float got  = o_snb[(size_t) ((sl * s.ncols + c) * s.nrows + r)];
+                        const float want = o1[(size_t) (sl * s.nrows + r)];
+                        if (memcmp(&got, &want, 4) != 0) {
+                            fail("nd: batch invariance", got, want);
+                        }
+                    }
+                }
+            }
+        }
+        g_nd_exact_n += n_exact;
+        printf("    k=%4lld rows=%3lld w=[%lld,%lld] src1=[%lld,%lld]%s cols=%2lld  repacked=%s  bit-identical to 2-D R4: %ld/%zu"
+               "  max |snb-plain| / sum|a*b| = %.3g\n",
+               (long long) s.k, (long long) s.nrows, (long long) s.ne02, (long long) s.ne03, (long long) s.ne12,
+               (long long) s.ne13, s.permuted ? " permuted" : "         ", (long long) s.ncols, rp_snb ? "yes" : "NO",
+               n_exact, o_snb.size(), max_rel);
+    }
+
+    if (be1) ggml_backend_free(be1);
+    if (be2) ggml_backend_free(be2);
+    if (be3) ggml_backend_free(be3);
+    return ok;
+}
+
 int main() {
     printf("test-q8-0-tg-snb: Q8_0_R4 repack + GEMV + PP paths (SNB: AVX1 float, 128-bit int)\n");
     printf("  group_bytes(5120) = %zu  tensor_bytes(5120, 5120) = %zu  act_col_stride(5120) = %zu\n",
@@ -629,6 +857,60 @@ int main() {
     }
     if (!ab_seen) {
         printf("  op-level A/B skipped: CPU_SNB_Q8_0 not registered in the loaded CPU backend\n");
+    }
+
+    // batched weights (task 081): DSV4.1 wo_a shape class (permuted src1, one weight slice per dst slice),
+    // broadcast (r2 = 2), 4-D broadcast (r3 = 2), across GEMV (1..4), per-column (5..16) and PP GEMM (>= 17)
+    if (ab_seen) {
+        printf("  batched src0 (task 081), weight in CPU_SNB_Q8_0 vs the 2-D R4 path per slice and the plain path:\n");
+        const nd_shape nd_cases[] = {
+            // k, rows, ne02, ne03, ncols, ne12, ne13, permuted
+            { 128, 32, 2, 1,  1, 2, 1, true  },   // tiny deepseek41 wo_a: [128, 32, 2], decode
+            { 128, 32, 2, 1,  3, 2, 1, true  },
+            { 128, 32, 2, 1,  9, 2, 1, true  },   // spec-decoding verification batch
+            { 128, 32, 2, 1, 16, 2, 1, true  },
+            { 128, 32, 2, 1, 17, 2, 1, true  },   // PP GEMM, 1-column tail
+            { 128, 32, 2, 1, 33, 2, 1, true  },
+            {  96,  8, 2, 1,  1, 4, 1, true  },   // broadcast r2 = 2
+            {  96,  8, 2, 1,  5, 4, 1, true  },
+            {  96,  8, 2, 1, 19, 4, 1, true  },
+            {  64, 12, 2, 2,  2, 2, 4, false },   // 4-D, r3 = 2
+            {  64, 12, 2, 2, 17, 2, 4, false },
+            {  32,  4, 8, 1,  1, 8, 1, true  },   // many slices, one group each (thread split across slices)
+            { 512, 64, 8, 1,  1, 8, 1, true  },   // DSV4.1 group count (8), decode
+        };
+        for (const nd_shape & s : nd_cases) {
+            op_level_nd(s);
+        }
+        printf("  batched: %ld output elements bit-identical to the 2-D R4 kernel on their slice\n", g_nd_exact_n);
+
+        // a batched weight with ne01 % 4 != 0 is not repacked (per-slice padding would add bytes): plain copy,
+        // plain kernel, bit-identical to the plain CPU buffer
+        ggml_backend_buffer_type_t snb = nullptr;
+        find_snb_buft(&snb);
+        const nd_shape     s = { 64, 6, 2, 1, 3, 2, 1, true };
+        std::vector<uint8_t> wq((size_t) 12 * 2 * 34);
+        for (int64_t r = 0; r < 12; ++r) {
+            std::vector<float>   row(64);
+            std::vector<uint8_t> q;
+            std::vector<float>   d;
+            rnd(row, (uint32_t) (7 * r + 1), 1.0f);
+            quantize_q8_0(row.data(), 64, q, d);
+            memcpy(&wq[(size_t) r * 68], q.data(), 68);
+        }
+        std::vector<float> a((size_t) 6 * 64);
+        rnd(a, 99, 1.0f);
+        std::vector<float> o_s, o_p;
+        bool rp_s = true, rp_p = true;
+        ggml_backend_t be = cpu_backend(1);
+        const bool ok_s = be && run_matmul_nd(be, snb, s, wq, a, o_s, &rp_s);
+        const bool ok_p = be && run_matmul_nd(be, ggml_backend_cpu_buffer_type(), s, wq, a, o_p, &rp_p);
+        if (!ok_s || !ok_p || rp_s || o_s.size() != o_p.size() || memcmp(o_s.data(), o_p.data(), o_s.size() * 4) != 0) {
+            fail("nd: rows % 4 != 0 must stay plain", rp_s ? 1.0 : 0.0, 0.0);
+        } else {
+            printf("    k=  64 rows=  6 w=[2,1] (rows %% 4 != 0): not repacked, bit-identical to the plain buffer\n");
+        }
+        if (be) ggml_backend_free(be);
     }
     if (g_old_n) {
         printf("  %ld rows: new kernel vs old vec_dot float rounding: max rel %.3g, mean rel %.3g\n",
