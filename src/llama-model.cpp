@@ -1929,8 +1929,8 @@ static std::vector<llama_numa_profile_node> numa_load_nodes(int n, const char * 
     return nodes;
 }
 
-static void numa_load_verify(const llama_model_loader & ml, const llama_model_params & params,
-                             const llama_hparams & hparams, llm_arch arch, int n) {
+static uint64_t numa_load_verify(const llama_model_loader & ml, const llama_model_params & params,
+                                 const llama_hparams & hparams, llm_arch arch, int n) {
     auto nodes = numa_load_nodes(n, params.numa_plan_profile, params.numa_plan_dry_run);
     std::vector<llama_numa_load_item> items;
     for (const auto & entry : ml.ctx_map) {
@@ -1938,6 +1938,7 @@ static void numa_load_verify(const llama_model_loader & ml, const llama_model_pa
         const bool repl = buft == ggml_backend_cpu_numa_repl_buffer_type() ||
                           buft == ggml_backend_cpu_numa_repl_packed_buffer_type();
         const bool shard = buft == ggml_backend_cpu_numa_shard_buffer_type();
+        const bool rows = buft != nullptr && buft == ggml_backend_cpu_numa_rows_buffer_type();
         for (auto * t = ggml_get_first_tensor(entry.second.get()); t; t = ggml_get_next_tensor(entry.second.get(), t)) {
             if (t->view_src) {
                 continue; // alias, not an additional physical allocation
@@ -1946,12 +1947,16 @@ static void numa_load_verify(const llama_model_loader & ml, const llama_model_pa
             const uint64_t size = ggml_backend_buft_get_alloc_size(buft, t);
             const uint64_t padded = (size + align - 1) / align * align;
             llama_numa_load_item item{t->name, repl ? LLAMA_NUMA_PLACE_REPLICATE :
-                         shard ? LLAMA_NUMA_PLACE_SHARD_ROWS : LLAMA_NUMA_PLACE_INTERLEAVE,
+                         shard || rows ? LLAMA_NUMA_PLACE_SHARD_ROWS : LLAMA_NUMA_PLACE_INTERLEAVE,
                          std::vector<uint64_t>(n)};
-            item.preferred = shard ? LLAMA_NUMA_PLACE_SHARD_ROWS : llama_numa_load_preference(t->name, t->ne);
+            item.cls = shard ? LLAMA_NUMA_LOAD_EXPERTS : llama_numa_load_class_of(t->name, t->ne);
             for (int i = 0; i < n; ++i) {
                 if (shard) {
                     item.node_bytes[i] = ggml_backend_cpu_numa_shard_alloc_size(t, i);
+                } else if (rows) {
+                    // task 076: node i's row range (page-aligned, the last node holds the tail page),
+                    // bound to node i by CPU_NUMA_ROWS before the loader writes it
+                    item.node_bytes[i] = ggml_backend_cpu_numa_rows_alloc_size(t, i);
                 } else if (repl) {
                     item.node_bytes[i] = padded;
                 } else {
@@ -2007,15 +2012,19 @@ static void numa_load_verify(const llama_model_loader & ml, const llama_model_pa
     }
     const uint64_t kv = kv_per_token && ctx > UINT64_MAX / kv_per_token ?
                         UINT64_MAX : ctx * kv_per_token;
-    // KV is single-copy and allocated under the interleave policy. Still reserve the
-    // whole estimate on each node: multiple small state allocations need not stripe
-    // perfectly. The budget check never assumes KV is replicated in physical memory.
+    // Task 076: the KV caches (and DSV4 compressor state) are replicated per node (CPU_NUMA_KV, #57),
+    // so every node holds one full copy: the whole estimate is reserved on each node. With
+    // GGML_NUMA_REPL_KV=0 the single copy is interleaved and the same reserve is conservative.
+    // The context compares its actual per-node KV bytes with this reserve (llama_context).
     const auto budget = llama_numa_load_check(nodes, items, kv);
     const std::string summary = llama_numa_load_summary(nodes, budget);
     std::fprintf(stderr, "%s", summary.c_str());
-    std::fprintf(stderr, "NUMA plan: KV reserve (conservative per-node estimate)=%" PRIu64 " bytes\n", kv);
+    std::fprintf(stderr, "NUMA plan: KV reserve=%" PRIu64 " bytes per node (%s; F32 estimate at n_ctx=%" PRIu64 ")\n",
+            kv, ggml_backend_cpu_numa_kv_buffer_type() ? "one CPU_NUMA_KV replica per node" :
+                                                         "single copy interleaved, GGML_NUMA_REPL_KV=0", ctx);
     for (const char * name : {"GGML_NUMA_REPL_MAX_MIB", "GGML_NUMA_REPL_EXPERTS",
-                             "GGML_NUMA_SHARD_EXPERTS", "GGML_NUMA_REPACK"}) {
+                             "GGML_NUMA_SHARD_EXPERTS", "GGML_NUMA_REPACK",
+                             "GGML_NUMA_ROWS", "GGML_NUMA_REPL_KV"}) {
         if (const char * value = std::getenv(name)) {
             std::fprintf(stderr, "NUMA plan override: %s=%s\n", name, value);
         }
@@ -2029,6 +2038,7 @@ static void numa_load_verify(const llama_model_loader & ml, const llama_model_pa
         std::fprintf(stderr, "%s\n", error);
         throw std::runtime_error(error);
     }
+    return kv;
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -2213,7 +2223,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     load_prec_policy(ml);
 
     if (plan_numa && (!ml.no_alloc || params.numa_plan_dry_run)) {
-        numa_load_verify(ml, params, hparams, arch, numa_nodes);
+        numa_plan_kv_reserve = numa_load_verify(ml, params, hparams, arch, numa_nodes);
         if (params.numa_plan_dry_run) {
             return true; // no mmap, no weight allocation, no tensor reads
         }

@@ -550,6 +550,23 @@ llama_context::llama_context(
 
         numa_load_interleave interleave(model.no_alloc() ? 0 : ggml_backend_cpu_numa_repl_n_replicas());
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // task 076: plan = execution for the KV caches. The load plan reserved one KV copy per node; the
+        // CPU_NUMA_KV replica buffers hold exactly one copy per node, so their size is the per-node KV bytes.
+        ggml_backend_buffer_type_t kv_buft = ggml_backend_cpu_numa_kv_buffer_type();
+        if (memory && kv_buft && model.numa_plan_kv_reserve > 0) {
+            uint64_t kv_node = 0;
+            for (const auto & [buft, size] : memory->memory_breakdown()) {
+                if (buft == kv_buft) {
+                    kv_node += size;
+                }
+            }
+            const bool over = kv_node > model.numa_plan_kv_reserve;
+            llama_log_internal(over ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO,
+                "%s: NUMA plan: KV actual=%" PRIu64 " bytes per node (CPU_NUMA_KV, x%d), reserved=%" PRIu64 "%s\n",
+                __func__, kv_node, ggml_backend_cpu_numa_repl_n_replicas(), model.numa_plan_kv_reserve,
+                over ? " - EXCEEDS the load plan's reserve (larger context than planned?)" : "");
+        }
     }
 
     // init backends
@@ -4269,14 +4286,24 @@ void llama_context::perf_reset() {
     // note: the reallocation counters are not reset - they track the lifetime totals for this context
 }
 
+// task 076: NUMA replica buffer types hold one copy per node; report the RAM they really use (#57 follow-up)
+static size_t llama_numa_copies(ggml_backend_buffer_type_t buft) {
+    const int n = ggml_backend_cpu_numa_repl_n_replicas();
+    if (n > 1 && buft != nullptr && (buft == ggml_backend_cpu_numa_repl_buffer_type() ||
+            buft == ggml_backend_cpu_numa_repl_packed_buffer_type() || buft == ggml_backend_cpu_numa_kv_buffer_type())) {
+        return (size_t) n;
+    }
+    return 1;
+}
+
 llama_memory_breakdown llama_context::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
     for (const auto & [buft, size] : model.memory_breakdown()) {
-        ret[buft].model += size;
+        ret[buft].model += size * llama_numa_copies(buft);
     }
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
-            ret[buft].context += size;
+            ret[buft].context += size * llama_numa_copies(buft);
         }
     }
     if (moe_cache) {
