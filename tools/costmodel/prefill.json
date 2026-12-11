@@ -4,9 +4,9 @@
   "keep_window_extra": 0,
   "weights": {
     "q8_0": {
-      "mac_per_cycle": 4.62,
+      "mac_per_cycle": 6.759075907590759,
       "assumed": false,
-      "source": "Task 065 (#45) uiCA 27.71 cycles per 128 MAC.column (earlier #39 28.86): main's Q8_0_R4 PP path (task 020, snb-q8_0-gemv.h snb_q8_0_gemm_q8: one column at a time, the 4 fp16 block scales re-converted per column), gcc 14 -O3 -march=sandybridge, task 039. Before #32 (llamafile tinyBLAS_Q0_AVX gemm<4,2>): 53.00 per 256 = 4.83."
+      "source": "#69 GCC SNB uiCA 512 MAC / 75.75 cycles, ggml/src/ggml-cpu/arch/x86/snb-q8_0.cpp:75; #73 uses the same kernel for grouped wo_a. Historical plain tinyBLAS 4.83 MAC/c."
     },
     "mxfp4": {
       "cycles_per_1024_mac_col": {"1": 133.0, "2": 108.0, "3": 104.3, "4": 103.0, "gemm4": 103.2, "gemm8": 101.0},
@@ -14,16 +14,16 @@
       "source": "uiCA -arch SNB, gcc 14 -O3: R4 GEMV n=1..4 (docs/research/kernel-mxfp4-tg.md: 7.7 w/cycle at n=1, 54.00/78.25/103.00 cycles per 256 x n) and R4 GEMM NCP=4 202.00 cycles per 2048 MAC.col (kernel-mxfp4-pp.md sec. 6); gemm4 = clang NCP=2 105.25 scaled by the gcc/clang ratio of NCP=4 (assumed)"
     },
     "q4_k": {
-      "mac_per_cycle": 8.92,
+      "mac_per_cycle": 11.425383542538354,
       "unpack_cycles_per_weight": 0.0,
       "assumed": false,
-      "source": "Task 065 (#45) GCC uiCA 459.25 cycles / 4096 MAC for Q4_K R4 four-column chunks; no per-call weight unpack. Earlier plain tiled kernel was an assumed 7.5 MAC/c."
+      "source": "#58 GCC SNB uiCA 8192 MAC / 717 cycles, ggml/src/ggml-cpu/repack.cpp:6431,6505. No per-call weight unpack; small expert batches keep GEMV."
     },
     "q6_k": {
-      "mac_per_cycle": 6.3,
+      "mac_per_cycle": 4.969366090385199,
       "unpack_cycles_per_weight": 0.0,
       "assumed": false,
-      "source": "Task 034 (#31), Q6_K R4 two-row x four-column PP kernel; GLM lm_head uses the one-column 4.27 w/c rate instead."
+      "source": "#74 GCC SNB uiCA 4096 MAC / 824.25 cycles for both row pairs, ggml/src/ggml-cpu/arch/x86/repack.cpp:6975. GLM's single output row uses batch-1 GEMV instead."
     },
     "f32": {
       "mac_per_cycle": 6.0,
