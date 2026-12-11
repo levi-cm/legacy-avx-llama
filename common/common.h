@@ -810,6 +810,7 @@ struct common_params {
     llama_progress_callback load_progress_callback = NULL;
     void *                  load_progress_callback_user_data = NULL;
     bool no_alloc = false; // Don't allocate model buffers
+    bool numa_plan_dry_run = false; // Print NUMA load plan and exit
 
     // TTS params
     std::string tts_lang = "";
