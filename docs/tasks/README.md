@@ -43,6 +43,11 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 7. **ISA oracle on PCAlina:** Intel SDE
    `C:\Users\alina\levi-cm-projects\legacy-avx-llama\.dev\sde-external-10.13.1-2026-07-28-win\sde.exe -snb -- <prog> <args>`.
    Check the exit code. SDE prints a message and stops on an instruction SNB lacks.
+   The gate's `tbo.sh --sde-subset` uses small representative repack shapes (task 061), plus
+   the dedicated per-format kernel and MXFP4 fused-GLU tests. For changes to a repack layout,
+   kernel or dispatch, also run the full repack shape set (not part of the routine gate):
+   `bash scripts/oracle-run.sh --timeout 4200 -- bash scripts/tbo.sh --sde-full-repack`.
+   The existing `--native-full` remains the unfiltered native numerics suite.
 8. **Linux oracle (Athlon X4, Void Linux, weak + shared CPU):** `bash C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/ssh/athlon.sh '<posix script>'`
    runs a script there, `.dev/ssh/athlon-cp.sh <local> <remote>` copies a file. It has gcc, clang,
    cmake, `qemu-x86_64` (always `-cpu SandyBridge`; without it QEMU runs AVX2 fine). Its own CPU has no
