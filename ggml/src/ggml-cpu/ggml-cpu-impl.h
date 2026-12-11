@@ -38,7 +38,7 @@ struct ggml_cpu_src1_pack {
 struct ggml_cpu_r4_pack {
     size_t stride;
     int64_t block_size;
-    void (*quantize)(const float *, void *, int64_t, int64_t);
+    void (*quantize)(const float *, void *, int64_t, int64_t, int64_t); // block range + full row width
 };
 
 struct ggml_cpu_norm_pack {

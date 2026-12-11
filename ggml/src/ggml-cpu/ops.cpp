@@ -4444,7 +4444,7 @@ static void ggml_compute_forward_rms_norm_f32(
                             if (pack.from_float) {
                                 pack.from_float(tmp, packed_row + b0*pack.block_bytes, n);
                             } else {
-                                pack.r4.quantize(tmp, packed_row, b0, b1);
+                                pack.r4.quantize(tmp, packed_row, b0, b1, ne00);
                             }
                         }
                         if (keep_f32) {

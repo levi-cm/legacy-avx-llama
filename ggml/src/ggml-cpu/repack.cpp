@@ -5315,7 +5315,8 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
     }
 
     bool norm_pack(const ggml_tensor * op, ggml_cpu_r4_pack & pack) const override {
-        pack = { ggml_mxfp4_r4_snb_act_stride(op->src[1]->ne[0]), QK_MXFP4, ggml_mxfp4_r4_snb_quantize_act };
+        pack = { ggml_mxfp4_r4_snb_act_stride(op->src[1]->ne[0]), QK_MXFP4,
+            [](const float * x, void * y, int64_t b0, int64_t b1, int64_t) { ggml_mxfp4_r4_snb_quantize_act(x, y, b0, b1); } };
         return true;
     }
 
@@ -5945,7 +5946,8 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
     }
 
     bool norm_pack(const ggml_tensor * op, ggml_cpu_r4_pack & pack) const override {
-        pack = { P::act_stride(op->src[1]->ne[0]), P::act_qk, P::quantize_act };
+        pack = { P::act_stride(op->src[1]->ne[0]), P::act_qk,
+            [](const float * x, void * y, int64_t b0, int64_t b1, int64_t) { P::quantize_act(x, y, b0, b1); } };
         return true;
     }
 
@@ -6214,7 +6216,8 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
     }
 
     bool norm_pack(const ggml_tensor * op, ggml_cpu_r4_pack & pack) const override {
-        pack = { ggml_q4_K_r4_snb_act_stride(op->src[1]->ne[0]), QK_K, ggml_q4_K_r4_snb_quantize_act };
+        pack = { ggml_q4_K_r4_snb_act_stride(op->src[1]->ne[0]), QK_K,
+            [](const float * x, void * y, int64_t b0, int64_t b1, int64_t) { ggml_q4_K_r4_snb_quantize_act(x, y, b0, b1); } };
         return true;
     }
 

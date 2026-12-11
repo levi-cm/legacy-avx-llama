@@ -380,14 +380,14 @@ static void set_norm_pack(bool enabled) {
 #endif
 }
 
-static ggml_backend_buffer_type_t find_repack_buft() {
+static ggml_backend_buffer_type_t find_repack_buft(const char * name = "CPU_REPACK") {
     ggml_backend_reg_t reg = ggml_backend_cpu_reg();
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
     auto extra = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg,
         "ggml_backend_dev_get_extra_bufts");
     if (extra) {
         for (auto b = extra(dev); b && *b; ++b) {
-            if (strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
+            if (strcmp(ggml_backend_buft_name(*b), name) == 0) {
                 return *b;
             }
         }
@@ -401,6 +401,7 @@ static const uint8_t * align64(const uint8_t * ptr) {
 
 static size_t norm_r4_stride(ggml_type type, int64_t k) {
     switch (type) {
+        case GGML_TYPE_Q8_0: return ((size_t) (k/32)*132 + 63) & ~(size_t) 63;
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_IQ4_NL: return (size_t) ((k/32 + 1)/2)*320;
@@ -412,7 +413,8 @@ static size_t norm_r4_stride(ggml_type type, int64_t k) {
 
 static void test_norm_pack(int n_threads, int64_t rows, ggml_type type,
         ggml_backend_buffer_type_t buft, bool r4, bool with_mul, bool shared, bool expert = false) {
-    const int64_t k = 512, n = 16;
+    const int64_t k = 512;
+    const int64_t n = buft && strcmp(ggml_backend_buft_name(buft), "CPU_NUMA_SHARD") == 0 ? 128 : 16;
     std::mt19937 rng(66);
     auto * ctx = new_ctx();
     auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
@@ -483,7 +485,9 @@ static void test_norm_pack(int n_threads, int64_t rows, ggml_type type,
             if (r4) {
                 // Task 018 reserves four slots; the disabled R4 kernel's activation
                 // scratch follows them, aligned to 64 B (the real consumer quantizer).
-                memcpy(expected.data(), align64(work.data() + 4*plan.src1_pack_size), bytes);
+                const uint8_t * scratch = work.data() + 4*plan.src1_pack_size;
+                // Q8_0_A4 consumer uses the raw wdata base; other R4 paths align it.
+                memcpy(expected.data(), type == GGML_TYPE_Q8_0 ? scratch : align64(scratch), bytes);
             } else {
                 auto from_float = ggml_get_type_traits_cpu(dot)->from_float;
                 for (int64_t row = 0; row < rows; ++row) {
@@ -540,8 +544,11 @@ int main(int argc, char ** argv) {
     }
     ggml_backend_t backend = ggml_backend_cpu_init();
     const auto repack = find_repack_buft();
+    const auto snb_q8 = find_repack_buft("CPU_SNB_Q8_0");
+    const auto packed_replica = numa ? ggml_backend_cpu_numa_repl_packed_buffer_type() : nullptr;
+    const auto shard = numa ? ggml_backend_cpu_numa_shard_buffer_type() : nullptr;
     const auto replica = numa ? ggml_backend_cpu_numa_repl_buffer_type() : nullptr;
-    if (numa && !replica) {
+    if (numa && (!replica || !packed_replica || !shard)) {
         printf("FAIL: NUMA replication unavailable\n");
         return 1;
     }
@@ -566,11 +573,16 @@ int main(int argc, char ** argv) {
                 }
                 test_norm_pack(t, rows, GGML_TYPE_Q8_0, nullptr, false, mul, true, true);
                 test_norm_pack(t, rows, GGML_TYPE_Q4_K, nullptr, false, mul, false, true);
+                if (snb_q8) {
+                    test_norm_pack(t, rows, GGML_TYPE_Q8_0, packed_replica ? packed_replica : snb_q8, true, mul, rows == 7);
+                }
                 if (repack) {
                     for (auto type : { GGML_TYPE_MXFP4, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL,
                                        GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS }) {
-                        test_norm_pack(t, rows, type, repack, true, mul, rows == 7);
-                        test_norm_pack(t, rows, type, repack, true, mul, false, true);
+                        const auto dense_buft = type == GGML_TYPE_MXFP4 && packed_replica ? packed_replica : repack;
+                        const auto expert_buft = type == GGML_TYPE_MXFP4 && shard ? shard : repack;
+                        test_norm_pack(t, rows, type, dense_buft, true, mul, rows == 7);
+                        test_norm_pack(t, rows, type, expert_buft, true, mul, false, true);
                     }
                 }
             }

@@ -137,6 +137,22 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
     }
 
     // ---- kernels ----
+    bool norm_pack(const ggml_tensor * op, ggml_cpu_r4_pack & pack) const override {
+        if (op->op != GGML_OP_MUL_MAT || !layout_supports_op(op)) {
+            return false;
+        }
+        pack = { snb_q8_0_act_col_stride(op->src[1]->ne[0]), SNB_Q8_0_QK,
+            [](const float * x, void * y, int64_t b0, int64_t b1, int64_t k) {
+                // The norm producer emits at most 256 floats per chunk. Use the
+                // same Q8_0 quantizer and expansion as the unfused consumer.
+                snb_q8_0_block tmp[256/SNB_Q8_0_QK];
+                GGML_ASSERT(b1 - b0 <= 256/SNB_Q8_0_QK);
+                ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(x, tmp, (b1 - b0)*SNB_Q8_0_QK);
+                snb_q8_0_expand_act(k, tmp, y, b0, b1);
+            } };
+        return true;
+    }
+
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) override {
         if (op->op == GGML_OP_GET_ROWS) {
             size = 0;   // dequantizes straight into dst
@@ -224,6 +240,8 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
         const size_t    act_stride = snb_q8_0_act_col_stride(k);
 
         const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+        uint8_t * published = (uint8_t *) ggml_cpu_src1_pack_get_r4(params, src1, GGML_TYPE_Q8_0,
+            act_stride * ggml_nrows(src1), true);
 
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
         for (int64_t i12 = 0; i12 < ne12; ++i12) {
@@ -234,11 +252,15 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
             uint8_t * scratch = act + (size_t) ncols * act_stride +
                                 (size_t) ith * snb_q8_0_act_scratch_bytes(k);
 
-            for (int64_t c = ith; c < ncols; c += nth) {
-                snb_q8_0_pack_act(k, (const float *) ((const char *) x + c * nb11),
-                                  act + (size_t) c * act_stride, scratch, from_float);
+            if (published) {
+                act = published + (size_t) (i12 + ne12*i13)*ncols*act_stride;
+            } else {
+                for (int64_t c = ith; c < ncols; c += nth) {
+                    snb_q8_0_pack_act(k, (const float *) ((const char *) x + c * nb11),
+                                      act + (size_t) c * act_stride, scratch, from_float);
+                }
+                ggml_barrier(params->threadpool);
             }
-            ggml_barrier(params->threadpool);
 
             if (ncols <= 4) {
                 snb_q8_0_gemv(k, nrows, (int) ncols, w, act, act_stride, out, dst_col,

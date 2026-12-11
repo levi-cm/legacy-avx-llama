@@ -164,27 +164,33 @@ static inline void snb_q8_0_repack(int64_t k, int64_t nrows, const void * src, v
 // ---------------------------------------------------------------------------------------------
 typedef void (*snb_q8_0_from_float_t)(const float * x, void * vy, int64_t k);
 
-static inline void snb_q8_0_pack_act(int64_t k, const float * x, void * dst, void * scratch,
-                                     snb_q8_0_from_float_t from_float) {
+// Expand a range of ordinary Q8_0 blocks into a full activation column. Its
+// scales follow all the quants, so the full row width is required.
+static inline void snb_q8_0_expand_act(int64_t k, const struct snb_q8_0_block * tmp, void * dst,
+                                      int64_t b0, int64_t b1) {
     const int64_t nb  = snb_q8_0_nblocks(k);
     uint8_t *     dq  = (uint8_t *) dst;                          // nb * 128 B
     float *       ds  = (float *)   (dq + (size_t) nb * SNB_Q8_0_QRUN);  // nb * 4 B
 
-    struct snb_q8_0_block * tmp = (struct snb_q8_0_block *) scratch;
-    from_float(x, tmp, k);
-
-    for (int64_t b = 0; b < nb; ++b) {
+    for (int64_t b = b0; b < b1; ++b) {
         // one fp32 scale per block per column (activation side: scratch, no weight bytes)
         float d4[4];
-        _mm_storeu_ps(d4, ggml_snb_f16_to_f32_x4(&tmp[b].d));
+        _mm_storeu_ps(d4, ggml_snb_f16_to_f32_x4(&tmp[b - b0].d));
         ds[b] = d4[0];
         for (int j = 0; j < 8; ++j) {
             int32_t v;
-            memcpy(&v, tmp[b].qs + 4 * j, 4);
+            memcpy(&v, tmp[b - b0].qs + 4 * j, 4);
             const __m128i q = _mm_set1_epi32(v);   // same 4 values in all four row slots
             _mm_storeu_si128((__m128i *) (dq + (size_t) b * SNB_Q8_0_QRUN + 16 * j), q);
         }
     }
+}
+
+static inline void snb_q8_0_pack_act(int64_t k, const float * x, void * dst, void * scratch,
+                                     snb_q8_0_from_float_t from_float) {
+    struct snb_q8_0_block * tmp = (struct snb_q8_0_block *) scratch;
+    from_float(x, tmp, k);
+    snb_q8_0_expand_act(k, tmp, dst, 0, snb_q8_0_nblocks(k));
 }
 
 // ---------------------------------------------------------------------------------------------
