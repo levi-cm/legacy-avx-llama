@@ -60,6 +60,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 10. **PR body = report.** Sections: Summary · Files · Commands run (exact, with trimmed output and exit
    codes) · Oracle results (SDE/QEMU, scan, tests, KLD if numerics) · Budget/model numbers if any ·
    Open questions · Follow-ups. Say plainly what you could not run or verify.
+10b. **Disk:** when done, delete your `.dev/build-*` and `tmp/` (PCAlina ran out of disk with ~80 lane build dirs).
 11. **Finish** with one line: `PR <url>, head <sha>, gate: <what you ran and its result>`.
 
 ## Shared resources
@@ -126,7 +127,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | merged #28 |
 | 027 | scan-object-attribution | B | (001) | open |
 | 028 | tiny-ops-round2 | B | (017) | merged #20 |
-| 029 | kit-e2e-qemu | B | (011, 001, 007) | open |
+| 029 | kit-e2e-qemu | B | (011, 001, 007) | merged #65 |
 | 030 | mxfp4-pp-gemm | M3 | (008) | merged #21 |
 | 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | merged #27 |
 | 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | merged #29 |
@@ -140,7 +141,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | merged #42 |
 | 041 | fa-decode-kv-split | M3 | (026) | merged #66 |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
-| 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
+| 043 | q8_0-pp-gemm | M3 | (032, 034) | PR #69 (gating) |
 | 045 | iq4-q4_0-pp-gemm | M3 | (035) | merged #39 |
 | 046 | fa-prefill-residual | invest. | (039) | merged #51 (path ON) |
 | 048 | indexer-prefill-gemm | M3 | (016, 039) | merged #50 |
