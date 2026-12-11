@@ -28,6 +28,42 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **079 merged (#71)** (Opus), server request limits on by default:
+  - `-n` is a hard cap; a request's `max_tokens` / `n_predict` can only lower it (`-n -1` keeps the old behaviour);
+  - `--n-probs-max` (default 20) clamps `n_probs` / `logprobs`;
+  - `GET /slots` is off by default (501); with `--slots` it shows counts, settings and state, never prompt or text,
+    even with `LLAMA_SERVER_SLOTS_DEBUG`.
+
+  `server-lan-check` covers it. Rebased by the orchestrator onto #85 and #80 (kit README/serve.sh and UPSTREAM.md
+  conflicts resolved).
+- 2026-12-11 · **087 merged (#84)** (Astra → Sol), GCC gate on the Athlon:
+  - `scripts/gate-linux-remote.sh` sends a commit to the Athlon;
+  - `gate.sh --athlon` builds and ELF-scans every target with GCC and runs a bounded QEMU SandyBridge subset;
+  - the dr_flac `lzcnt` exception is now also in `libmtmd.so`;
+  - GCC warning fixes: non-const `ggml_compute_params *` instead of casting const away, and `offsetof` in the barrier
+    assert.
+
+  It merged with #75's FA test kept. Gate: train A = main + #71 + #84, on PCAlina, PASS (608/608 SDE subset,
+  server-lan-check, graph-ref, numa-spec). The post-merge Athlon run is in progress.
+- 2026-12-11 · **090 merged (#80)** (Sol), upstream scan 2 (`d317870..64812a7`). It picked:
+  - router `/models/unload?wait=1` (sync wait);
+  - the `bilge` pre-tokenizer (llama3 split without contractions);
+  - LFM2 embedding outputs (skip the LM head for pooled or dense-projected embeddings).
+
+  It deferred Cohere Transcribe 2.0 and skipped Vulkan, macOS CI and LFM3 Hexagon. Gate on #80 + main PASS after a
+  clean rebuild (the first run linked against the truncated lib from the outage).
+- 2026-12-11 · **082 merged (#75)** (Astra), Q8_0 FA decode with 4 V rows per pass. The VKQ accumulators stay in
+  registers across 4 consecutive keys until the next softmax rescale. The add order is unchanged, so logits are
+  bit-identical to main on both tiny models (3 093 decode cases). GCC uiCA per key × 32 V values went from 35.2 → 29.5
+  cycles (4 heads) and 64.0 → 49.5 (8 heads); MSVC from 35.6 → 33.0 and 64 → 55. VKQ stores per key went from 16 → 4
+  (4 heads). Gate on #75 + main PASS.
+- 2026-12-11 · **095 merged (#91)**, owner first-run guide `docs/OWNER-RUN.md` (linked from README and kit README).
+  `server.env` now quotes paths with `%q`. Kit tests OK.
+- 2026-12-11 · **D35 / D36**:
+  - D35 is the PCAlina load cap: ≤ ~8 of 12 cores; 1 compile; 2 run slots; 1 gate at a time, run by the orchestrator;
+    lanes run targeted tests only. Reserve files block older script copies.
+  - D36 (owner): Codex is back. Sol lanes run at medium / priority, ≤ 4 at once, paced to last until 2026-12-18.
+    Running: 084 v3 (MTP indexer), 098 rebase (#79), 093 rebase (#88), 085 rebase (#76).
 - 2026-12-11 · **Gatekeeping after the outage**: Codex lanes are down, so the orchestrator gates the pushed branches in
   stacked trains on main. Train A is main + #71 (079 server request limits, rebased onto #85 with the kit conflicts resolved)
   + #84 (087 Athlon GCC gate). Train B is train A + #75 (082) + #80 (090) + #86 (083) + #89 (086) + #87 (099) + #90 (091).
