@@ -1275,6 +1275,12 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         return false;
     }
 
+    // task 055: with `--numa replicate` a large table is kept resident and row-sharded by node (CPU_NUMA_ROWS,
+    // each node's rows mbind-ed to it); auto mode only reads lazily when nothing places the table
+    if (mode == LLAMA_LAZY_MODE_AUTO && llama_numa_rows_active()) {
+        return false;
+    }
+
     if (!llama_mmap::SUPPORTED) {
         LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
                 __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
