@@ -96,7 +96,7 @@ repo proves equality to a path that is tested.
 | block | reference (GLM-tf unless noted) | ours (`glm-dsa.cpp`) | verdict | coverage |
 |---|---|---|---|---|
 | embedding, layer norms, final norm, head | no scaling; pre-norm RMSNorm eps 1e-5; untied head (L49-62, L668-701, L746) | `:235, 251, 413, 464-481` | equal | tested |
-| q path | `q_resid = q_a_layernorm(q_a_proj x)`; `q = q_b_proj`, per head `[nope 192 | rope 64]` (L416-470) | `:256-260, 328-341` | equal; latent norm eps: HF 1e-6, vLLM 1e-5, ours 1e-5 → open question (harmless: variance of a 2048-wide latent ≫ 1e-5) | tested |
+| q path | `q_resid = q_a_layernorm(q_a_proj x)`; `q = q_b_proj`, per head `[nope 192 | rope 64]` (L416-470); latent norms `q_a_layernorm` / `kv_a_layernorm` eps **1e-6** (class default, L49, L416, L424) | `:256-260, 328-341`; latent norms `glm_dsa_latent_norm` with `f_norm_rms_eps_latent` | equal since task 080 (was 1e-5 = `rms_norm_eps`, as vLLM; see difference #4) | tested (`glm-latvar`, planted `latent_eps_1e5` caught) |
 | kv path | `ckv = kv_a(x)` = `[latent 512 | k_rope 64]`, norm on the latent only, `kv_b` → `[k_nope 192 | v 256]` per head | absorbed MQA form: `q_nope·wk_b` against the cached latent, `wv_b` after attention `:343-402` | equal (absorption is exact reassociation; DS32 uses the same form) | tested (expanded reference vs our absorbed graph) |
 | RoPE | interleaved (`rope_interleave: true`), θ 8e6, no scaling, MLA rope part last | `ROPE_TYPE_NORM` (`llama-model.cpp:4103`), `:359-362` | equal | tested (planted `attn_neox_rope` caught) |
 | scale | `qk_head_dim^-0.5` = 256^-0.5, no mscale (`rope_type default`) (L437) | `:224-229` (mscale 1 without YaRN) | equal | tested (tiny: 96^-0.5) |
@@ -130,9 +130,37 @@ repo proves equality to a path that is tested.
 | 1 | GLM indexer `k_norm` LayerNorm eps 0 instead of 1e-6 (`glm-dsa.cpp`, `f_norm_eps` never set) | **bug** | fixed (`glm-dsa.cpp:34`); test fails without the fix (rel err 8.1 / 8.4) and passes with it (6e-8) |
 | 2 | GLM MTP layer: dense attention, no indexer; no `e[pos==0]=0` | draft-only | harmless for output; follow-up (acceptance and long-context cost) |
 | 3 | GLM router `clamp(Σ, 6.1e-5)` vs `Σ + 1e-20` | unreachable | harmless |
-| 4 | GLM q/kv latent RMSNorm eps 1e-5 (vLLM) vs 1e-6 (HF) | ambiguous in the references | harmless; open question |
+| 4 | GLM q/kv latent RMSNorm eps 1e-5 (vLLM) vs 1e-6 (HF) | ambiguous in the references | **resolved (task 080)**: 1e-6, the publisher's value (rule below) |
 | 5 | DSV4.1 / GLM numerics: the references simulate FP8/FP4 storage (window KV FP8, compressed KV FP4, indexer q/k FP4/FP8, FP8 activations into every linear); we keep F32 activations and q8_0/F16 KV | numerics, not semantics | deliberate (lossless default, D8); the KLD truth checks stay the tool for numerics |
 | 6 | Sinkhorn `eps + Σ` vs `Σ + eps`; RMS-normalize before vs after the `hc_fn` dot; routing weight applied after `w2` instead of before | reassociation | harmless |
+
+### Difference #4 resolved (task 080): GLM latent-norm eps
+
+Rule (planning thread, 2026-12-11): an eps comes from the publisher's official HF `config.json` (the converter writes it
+into the GGUF); if `config.json` has no field for it, from the publisher's own modeling code.
+
+- GLM-5.3 `config.json` has one eps field, `rms_norm_eps: 1e-05`, and no latent-norm field.
+- The publisher's modeling code (transformers `modeling_glm_moe_dsa.py`, generated from `modular_glm_moe_dsa.py`;
+  read at main@67394fbd54; the file header names the HuggingFace Team, authorship by the publisher not verified here) passes `config.rms_norm_eps` only to `input_layernorm` / `post_attention_layernorm` (L668-669) and
+  the final `norm` (L746). `q_a_layernorm = GlmMoeDsaRMSNorm(self.q_lora_rank)` (L416) and
+  `kv_a_layernorm = GlmMoeDsaRMSNorm(config.kv_lora_rank)` (L424) take the class default `eps: float = 1e-6` (L49).
+- vLLM (`model_executor/models/deepseek_v2.py`, main@487d786fdc, the class GLM-DSA runs through) builds both with
+  `RMSNorm(..., eps=config.rms_norm_eps)` = 1e-5 (`DeepseekV2Attention` L504, L528; `DeepseekV2MLAAttention` L1021, L1037; `GlmMoeDsaForCausalLM` L1946 subclasses `DeepseekV2ForCausalLM`). That is what we did before.
+
+So the latent norms use **1e-6**: `f_norm_rms_eps_latent` (GGUF key `glm-dsa.attention.latent_norm_rms_epsilon`, the key
+Raon-1 mini already uses; default 1e-6 for `glm-dsa` when absent) at the four call sites, trunk and MTP
+(`glm-dsa.cpp` `glm_dsa_latent_norm`). The converter writes the key only if a `config.json` carries a dedicated field
+(`mla_latent_norm_eps` / `latent_norm_eps`); GLM-5.3 has none, so real GGUFs keep using the 1e-6 default. Other archs
+are unchanged (deepseek2 / Raon-1 mini / DSV4.1 code paths untouched).
+
+Effect on GLM-5.3: tiny. The latent variance of real activations is far above 1e-5, so the norm output changes by
+≈ (1e-5 − 1e-6) / (2·mean x²). The check covers it with variant `glm-latvar` (latent projections scaled by 1e-3, latent
+mean x² ≈ 1e-6, where 1e-6 vs 1e-5 changes the norm output by ~2×): every q / kv latent norm node is recomputed with the
+expected eps, and the planted fault `latent_eps_1e5` (the vLLM value) must fail. The GLM variants now also carry the
+real `rms_norm_eps` 1e-5 (the tiny GGUFs have 1e-6, which made layer and latent eps indistinguishable).
+Measured (task 080 PR): with the fix every latent norm node agrees to ≤ 6e-8; the pre-fix code (eps 1e-5) fails
+`glm-latvar` with rel err 0.57 on every latent norm and attention node, and on the plain `glm` variant (latent mean
+x² ≈ 1) it shows as 4.7e-6, i.e. below any tolerance at real activation scales, as expected.
 
 No difference found in: the mHC lag, Sinkhorn order and eps, the absence of per-head q norm and hash routing in
 V4.1, the router (bias only for selection, 1e-20, ×scale), the SwiGLU clamp (gate max only, up both sides),
