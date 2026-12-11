@@ -174,6 +174,20 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 079 | server-request-limits | serving | (078 #64) — Opus | open |
 | 080 | glm-latent-norm-eps | model | (077 #67) — Opus | merged #72 |
 | 081 | q8_0-r4-3d-wo-a | M3 | (020 #32, 043 #69, 040 #42) — Opus | merged #73 |
+| 082 | fa-decode-vacc | M2 | — Astra | open |
+| 083 | q4k-gemv-gcc | M2 | — Astra | open |
+| 084 | glm-mtp-indexer | M2 | — Astra | open |
+| 085 | threadpool-stress | M2 | — Astra | open |
+| 086 | kv-long-context | M2 | — Astra | open |
+| 087 | linux-gate-athlon | infra | — Astra | open |
+| 088 | kit-calibration | analysis | — Astra | open |
+| 089 | gate-wall-time | infra | — Astra | open |
+| 090 | upstream-scan-2 | infra | — Astra | open |
+| 091 | glm-prefill-sparse | M3 | — Astra | open |
+| 092 | ht-thread-policy | analysis | — Astra | open |
+| 093 | serving-determinism | M2 | — Astra | open |
+| 094 | drafter-numa | M2 | — Astra | open |
+| 095 | owner-run-guide | docs | — Astra | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
