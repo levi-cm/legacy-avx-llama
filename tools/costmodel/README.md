@@ -18,6 +18,37 @@ python tools/costmodel.py --selftest          # asserts against docs/research + 
 python tools/costmodel.py --scenarios         # the task-021 item-4 grid + recommendation
 ```
 
+### Feeding a real measurement back in: `calibrate.py` (task 038)
+
+`docs/research/op-profile.md` describes the opt-in per-op profile the field kit captures on the
+real box. `tools/costmodel/calibrate.py` (stdlib only) is the bridge from that profile back into
+this model:
+
+```
+python tools/costmodel/calibrate.py report/op-profile/real-distribute-hier.json
+python tools/costmodel/calibrate.py report/op-profile/real-replicate-hier.json \
+    --model dsv41 --profile-key d26 --ctx 131072
+python tools/costmodel/calibrate.py --selftest      # checks its own arithmetic (12 checks)
+```
+
+It prints, per token:
+
+1. **measured vs modelled per op** — `weight GB / (nodes x bw_local_per_socket_gbps)` plus one
+   `sync.barrier_us` per node, next to the measured ms and the measured effective GB/s per node;
+2. **the effective per-node read bandwidth** the run achieved (measured GB over the memory part of
+   the token) as a percentage of the model's 30 GB/s, and the **mean barrier/idle gap per node**
+   next to `sync.barrier_us` — i.e. exactly the two constants a first real report should replace;
+3. with `--model`, **measured weight bytes per layer role** (`attn`, `experts`, `shared`, `head`,
+   `indexer`, `engram`, `mhc`, `router`, `ffn`) next to the model's components by class
+   (`attn`+`compressor`, `experts`, `shared`, `head`+`embed`, `indexer`, `engram*`, `mhc`, `gate`,
+   `misc`). The model's attention class also contains the KV/indexer *scan* reads, which are not
+   weight reads, so a difference there is expected and labelled.
+
+`--json` emits the same data for scripting; `--nodes`, `--bw-gbs` and `--barrier-us` override the
+constants (defaults come from `target.json` and from the profile's own NUMA node count). A profile
+of a tiny dev model is explicitly flagged as a format check: the byte columns are only a
+calibration when the profile came from the model the config describes.
+
 ## What it reports
 
 1. **Per-component table** per generated token: logical params, GFLOPs, bytes. Components:
