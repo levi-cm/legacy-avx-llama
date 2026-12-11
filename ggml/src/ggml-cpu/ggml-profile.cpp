@@ -519,9 +519,8 @@ void ggml_cpu_prof_node(int ith, int slot, const struct ggml_tensor * node, int6
     }
 }
 
-void ggml_cpu_prof_graph_finish(int ith) {
-    // After the final barrier, only thread 0 may read or reset the recording state.
-    if (ith != 0 || !g_prof.recording) {
+void ggml_cpu_prof_graph_finish(void) {
+    if (!g_prof.recording) {
         return;
     }
     g_prof.recording = false;

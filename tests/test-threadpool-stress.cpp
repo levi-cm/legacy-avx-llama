@@ -78,24 +78,22 @@ static bool after_op(void * data) {
     return ++p->calls == p->stop_after;
 }
 
-static void run(ggml_context * ctx, ggml_cgraph * graph, ggml_threadpool * pool, int threads, bool abort) {
+static void run(ggml_cgraph * graph, ggml_threadpool * pool, int threads, int stop_after = 0) {
     for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
         auto * t = ggml_graph_node(graph, i);
         memset(t->data, 0xff, ggml_nbytes(t)); // NaN, including previously verified outputs
     }
     auto plan = ggml_graph_plan(graph, threads, pool);
     GGML_ASSERT(plan.n_threads == threads);
-    if (plan.work_size) {
-        plan.work_data = static_cast<uint8_t *>(ggml_new_buffer(ctx, plan.work_size));
-        memset(plan.work_data, 0xff, plan.work_size);
-    }
-    progress p = {0, abort ? 2 : 0};
+    std::vector<uint8_t> work(plan.work_size, 0xff);
+    plan.work_data = work.data();
+    progress p = {0, stop_after};
     plan.abort_callback = after_op;
     plan.abort_callback_data = &p;
     const auto status = ggml_graph_compute(graph, &plan);
-    GGML_ASSERT(status == (abort ? GGML_STATUS_ABORTED : GGML_STATUS_SUCCESS));
+    GGML_ASSERT(status == (stop_after ? GGML_STATUS_ABORTED : GGML_STATUS_SUCCESS));
     // RMS_NORM + MUL must have consumed two graph nodes with just one callback.
-    GGML_ASSERT(p.calls == (abort ? 2 : ggml_graph_n_nodes(graph) - 1));
+    GGML_ASSERT(p.calls == (stop_after ? stop_after : ggml_graph_n_nodes(graph) - 1));
 }
 
 static std::vector<float> snapshot(ggml_tensor * t) {
@@ -123,6 +121,7 @@ static void exercise(ggml_threadpool * reference, int capacity, int groups, int 
     set_env("GGML_BARRIER_FAKE_NODES", std::to_string(std::max(groups, 1)).c_str());
     auto params = ggml_threadpool_params_default(capacity);
     params.poll = groups == 1 || groups == 4 ? 0 : 1; // exercise both sleep and poll publication
+    params.paused = params.poll == 0;
     auto * pool = ggml_threadpool_new(&params);
     GGML_ASSERT(ggml_barrier_pool_mode(pool) == (groups == 0 ? GGML_BARRIER_MODE_FLAT : GGML_BARRIER_MODE_HIER));
     GGML_ASSERT(ggml_barrier_pool_n_groups(pool) == std::max(groups, 1));
@@ -130,7 +129,7 @@ static void exercise(ggml_threadpool * reference, int capacity, int groups, int 
     for (int round = 0; round < rounds; ++round) {
         auto * ctx = ggml_init({4 * 1024 * 1024, nullptr, false});
         auto * graph = make_graph(ctx, round);
-        run(ctx, graph, reference, 1, false);
+        run(graph, reference, 1);
         const int count = ggml_graph_n_nodes(graph);
         std::vector<std::vector<float>> expected(count);
         for (int i = 0; i < count; ++i) {
@@ -141,8 +140,17 @@ static void exercise(ggml_threadpool * reference, int capacity, int groups, int 
 
         const int subset = 1 + (round / 2) % (capacity - 1);
         const int threads = round % 2 == 0 ? capacity : subset;
+        if (round % 8 == 0) {
+            // End a full-size graph, shrink to one worker for two consecutive graphs, then
+            // return to the same full size. The last callback must abort even at graph end.
+            run(graph, pool, capacity, count - 1);
+            check(ggml_graph_node(graph, count - 1), expected.back(), round, capacity, groups);
+            run(graph, pool, 1);
+            run(graph, pool, 1);
+            check(ggml_graph_node(graph, count - 1), expected.back(), round, 1, groups);
+        }
         if (round % 4 < 2) {
-            run(ctx, graph, pool, threads, true);
+            run(graph, pool, threads, 2);
             check(ggml_graph_node(graph, 0), expected[0], round, threads, groups);
             check(ggml_graph_node(graph, 2), expected[2], round, threads, groups);
             for (int i = 3; i < count; ++i) {
@@ -151,7 +159,7 @@ static void exercise(ggml_threadpool * reference, int capacity, int groups, int 
                 GGML_ASSERT(std::all_of(bytes, bytes + ggml_nbytes(t), [](uint8_t b) { return b == 0xff; }));
             }
         }
-        run(ctx, graph, pool, threads, false);
+        run(graph, pool, threads);
         for (int i = 0; i < count; ++i) {
             if (!expected[i].empty()) {
                 check(ggml_graph_node(graph, i), expected[i], round, threads, groups);
@@ -186,7 +194,7 @@ int main(int argc, char ** argv) {
     auto params = ggml_threadpool_params_default(1);
     auto * reference = ggml_threadpool_new(&params);
     for (int groups : {0, 1, 2, 4}) {
-        exercise(reference, capacity, groups, short_run || capacity > 2 ? 8 : 64);
+        exercise(reference, capacity, groups, short_run ? 8 : capacity > 2 ? 12 : 64);
     }
     ggml_threadpool_free(reference);
     return 0;
