@@ -691,6 +691,8 @@ stage_bench() {
                     -p "The quick brown fox jumps over the lazy dog."
             fi
         fi
+        _thr=$(profile_threads)
+        run "$BIN/llama-cli" -m "${tiny:-$OUT/tiny/<generated>.gguf}" -t "${_thr:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}"             -n 4 -c 512 --temp 0 --no-warmup -st --numa replicate -p "hello"
         if [ -n "$MODEL" ]; then
             run "${real_cmd[@]}"
             run numactl --interleave=all "${real_cmd[@]}"
@@ -727,6 +729,27 @@ stage_bench() {
         else
             warn=1
             notes+=("tiny llama-bench FAILED")
+        fi
+        # task 056: NUMA self-check at the tuned thread count (pinning, thread->node split, mbind placement
+        # verified with move_pages); report.py collects the NUMA-CHECK lines from this and every other log
+        local nc_thr nc_fail nc_warn
+        nc_thr=$(profile_threads)
+        [ -z "$nc_thr" ] && nc_thr=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)
+        if tmocap "$OUT/numa-check.log" 300 "$BIN/llama-cli" -m "$tiny" -t "$nc_thr" -n 4 -c 512 --temp 0                 --no-warmup -st --numa replicate -p "The quick brown fox jumps over the lazy dog."; then
+            nc_fail=$(grep -c 'NUMA-CHECK FAIL' "$OUT/numa-check.log" 2>/dev/null)
+            nc_warn=$(grep -c 'NUMA-CHECK WARN' "$OUT/numa-check.log" 2>/dev/null)
+            if [ "${nc_fail:-0}" -gt 0 ]; then
+                warn=1
+                notes+=("NUMA self-check: ${nc_fail} FAIL line(s) (see report/numa-check.log)")
+            elif [ "${nc_warn:-0}" -gt 0 ]; then
+                warn=1
+                notes+=("NUMA self-check: ${nc_warn} WARN line(s) (see report/numa-check.log)")
+            else
+                notes+=("NUMA self-check ok ($nc_thr threads, --numa replicate)")
+            fi
+        else
+            warn=1
+            notes+=("NUMA self-check run FAILED (see report/numa-check.log)")
         fi
     fi
 
