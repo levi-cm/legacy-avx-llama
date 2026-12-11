@@ -81,12 +81,17 @@ extern "C" {
     // explicit GGML_NUMA_REPL_MAX_MIB the tables above it) row-sharded by node (GGML_NUMA_ROWS=0 turns it off):
     // standard layout, node k's row range mbind-ed to node k; NULL unless on
     GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_rows_buffer_type(void);
+    // Single-copy Q8_0 and Q6_K heads in the same R4 layout as the ordinary repack buffers.
+    GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_rows_packed_buffer_type(void);
     // bytes of node `node`'s part of a row-sharded tensor incl. the last node's tail page (metadata-only tensors too)
     GGML_BACKEND_API size_t                     ggml_backend_cpu_numa_rows_alloc_size(const struct ggml_tensor * tensor, int node);
+    // Explicit buffer type for a placement plan that has not allocated its tensors yet.
+    GGML_BACKEND_API size_t                     ggml_backend_cpu_numa_rows_alloc_size_for(ggml_backend_buffer_type_t buft,
+                                                                                const struct ggml_tensor * tensor, int node);
     // node `node`'s rows [*row0, *row1) of a row-sharded tensor and their address; NULL if not row-sharded (tests)
     GGML_BACKEND_API void *                     ggml_backend_cpu_numa_rows_part(const struct ggml_tensor * tensor, int node,
                                                                                 int64_t * row0, int64_t * row1);
-    // test hook: GET_ROWS on a row-sharded tensor calls fn(ith, row) for every row it fetches (NULL: off)
+    // test hook: row-sharded GET_ROWS and MUL_MAT report each row they read (NULL: off)
     GGML_BACKEND_API void                       ggml_backend_cpu_numa_rows_set_trace(void (*fn)(int ith, int64_t row));
 
     GGML_BACKEND_API struct ggml_tensor * ggml_new_i32(struct ggml_context * ctx, int32_t value);

@@ -744,17 +744,53 @@ extern ggml_cpu_numa_rows_trace_t ggml_cpu_numa_rows_trace;
 
 // rows [*r0, *r1) of node k of n for a tensor with nrows rows of row_bytes each: contiguous, inner boundaries
 // rounded down to a multiple of the smallest row count whose bytes are a whole number of pages
-static inline void ggml_cpu_numa_rows_part(int64_t nrows, size_t row_bytes, int n, int k, int64_t * r0, int64_t * r1) {
+static inline void ggml_cpu_numa_rows_part(const struct ggml_tensor * t, int n, int k, int64_t * r0, int64_t * r1) {
+    const int64_t nrows = t->ne[1];
+    const size_t row_bytes = t->nb[1];
     size_t a = GGML_NUMA_SHARD_PART_ALIGN, b = row_bytes;
     while (b != 0) { // gcd(page, row_bytes)
         const size_t t = a % b;
         a = b;
         b = t;
     }
-    const int64_t align = (int64_t) (GGML_NUMA_SHARD_PART_ALIGN / a);
+    int64_t align = (int64_t) (GGML_NUMA_SHARD_PART_ALIGN / a);
+    // These formats may be packed in four-row groups. Both alignments are powers of two.
+    if (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q6_K) {
+        align = MAX(align, 4);
+    }
     *r0 = k == 0 ? 0 : MIN(nrows, ((int64_t) k * nrows / n) / align * align);
     *r1 = k == n - 1 ? nrows : MIN(nrows, ((int64_t) (k + 1) * nrows / n) / align * align);
 }
+
+// MUL_MAT assigns all columns of a weight row to its owner. With fewer threads
+// than nodes, each thread also covers the parts of nodes without a worker.
+static inline void ggml_cpu_numa_rows_matmul_work(const struct ggml_compute_params * params,
+        const struct ggml_tensor * weight, int64_t unit, struct ggml_cpu_mmid_work * w) {
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int n = ggml_cpu_numa_rows_n;
+    const int stride = MIN(n, nth);
+    const int rank = ith / stride;
+    const int team = (nth - ith % stride + stride - 1) / stride;
+    w->n_seg = 0;
+    for (int k = ith % stride; k < n; k += stride) {
+        int64_t r0, r1;
+        ggml_cpu_numa_rows_part(weight, n, k, &r0, &r1);
+        const int64_t lo = r0 / unit;
+        const int64_t count = (r1 + unit - 1) / unit - lo;
+        w->u0[w->n_seg] = lo + count * rank / team;
+        w->u1[w->n_seg++] = lo + count * (rank + 1) / team;
+    }
+    if (ggml_cpu_numa_rows_trace) {
+        for (int s = 0; s < w->n_seg; ++s) {
+            for (int64_t r = w->u0[s] * unit; r < MIN(weight->ne[1], w->u1[s] * unit); ++r) {
+                ggml_cpu_numa_rows_trace(ith, r);
+            }
+        }
+    }
+}
+
+void ggml_cpu_numa_rows_trace_matmul(const struct ggml_compute_params * params, const struct ggml_tensor * op);
 
 // GET_ROWS work split on a CPU_NUMA_ROWS src0: every thread walks all indices in the same order and takes the
 // ones whose row lies on one of its nodes (nth >= n: node ith % n, then every nk-th such index among the nk
@@ -781,7 +817,7 @@ static inline int ggml_cpu_rows_work_init(const struct ggml_compute_params * par
     w->cnt  = 0;
     for (int k = 0; k < n; ++k) {
         int64_t r0;
-        ggml_cpu_numa_rows_part(src0->ne[1], src0->nb[1], n, k, &r0, &w->r1[k]);
+        ggml_cpu_numa_rows_part(src0, n, k, &r0, &w->r1[k]);
     }
     if (nth >= n) {
         const int k = ith % n;

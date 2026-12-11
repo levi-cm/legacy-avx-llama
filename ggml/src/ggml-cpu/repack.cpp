@@ -6595,6 +6595,7 @@ class tensor_traits_q6_K_r4_snb : public tensor_traits_base {
     bool numa_repl_ok() const override { return true; }
     bool numa_shard_ok() const override { return true; }
 
+    bool numa_rows_ok() const override { return true; }
     const char * layout_name() const override { return "q6_K_r4_snb"; }
 
     bool layout_supports_op(const ggml_tensor * op) const override {
@@ -6737,19 +6738,25 @@ class tensor_traits_q6_K_r4_snb : public tensor_traits_base {
         quantize_src1(params, src1, ybuf, ystride, ncols);
         ggml_barrier(params->threadpool);
 
-        // static split of 4-row groups; each thread streams one contiguous weight range
-        const int64_t ngroups = ne01 / 4;
-        const int64_t g0      = ngroups * params->ith / params->nth;
-        const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
-
-        run(select_gemv(params), select_gemm(params), (int) ne00, (const char *) ggml_cpu_src_data(params, src0), group_bytes(ne00), g0, g1, ncols,
-            [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
-            [&](int64_t c) {
-                const int64_t i11 = c % ne11;
-                const int64_t i12 = (c / ne11) % ne12;
-                const int64_t i13 = c / (ne11 * ne12);
-                return (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3);
-            });
+        ggml_cpu_mmid_work work;
+        if (ggml_cpu_numa_is_rows(src0)) {
+            ggml_cpu_numa_rows_matmul_work(params, src0, 4, &work);
+        } else {
+            const int64_t ngroups = ne01 / 4;
+            work.n_seg = 1;
+            work.u0[0] = ngroups * params->ith / params->nth;
+            work.u1[0] = ngroups * (params->ith + 1) / params->nth;
+        }
+        for (int s = 0; s < work.n_seg; ++s) {
+            run(select_gemv(params), select_gemm(params), (int) ne00, (const char *) ggml_cpu_src_data(params, src0), group_bytes(ne00), work.u0[s], work.u1[s], ncols,
+                [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
+                [&](int64_t c) {
+                    const int64_t i11 = c % ne11;
+                    const int64_t i12 = (c / ne11) % ne12;
+                    const int64_t i13 = c / (ne11 * ne12);
+                    return (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3);
+                });
+        }
     }
 
     void forward_mul_mat_id(ggml_compute_params * params, ggml_tensor * op) {

@@ -137,6 +137,7 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
 
     // MUL_MAT and GET_ROWS (tied embeddings) read the weight via ggml_cpu_src_data -> node-local replicas
     bool numa_repl_ok() const override { return true; }
+    bool numa_rows_ok() const override { return true; }
 
     // the conditions of this buffer type's supports_op minus "src0 is in my buffer"
     bool layout_supports_op(const ggml_tensor * op) const override {
@@ -299,6 +300,14 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
         // the PP GEMM's row-tile scale scratch sits behind this thread's quantizer scratch
         float * dscale = (float *) (scratch + snb_q8_0_act_scratch_bytes(k));
 
+        const bool rows = ggml_cpu_numa_is_rows(src0);
+        ggml_cpu_mmid_work work;
+        if (rows) {
+            ggml_cpu_numa_rows_matmul_work(params, src0, SNB_Q8_0_ROWS, &work);
+        } else {
+            work.n_seg = 1;
+        }
+
         for (int64_t s0 = 0; s0 < nslices; s0 += chunk) {
             const int64_t ns = nslices - s0 < chunk ? nslices - s0 : chunk;
 
@@ -316,38 +325,42 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
             // this thread's share of the chunk's (slice, 4-row group) pairs; for one slice (every 2-D weight, and
             // PP) this is the plain static split of the row groups. A row group's result does not depend on the
             // split, so neither the split nor the chunk size changes any output bit.
-            const int64_t gbeg = ns * ngroups * ith / nth;
-            const int64_t gend = ns * ngroups * (ith + 1) / nth;
-            for (int64_t sl = gbeg / ngroups; sl < ns && sl * ngroups < gend; ++sl) {
-                const int64_t g0 = (gbeg > sl * ngroups ? gbeg : sl * ngroups) - sl * ngroups;
-                const int64_t g1 = (gend < (sl + 1) * ngroups ? gend : (sl + 1) * ngroups) - sl * ngroups;
-                if (g0 >= g1) {
-                    continue;
-                }
-                const int64_t   s         = s0 + sl;
-                const int64_t   i12       = s % ne12;
-                const int64_t   i13       = s / ne12;
-                const uint8_t * ws        = w + (i12 / r2) * nb02 + (i13 / r3) * nb03;
-                const uint8_t * a         = act + (size_t) (sl * ncols) * act_stride;
-                float *         out       = (float *) ((char *) op->data + i12 * nb2 + i13 * nb3);
-                const int64_t   row_begin = SNB_Q8_0_ROWS * g0;
-                const int64_t   row_end   = SNB_Q8_0_ROWS * g1;
+            for (int seg = 0; seg < work.n_seg; ++seg) {
+                for (int64_t sl_work = 0; sl_work < (rows ? ns : 1); ++sl_work) {
+                    const int64_t gbeg = rows ? sl_work * ngroups + work.u0[seg] : ns * ngroups * ith / nth;
+                    const int64_t gend = rows ? sl_work * ngroups + work.u1[seg] : ns * ngroups * (ith + 1) / nth;
+                    for (int64_t sl = gbeg / ngroups; sl < ns && sl * ngroups < gend; ++sl) {
+                        const int64_t g0 = (gbeg > sl * ngroups ? gbeg : sl * ngroups) - sl * ngroups;
+                        const int64_t g1 = (gend < (sl + 1) * ngroups ? gend : (sl + 1) * ngroups) - sl * ngroups;
+                        if (g0 >= g1) {
+                            continue;
+                        }
+                        const int64_t   s         = s0 + sl;
+                        const int64_t   i12       = s % ne12;
+                        const int64_t   i13       = s / ne12;
+                        const uint8_t * ws        = w + (i12 / r2) * nb02 + (i13 / r3) * nb03;
+                        const uint8_t * a         = act + (size_t) (sl * ncols) * act_stride;
+                        float *         out       = (float *) ((char *) op->data + i12 * nb2 + i13 * nb3);
+                        const int64_t   row_begin = SNB_Q8_0_ROWS * g0;
+                        const int64_t   row_end   = SNB_Q8_0_ROWS * g1;
 
-                if (ncols <= 4) {
-                    snb_q8_0_gemv(k, nrows, (int) ncols, ws, a, act_stride, out, dst_col,
-                                  row_begin, row_end);
-                } else if (ncols < SNB_Q8_0_PP_GEMM_MIN_COLS || !snb_q8_0_gemm_enabled()) {
-                    // 5..16 columns stay on the per-column path: a speculative-decoding verification
-                    // batch must be bit-identical to n = 1 decode (#27/task 031, protocol item 6b). It is
-                    // also the A/B switch (GGML_CPU_SNB_Q8_0_GEMM=0) for the PP GEMM on the target.
-                    snb_q8_0_gemm_q8(k, nrows, ncols, ws, a, act_stride, out, dst_col,
-                                     row_begin, row_end);
-                } else {
-                    // PP: 4 columns per pass, the ncols % 4 tail on the per-column path above - same
-                    // int8 arithmetic and the same fp32 summation order, so every column of the GEMM
-                    // output is bit-identical to what that path gives it.
-                    snb_q8_0_gemm_r4(k, nrows, ncols, ws, a, act_stride, out, dst_col,
-                                     row_begin, row_end, dscale);
+                        if (ncols <= 4) {
+                            snb_q8_0_gemv(k, nrows, (int) ncols, ws, a, act_stride, out, dst_col,
+                                          row_begin, row_end);
+                        } else if (ncols < SNB_Q8_0_PP_GEMM_MIN_COLS || !snb_q8_0_gemm_enabled()) {
+                            // 5..16 columns stay on the per-column path: a speculative-decoding verification
+                            // batch must be bit-identical to n = 1 decode (#27/task 031, protocol item 6b). It is
+                            // also the A/B switch (GGML_CPU_SNB_Q8_0_GEMM=0) for the PP GEMM on the target.
+                            snb_q8_0_gemm_q8(k, nrows, ncols, ws, a, act_stride, out, dst_col,
+                                             row_begin, row_end);
+                        } else {
+                            // PP: 4 columns per pass, the ncols % 4 tail on the per-column path above - same
+                            // int8 arithmetic and the same fp32 summation order, so every column of the GEMM
+                            // output is bit-identical to what that path gives it.
+                            snb_q8_0_gemm_r4(k, nrows, ncols, ws, a, act_stride, out, dst_col,
+                                             row_begin, row_end, dscale);
+                        }
+                    }
                 }
             }
 
