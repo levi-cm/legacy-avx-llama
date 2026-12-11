@@ -291,9 +291,10 @@ Rejected (keeping the numbers so nobody re-does the work):
 
 ### 7.2 How r is chosen (and how a layer degrades)
 
-1. hot tensors replicate (unchanged), then **the Engram table** replicates or row-shards (unchanged
-   rule, unchanged order), then the **r = 1 baseline** of every expert layer is placed by the v1 LPT
-   rule. This is exactly the v1 plan, byte for byte.
+1. hot tensors replicate (unchanged), then the **r = 1 baseline** of every expert layer is placed by
+   the v1 LPT rule, then **the Engram table** replicates or row-shards (unchanged rule, unchanged
+   order: experts first, table last). This is exactly the v1 plan, byte for byte — the upgrade below
+   is the only thing that competes with the table for space.
 2. **global `r*`** = the largest `r <= --expert-replicas` (default 2) that fits *every* expert layer
    at once in what the dense part and the table left over.
 3. Each layer is then upgraded, **largest layer first** (ties: layer name), to the largest `r <= r*`
