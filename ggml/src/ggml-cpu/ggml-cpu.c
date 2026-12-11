@@ -3340,7 +3340,9 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_GET_ROWS:
             {
                 // waking the other threads costs more than a small lookup, e.g. when this is the only CPU node of an offloaded model
-                n_tasks = ggml_nelements(node) >= 262144 ? n_threads : 1;
+                // task 055: a row-sharded table (CPU_NUMA_ROWS) is fetched by the threads of the node holding each row
+                n_tasks = (ggml_nelements(node) >= 262144 ||
+                           (ggml_cpu_numa_rows_n > 0 && ggml_cpu_numa_is_rows(node->src[0]))) ? n_threads : 1;
             } break;
         case GGML_OP_SCALE:
         case GGML_OP_SET:
@@ -4205,6 +4207,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
+        }
+
+        // task 055: an op that wrote into a NUMA replica buffer (KV cache) other than SET_ROWS is mirrored to the
+        // other replicas here (same decision on every thread; no cost for the nodes that do not write replicas)
+        if (ggml_cpu_numa_repl_n > 0) {
+            for (int i = node_start; i <= node_n; i++) {
+                ggml_cpu_numa_repl_after_node(&params, cgraph->nodes[i]);
+            }
         }
 
         if (prof) {
