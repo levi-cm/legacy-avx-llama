@@ -9213,12 +9213,51 @@ void ggml_compute_forward_top_k(
     }
 }
 
+// Sparse K/V set (ggml_flash_attn_ext_set_n_kv_max): only the columns of a mask row whose value is not
+// -inf can contribute to that row's output. The row is therefore scanned once per thread into a column
+// list that every query row sharing it (all heads of a decode step) then iterates, instead of every head
+// walking the whole - mostly masked - cache. The list keeps the ascending column order of a full scan, so
+// the online-softmax accumulation order and the result are unchanged.
+struct ggml_fa_cols {
+    int32_t *    idx  = nullptr; // column list in the per-thread scratch, nullptr = scan the full range
+    int32_t      cap  = 0;       // capacity of idx
+    int32_t      n    = 0;       // entries in idx
+    const char * row  = nullptr; // mask row idx was built from
+    bool         full = false;   // row has more than cap visible columns: iterate the full range
+};
+
+// one pass over [ic_start, ic_end): collect the columns the mask keeps (same test the attention loops
+// make for a row without a bias, i.e. mask value scaled by the head slope)
+static void ggml_flash_attn_ext_cols_scan(
+        const ggml_fp16_t * mp, int64_t ic_start, int64_t ic_end, float slope, ggml_fa_cols * cols) {
+    cols->n    = 0;
+    cols->full = false;
+
+    for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        if (GGML_CPU_FP16_TO_FP32(mp[ic])*slope == -INFINITY) {
+            continue;
+        }
+        if (cols->n == cols->cap) {
+            // more visible columns than the caller promised: fall back to the full range for this row
+            cols->n    = 0;
+            cols->full = true;
+            return;
+        }
+        cols->idx[cols->n++] = (int32_t) ic;
+    }
+}
+
+// upper bound on the column list length: 4 B per entry per thread, 65536 entries = 256 KB per thread.
+// Real sparse hints are one to two thousand entries (GLM-5.3 top-2048, DSV4.1 k_sel + window).
+static constexpr int32_t GGML_FA_COLS_MAX = 65536;
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
         int ir0, int ir1,
         int64_t ic_start, int64_t ic_end,
-        float * partials, int64_t partial_stride) {
+        float * partials, int64_t partial_stride,
+        ggml_fa_cols * cols) {
 
     const bool write_partials = (partials != nullptr);
     const ggml_tensor * q     = dst->src[0];
@@ -9339,11 +9378,26 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
         const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
 
+        // sparse K/V set: collect this mask row's columns once and reuse the list for every row that has
+        // the same mask row (a decode step has one row for all heads, so this is one scan per thread)
+        bool cols_ok = false;
+        if (cols && cols->cap > 0 && mp && !bias_row && slope != 0.0f) {
+            if (cols->row != (const char *) mp) {
+                ggml_flash_attn_ext_cols_scan(mp, ic_start, ic_end, slope, cols);
+                cols->row = (const char *) mp;
+            }
+            cols_ok = !cols->full;
+        }
+
         // online softmax / attention
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-        for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        const int64_t n_iter = cols_ok ? cols->n : (ic_end - ic_start);
+
+        for (int64_t ic_ = 0; ic_ < n_iter; ++ic_) {
+            const int64_t ic = cols_ok ? cols->idx[ic_] : (ic_start + ic_);
+
             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
@@ -9486,7 +9540,7 @@ static int ggml_fa_q8_0_hc_heads(int64_t rk2, int64_t n_groups, int n_q, int nth
 static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
         const ggml_compute_params * params,
         ggml_tensor * dst,
-        int h_blk) {
+        int h_blk, int32_t col_cap) {
 
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
@@ -9583,6 +9637,15 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
     float        * wsc = dv  + nb_v;                           // [n_state] per head softmax weight
     block_q8_0   * qp  = (block_q8_0 *) (base + f_size);       // [n_state][nb_k] quantized Q rows
 
+    // sparse K/V set (task 037): per-thread int32 list of the visible mask columns, placed after this
+    // kernel's per-thread scratch (GGML_OP_FLASH_ATTN_EXT in ggml-cpu.c sizes both), see
+    // ggml_flash_attn_ext_cols_scan()
+    ggml_fa_cols cols;
+    if (col_cap > 0) {
+        cols.idx = (int32_t *) (void *) ((char *) params->wdata + ((nth*thread_size + 3) & ~(size_t) 3)) + ith*col_cap;
+        cols.cap = col_cap;
+    }
+
     for (int64_t iu = ith; iu < n_units; iu += nth) {
         const int64_t i_hb  = iu % n_hb;
         const int64_t i_rest = iu / n_hb;
@@ -9639,9 +9702,24 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
             S[t] = 0.0f;
         }
 
+        // sparse K/V set: collect this mask row's columns once per unit and iterate the list instead of
+        // the whole (mostly masked) cache; decode has one mask row for every head of the unit
+        bool cols_ok = false;
+        if (cols.cap > 0 && mp[0][0] && !bias && max_bias == 0.0f) {
+            if (cols.row != (const char *) mp[0][0]) {
+                ggml_flash_attn_ext_cols_scan(mp[0][0], 0, n_kv_cols, slope[0], &cols);
+                cols.row = (const char *) mp[0][0];
+            }
+            cols_ok = !cols.full;
+        }
+
         // online softmax / attention
         // ref: https://arxiv.org/pdf/2112.05682.pdf
-        for (int64_t ic = 0; ic < n_kv_cols; ++ic) {
+        const int64_t n_iter = cols_ok ? cols.n : n_kv_cols;
+
+        for (int64_t ic_ = 0; ic_ < n_iter; ++ic_) {
+            const int64_t ic = cols_ok ? cols.idx[ic_] : ic_;
+
             const int64_t ik1 = rows ? rows[ic] : ic;
             if (ik1 < 0) {
                 continue;
@@ -10368,6 +10446,17 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
+    // Sparse K/V set: n_kv_max (op param 4, see ggml_flash_attn_ext_set_n_kv_max) bounds the number of
+    // finite mask entries per row. The decode path then collects a mask row's columns once per thread
+    // instead of walking the whole, mostly masked, cache for every query head. Alibi slopes scale a row
+    // per head, so the list is only used without alibi (op param 1).
+    const int32_t n_kv_max  = ggml_get_op_params_i32(dst, 4);
+    const float   alibi     = ggml_get_op_params_f32(dst, 1);
+    const bool    sparse_kv = !use_ref && neq1 == 1 && n_kv_max > 0 && n_kv_max <= GGML_FA_COLS_MAX &&
+                              n_kv_max < n_kv_cols && dst->src[3] != nullptr &&
+                              dst->src[3]->ne[2] == 1 && alibi == 0.0f &&
+                              !ggml_flash_attn_ext_has_bias(dst);
+
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
 
@@ -10385,7 +10474,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     params, dst, q_head, q_head + 1, ic_start, ic_end,
-                    chunk_partials, partial_stride);
+                    chunk_partials, partial_stride, nullptr);
             }
         } else {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
@@ -10443,7 +10532,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                                 (long long) DK, (long long) DV, (long long) neq1, (long long) neq2,
                                 (long long) nek2*neq3, h_blk, nth, (long long) n_kv_cols);
                     }
-                    ggml_compute_forward_flash_attn_ext_q8_0_hc(params, dst, h_blk);
+                    ggml_compute_forward_flash_attn_ext_q8_0_hc(params, dst, h_blk, sparse_kv ? n_kv_max : 0);
                     return;
                 }
             }
@@ -10466,6 +10555,15 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 #endif
         int current_chunk = ith;
 
+        // sparse K/V set: one int32 column list per thread, placed after the partials and the per-thread
+        // scratch (GGML_OP_FLASH_ATTN_EXT in ggml-cpu.c sizes it). Kept across chunks so that a thread
+        // scans a mask row once, not once per chunk.
+        ggml_fa_cols cols;
+        if (sparse_kv && !use_tiled) {
+            cols.idx = (int32_t *) ((float *) params->wdata + nth*(DK + 2*DV + CACHE_LINE_SIZE_F32) + neq2*nth*(2 + DV)) + ith*n_kv_max;
+            cols.cap = n_kv_max;
+        }
+
         while (current_chunk < nchunk) {
             const int64_t ir0 = dr * current_chunk;
             const int64_t ir1 = MIN(ir0 + dr, nr);
@@ -10473,7 +10571,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
             } else {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
+                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0,
+                    cols.idx ? &cols : nullptr);
             }
 
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
@@ -12345,15 +12444,16 @@ static void ggml_dsv4_hc_comb_norm_lanes(float * comb, float eps) {
 }
 #endif
 
-static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
+static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps, bool use_ref) {
     constexpr int64_t hc = 4;
 
 #if defined(__AVX__)
-    if (!ggml_cpu_snb_vec_disabled()) {
+    if (!use_ref && !ggml_cpu_snb_vec_disabled()) {
         ggml_dsv4_hc_comb_norm_lanes(comb, eps);
         return;
     }
 #endif
+    GGML_UNUSED(use_ref);
 
     for (int64_t idst = 0; idst < hc; ++idst) {
         float sum = eps;
@@ -12368,11 +12468,11 @@ static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
     }
 }
 
-static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
+static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps, bool use_ref) {
     constexpr int64_t hc = 4;
 
 #if defined(__AVX__)
-    if (!ggml_cpu_snb_vec_disabled()) {
+    if (!use_ref && !ggml_cpu_snb_vec_disabled()) {
         // transpose in, normalize lane-wise, transpose out: row isrc becomes lane isrc
         __m128 r0 = _mm_loadu_ps(comb +  0);
         __m128 r1 = _mm_loadu_ps(comb +  4);
@@ -12398,6 +12498,7 @@ static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
         return;
     }
 #endif
+    GGML_UNUSED(use_ref);
 
     for (int64_t isrc = 0; isrc < hc; ++isrc) {
         float sum = eps;
@@ -12410,6 +12511,44 @@ static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
             comb[idst + hc*isrc] *= inv_sum;
         }
     }
+}
+
+// Shared with HC_MIX: preserve the existing affine/softmax/Sinkhorn arithmetic.
+static void ggml_dsv4_hc_comb_token(const char * mixes, size_t nbm0, const char * base, size_t nbb0,
+        float scale_comb, float eps, int32_t n_iter, float * comb, bool use_ref) {
+    constexpr int64_t hc = 4;
+    for (int64_t isrc = 0; isrc < hc; ++isrc) {
+        float max = -INFINITY;
+        for (int64_t idst = 0; idst < hc; ++idst) {
+            const int64_t idx = idst + hc*isrc;
+            const float xv = *(const float *) (mixes + idx*nbm0);
+            const float bv = *(const float *) (base + idx*nbb0);
+            const float v = xv * scale_comb + bv;
+            comb[idx] = v;
+            max = MAX(max, v);
+        }
+
+        float sum = 0.0f;
+        for (int64_t idst = 0; idst < hc; ++idst) {
+            const int64_t idx = idst + hc*isrc;
+            const float v = expf(comb[idx] - max);
+            comb[idx] = v;
+            sum += v;
+        }
+
+        const float inv_sum = 1.0f / sum;
+        for (int64_t idst = 0; idst < hc; ++idst) {
+            const int64_t idx = idst + hc*isrc;
+            comb[idx] = comb[idx] * inv_sum + eps;
+        }
+    }
+
+    ggml_dsv4_hc_comb_norm_cols(comb, eps, use_ref);
+    for (int32_t i = 1; i < n_iter; ++i) {
+        ggml_dsv4_hc_comb_norm_rows(comb, eps, use_ref);
+        ggml_dsv4_hc_comb_norm_cols(comb, eps, use_ref);
+    }
+
 }
 
 static void ggml_compute_forward_dsv4_hc_comb_f32(
@@ -12458,37 +12597,9 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     for (int64_t it = it0; it < it1; ++it) {
         float comb[hc*hc];
 
-        for (int64_t isrc = 0; isrc < hc; ++isrc) {
-            float max = -INFINITY;
-            for (int64_t idst = 0; idst < hc; ++idst) {
-                const int64_t idx = idst + hc*isrc;
-                const float xv = *(const float *) ((const char *) mixes->data + (comb_offset + idx)*nbm0 + it*nbm1);
-                const float bv = *(const float *) ((const char *) base->data  + (comb_offset + idx)*nbb0);
-                const float v = xv * scale_comb + bv;
-                comb[idx] = v;
-                max = MAX(max, v);
-            }
-
-            float sum = 0.0f;
-            for (int64_t idst = 0; idst < hc; ++idst) {
-                const int64_t idx = idst + hc*isrc;
-                const float v = expf(comb[idx] - max);
-                comb[idx] = v;
-                sum += v;
-            }
-
-            const float inv_sum = 1.0f / sum;
-            for (int64_t idst = 0; idst < hc; ++idst) {
-                const int64_t idx = idst + hc*isrc;
-                comb[idx] = comb[idx] * inv_sum + eps;
-            }
-        }
-
-        ggml_dsv4_hc_comb_norm_cols(comb, eps);
-        for (int32_t i = 1; i < n_iter; ++i) {
-            ggml_dsv4_hc_comb_norm_rows(comb, eps);
-            ggml_dsv4_hc_comb_norm_cols(comb, eps);
-        }
+        ggml_dsv4_hc_comb_token((const char *) mixes->data + comb_offset*nbm0 + it*nbm1, nbm0,
+                (const char *) base->data + comb_offset*nbb0, nbb0,
+                scale_comb, eps, n_iter, comb, params->use_ref);
 
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
             for (int64_t idst = 0; idst < hc; ++idst) {
@@ -12514,6 +12625,143 @@ void ggml_compute_forward_dsv4_hc_comb(
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// ggml_compute_forward_dsv4_hc_mix
+
+static void ggml_dsv4_hc_mix_norm(const float * x, float * y, int k, float eps, bool use_ref) {
+    ggml_float sum = 0.0;
+    if (use_ref) {
+        for (int i = 0; i < k; ++i) {
+            sum += (ggml_float) (x[i]*x[i]);
+        }
+    } else {
+        sum = ggml_vec_sum_sq_f32(k, x);
+    }
+    const float mean = sum/k;
+    const float scale = 1.0f/sqrtf(mean + eps);
+    if (use_ref) {
+        for (int i = 0; i < k; ++i) {
+            y[i] = x[i]*scale;
+        }
+    } else {
+        memcpy(y, x, k*sizeof(float));
+        ggml_vec_scale_f32(k, y, scale);
+    }
+}
+
+static void ggml_dsv4_hc_mix_finish(float * out, const float * scale, const float * base,
+        float eps, int32_t n_iter, bool use_ref) {
+    // Keep the scalar IEEE-exact sigmoid, not an approximate vector exp.
+    for (int i = 0; i < 8; ++i) {
+        out[i] = out[i]*scale[i/4] + base[i];
+    }
+    ggml_vec_sigmoid_f32(8, out, out);
+    for (int i = 0; i < 4; ++i) {
+        out[i] += eps;
+        out[i + 4] *= 2.0f;
+    }
+    ggml_dsv4_hc_comb_token((const char *) (out + 8), sizeof(float),
+            (const char *) (base + 8), sizeof(float), scale[2], eps, n_iter, out + 8, use_ref);
+}
+
+void ggml_compute_forward_dsv4_hc_mix(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * fn = dst->src[1];
+    const float * input = (const float *) x->data;
+    const float * weights = (const float *) ggml_cpu_src_data(params, fn);
+    const float * scale = (const float *) ggml_cpu_src_data(params, dst->src[2]);
+    const float * base = (const float *) ggml_cpu_src_data(params, dst->src[3]);
+    const int k = fn->ne[0];
+    const int64_t nt = dst->ne[1];
+    constexpr int64_t nm = 24;
+    const float rms_eps = ggml_get_op_params_f32(dst, 0);
+    const float hc_eps = ggml_get_op_params_f32(dst, 1);
+    const int32_t n_iter = ggml_get_op_params_i32(dst, 2);
+    const int ith = params->ith;
+    const int nth = params->nth;
+    GGML_ASSERT(params->wsize >= sizeof(float)*MIN(nt, nth)*(k + nm*32));
+    float * norm = (float *) params->wdata;
+    float * out = (float *) dst->data;
+
+    // PP: independent tokens, no intra-op sync. The scalar reference also
+    // executes the original stages separately, with a scalar F32 dot.
+    if (params->use_ref || (nt >= nth && nt > 1)) {
+        for (int64_t t = ith; t < nt; t += nth) {
+            float * y = norm + ith*k;
+            ggml_dsv4_hc_mix_norm(input + t*k, y, k, rms_eps, params->use_ref);
+            for (int64_t r = 0; r < nm; ++r) {
+                const float * w = weights + r*k;
+                if (params->use_ref) {
+                    ggml_float sum = 0.0;
+                    for (int i = 0; i < k; ++i) {
+                        sum += (ggml_float) (w[i]*y[i]);
+                    }
+                    out[t*nm + r] = sum;
+                } else {
+                    ggml_vec_dot_f32(k, out + t*nm + r, 0, w, 0, y, 0, 1);
+                }
+            }
+            ggml_dsv4_hc_mix_finish(out + t*nm, scale, base, hc_eps, n_iter, params->use_ref);
+        }
+        return;
+    }
+
+    // Small batch: normalize once per token, then parallelize the GEMV.
+    for (int64_t t = ith; t < nt; t += nth) {
+        ggml_dsv4_hc_mix_norm(input + t*k, norm + t*k, k, rms_eps, false);
+    }
+    ggml_barrier(params->threadpool);
+
+#if defined(__AVX__) && !defined(__AVX512F__)
+    // Split each dot into two disjoint groups of the four existing AVX
+    // accumulators. There are 48 jobs/token (not just 24 rows), and the
+    // final reduction is identical to ggml_vec_dot_f32, including the tail.
+    // Unlike a contiguous split-K, this does not change the accumulation
+    // order with thread count or batch size (speculative verification).
+    static_assert(GGML_F32_STEP == 32 && GGML_F32_ARR == 4, "AVX dot layout");
+    float * partial = norm + nt*k;
+    const int np = k & ~(GGML_F32_STEP - 1);
+    for (int64_t job = ith; job < nt*nm*2; job += nth) {
+        const int64_t row = job/2;
+        const int group = job%2;
+        const float * w = weights + (row%nm)*k;
+        const float * y = norm + (row/nm)*k;
+        __m256 a = _mm256_setzero_ps();
+        __m256 b = _mm256_setzero_ps();
+        for (int i = group*16; i < np; i += 32) {
+            a = GGML_F32_VEC_FMA(a, _mm256_loadu_ps(w + i),     _mm256_loadu_ps(y + i));
+            b = GGML_F32_VEC_FMA(b, _mm256_loadu_ps(w + i + 8), _mm256_loadu_ps(y + i + 8));
+        }
+        _mm256_storeu_ps(partial + row*32 + group*16, a);
+        _mm256_storeu_ps(partial + row*32 + group*16 + 8, b);
+    }
+    ggml_barrier(params->threadpool);
+    for (int64_t t = ith; t < nt; t += nth) {
+        const float * y = norm + t*k;
+        for (int64_t r = 0; r < nm; ++r) {
+            const float * p = partial + (t*nm + r)*32;
+            __m256 a[4] = { _mm256_loadu_ps(p), _mm256_loadu_ps(p+8),
+                            _mm256_loadu_ps(p+16), _mm256_loadu_ps(p+24) };
+            float sum;
+            GGML_F32_VEC_REDUCE(sum, a);
+            const float * w = weights + r*k;
+            for (int i = np; i < k; ++i) {
+                sum += w[i]*y[i];
+            }
+            out[t*nm + r] = sum;
+        }
+        ggml_dsv4_hc_mix_finish(out + t*nm, scale, base, hc_eps, n_iter, false);
+    }
+#else
+    for (int64_t row = ith; row < nt*nm; row += nth) {
+        ggml_vec_dot_f32(k, out + row, 0, weights + (row%nm)*k, 0, norm + (row/nm)*k, 0, 1);
+    }
+    ggml_barrier(params->threadpool);
+    for (int64_t t = ith; t < nt; t += nth) {
+        ggml_dsv4_hc_mix_finish(out + t*nm, scale, base, hc_eps, n_iter, false);
+    }
+#endif
 }
 
 // ggml_compute_forward_dsv4_hc_pre
@@ -13844,6 +14092,18 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
 //   * splits the rows across threads (one contiguous range per thread, no extra barrier) and keeps the
 //     output layout identical.
 // The old path stays selectable for A/B: params->use_ref (test-backend-ops reference mode) or GGML_INDEXER_REF=1.
+//
+// Prefill (task 048). At prefill the fused path above converts every visible K row once *per query row*:
+// with 512 prompt rows in one ubatch that is 512x the K-cache reads and 512x the conversions for the same
+// MACs (the indexer scan is O(n_q x n_kv), #34 lever 4). The prefill path below turns it into a tiled GEMM:
+// a tile of GGML_INDEXER_PF_QUERIES query rows keeps its q rows in L1/L2, walks the visible K rows once,
+// converts each 4-row K block once and dots that block against every query row of the tile (2 query rows
+// per pass, 4 K rows in the lanes - the microkernel shape of the decode path, so the per-output arithmetic
+// is *identical* to the row path, not just close: same 8-element j order, same hadd tree, same head order).
+// Masked rows are still skipped before any work. The tiled part covers the prefix that is visible for
+// *all* rows of the tile (min over the tile, whole 4-row blocks); the ragged causal tail and any other mask
+// pattern go through the per-row scan. GGML_INDEXER_PREFILL=0/1 forces the row/tiled path (A/B, tests);
+// unset takes the tiled path for n_tokens >= GGML_INDEXER_PF_MIN_NQ.
 
 #ifdef __AVX__
 
@@ -13853,6 +14113,12 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
 #define GGML_INDEXER_HEADS      2
 // stack budget for the converted rows: GGML_INDEXER_ROWS * GGML_INDEXER_MAX_EMBD * 4 B = 8 KB
 #define GGML_INDEXER_MAX_EMBD 512
+// query rows per prefill tile: the converted 4-row K block is reused by this many query rows (8 = 16 KB
+// of q per head pass, and the tile's ragged causal tail stays O(tile) rows of per-row work)
+#define GGML_INDEXER_PF_QUERIES  8
+// first n_tokens using the tiled path: spec-decoding verify batches (<= 16 rows) keep the decode
+// arithmetic (#27/#39). The per-row result is identical on both paths, so this is a cost choice.
+#define GGML_INDEXER_PF_MIN_NQ  17
 
 // exact binary16 -> binary32 for 4 values. The bit work is 128-bit integer, which is all SNB has
 // (256-bit integer ops are AVX2); the float fix-ups for the subnormal range are done on the 4 f32 lanes.
@@ -14007,12 +14273,169 @@ static inline void ggml_indexer_dots(
     }
 }
 
+// one head against GGML_INDEXER_ROWS converted K rows for TWO query rows (the prefill tile). Same shape as
+// ggml_indexer_dots: 4 K vectors are shared by both q vectors, so the load port sees 6 x 32 B per 32 MAC.
+// Per (K row, query row) this is the arithmetic of ggml_indexer_dots<1> called once, so both paths agree
+// bit for bit: the a()/b() chains see the same products in the same order and the hadd tree is the same.
+// The K rows must live in the tile's converted-row buffer (ggml_indexer_tile_row): it is 32-byte aligned and
+// n_embd is a multiple of 8, so they are read with the aligned load. gcc -march=sandybridge splits an
+// *unaligned* 256-bit load into two 128-bit loads plus vinsertf128 (mmx256-split-unaligned-load, on by
+// default), which costs 1.3 cycles per j step: llvm-mca -mcpu=sandybridge 8.0 vs 9.3 cycles per step.
+static inline void ggml_indexer_dots2(
+        const float * k[GGML_INDEXER_ROWS],
+        const float * q0,
+        const float * q1,
+        const float w0,
+        const float w1,
+        const int n,
+        __m128 & score0,
+        __m128 & score1) {
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = a0;
+    __m256 a2 = a0;
+    __m256 a3 = a0;
+    __m256 b0 = a0;
+    __m256 b1 = a0;
+    __m256 b2 = a0;
+    __m256 b3 = a0;
+
+    for (int j = 0; j < n; j += 8) {
+        const __m256 qv0 = _mm256_loadu_ps(q0 + j);
+        const __m256 qv1 = _mm256_loadu_ps(q1 + j);
+
+        const __m256 kv0 = _mm256_load_ps(k[0] + j);
+        a0 = _mm256_add_ps(_mm256_mul_ps(qv0, kv0), a0);
+        b0 = _mm256_add_ps(_mm256_mul_ps(qv1, kv0), b0);
+
+        const __m256 kv1 = _mm256_load_ps(k[1] + j);
+        a1 = _mm256_add_ps(_mm256_mul_ps(qv0, kv1), a1);
+        b1 = _mm256_add_ps(_mm256_mul_ps(qv1, kv1), b1);
+
+        const __m256 kv2 = _mm256_load_ps(k[2] + j);
+        a2 = _mm256_add_ps(_mm256_mul_ps(qv0, kv2), a2);
+        b2 = _mm256_add_ps(_mm256_mul_ps(qv1, kv2), b2);
+
+        const __m256 kv3 = _mm256_load_ps(k[3] + j);
+        a3 = _mm256_add_ps(_mm256_mul_ps(qv0, kv3), a3);
+        b3 = _mm256_add_ps(_mm256_mul_ps(qv1, kv3), b3);
+    }
+
+    const __m128 zero = _mm_setzero_ps();
+
+    score0 = _mm_add_ps(score0, _mm_mul_ps(_mm_max_ps(ggml_indexer_reduce4(a0, a1, a2, a3), zero), _mm_set1_ps(w0)));
+    score1 = _mm_add_ps(score1, _mm_mul_ps(_mm_max_ps(ggml_indexer_reduce4(b0, b1, b2, b3), zero), _mm_set1_ps(w1)));
+}
+
+// K row of the prefill tile: always a converted copy in the 32-byte aligned buffer, so ggml_indexer_dots2
+// can load it aligned (f32 rows are copied instead of being dotted in place for that reason).
+static inline const float * ggml_indexer_tile_row(const char * k_row, float * dst, const int n, const ggml_type type) {
+    if (type == GGML_TYPE_F32) {
+        memcpy(dst, k_row, (size_t) n*sizeof(float));
+        return dst;
+    }
+    return ggml_indexer_row_to_f32(k_row, dst, n, type);
+}
+
 static bool ggml_indexer_use_ref(void) {
     static const bool use_ref = []() {
         const char * env = getenv("GGML_INDEXER_REF");
         return env != NULL && atoi(env) == 1;
     }();
     return use_ref;
+}
+
+// GGML_INDEXER_PREFILL: unset = tiled path from GGML_INDEXER_PF_MIN_NQ query rows on, 0 = always the row
+// path (decode arithmetic), 1 = always the tiled path (tests force it to run the tiles on short batches)
+static bool ggml_indexer_prefill_mode(const int64_t n_tokens) {
+    static const int mode = []() {
+        const char * env = getenv("GGML_INDEXER_PREFILL");
+        return env != NULL ? atoi(env) : -1;
+    }();
+    if (mode >= 0) {
+        return mode == 1;
+    }
+    return n_tokens >= GGML_INDEXER_PF_MIN_NQ;
+}
+
+// the parts of a lightning-indexer call that do not change between query rows
+struct ggml_indexer_shape {
+    const char * k_data;  // indexer K cache, already offset to this stream
+    ggml_type    k_type;
+    size_t       nbk2;    // K row stride
+    size_t       nbq1;
+    int          n_embd;
+    int          n_head;
+};
+
+// per-(query row, stream) scan of K rows [ik0, ik1): skip masked rows, then score run by run, 4 rows per
+// block and GGML_INDEXER_HEADS heads per pass. This is the whole row range on the decode path and the
+// ragged rest of a prefill tile (everything beyond the tile's common visible prefix, see #048).
+static void ggml_indexer_row_scan(
+        const ggml_indexer_shape & sh,
+        const char        * q_s,      // q of this (row, stream), head stride sh.nbq1
+        const float       * w_row,    // weights of this (row, stream), one per head
+        const ggml_fp16_t * m_row,    // mask row of this (row, stream)
+        float             * dst_row,  // out of this (row, stream)
+        const int ik0,
+        const int ik1,
+        float * kbuf,
+        float * score4) {
+    int ik = ik0;
+    while (ik < ik1) {
+        // a -inf mask makes the score -inf whatever the dots are: no work for that row
+        if (GGML_CPU_FP16_TO_FP32(m_row[ik]) == -INFINITY) {
+            dst_row[ik] = -INFINITY;
+            ++ik;
+            continue;
+        }
+
+        // longest run of visible rows from here, so that a [n_kv, tokens] causal mask only costs the scan
+        int ik1r = ik + 1;
+        while (ik1r < ik1 && GGML_CPU_FP16_TO_FP32(m_row[ik1r]) != -INFINITY) {
+            ++ik1r;
+        }
+
+        for (int r = ik; r < ik1r; r += GGML_INDEXER_ROWS) {
+            const int nr = MIN(GGML_INDEXER_ROWS, ik1r - r);
+
+            const float * kr[GGML_INDEXER_ROWS];
+            for (int i = 0; i < GGML_INDEXER_ROWS; ++i) {
+                const int row = r + (i < nr ? i : nr - 1); // the tail duplicates its last row
+                const char * k_row = sh.k_data + (size_t) row*sh.nbk2;
+                kr[i] = ggml_indexer_row_to_f32(k_row, kbuf + i*sh.n_embd, sh.n_embd, sh.k_type);
+            }
+
+            __m128 score = _mm_setzero_ps();
+
+            int h = 0;
+            for (; h + GGML_INDEXER_HEADS <= sh.n_head; h += GGML_INDEXER_HEADS) {
+                ggml_indexer_dots<GGML_INDEXER_HEADS>(kr, (const float *) (q_s + (h + 0)*sh.nbq1),
+                                                      (const float *) (q_s + (h + 1)*sh.nbq1),
+                                                      w_row[h + 0], w_row[h + 1], sh.n_embd, score);
+            }
+            if (h < sh.n_head) {
+                ggml_indexer_dots<1>(kr, (const float *) (q_s + h*sh.nbq1),
+                                     (const float *) (q_s + h*sh.nbq1), w_row[h], 0.0f, sh.n_embd, score);
+            }
+
+            _mm_storeu_ps(score4, score);
+            for (int i = 0; i < nr; ++i) {
+                dst_row[r + i] = score4[i] + GGML_CPU_FP16_TO_FP32(m_row[r + i]);
+            }
+        }
+
+        ik = ik1r;
+    }
+}
+
+// number of leading rows of this mask row that are not masked. The mask is f16 and -inf is the only masked
+// value (#16), so this decides exactly like every other use of the mask.
+static inline int ggml_indexer_prefix_visible(const ggml_fp16_t * m_row, const int n) {
+    int i = 0;
+    while (i < n && GGML_CPU_FP16_TO_FP32(m_row[i]) != -INFINITY) {
+        ++i;
+    }
+    return i;
 }
 
 // fused path: K read and converted once per row, all heads of that row while it is in L1, masked rows skipped
@@ -14058,60 +14481,142 @@ static void ggml_compute_forward_lightning_indexer_fused(
     alignas(32) float kbuf[GGML_INDEXER_ROWS*GGML_INDEXER_MAX_EMBD];
     alignas(16) float score4[GGML_INDEXER_ROWS];
 
-    const char * k_data = (const char *) k->data;
+    for (int s = 0; s < n_stream; ++s) {
+        ggml_indexer_shape sh;
+        sh.k_data = (const char *) k->data + (size_t) s*nbk3;
+        sh.k_type = k->type;
+        sh.nbk2   = nbk2;
+        sh.nbq1   = nbq1;
+        sh.n_embd = n_embd;
+        sh.n_head = n_head;
+
+        for (int t = 0; t < n_tokens; ++t) {
+            const float       *   w_row =       (float *) ((char *)   w->data + (size_t) t*nbw1 +        (size_t) s*nbw3);
+            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + (size_t) t*nbm1 + (size_t) (s%nem3)*nbm3);
+            float             * dst_row =       (float *) ((char *) dst->data + (size_t) t*nb1  +        (size_t) s*nb3 );
+            const char        * q_s     =                     (char *)   q->data + (size_t) t*nbq2 +        (size_t) s*nbq3;
+
+            ggml_indexer_row_scan(sh, q_s, w_row, m_row, dst_row, ir0, ir1, kbuf, score4);
+        }
+    }
+}
+
+// prefill path (#048): a tile of consecutive query rows shares every converted 4-row K block, so the K cache
+// is read and converted once per tile instead of once per query row. Thread split is over the tiles, cyclic
+// (a query row's work grows with its position in a causal mask, so consecutive tiles on different threads
+// keep the split even); no barrier, each tile owns its output cells.
+static void ggml_compute_forward_lightning_indexer_prefill(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2]; // weights
+    const ggml_tensor * m = dst->src[3]; // mask
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(   q->type == GGML_TYPE_F32);
+    GGML_ASSERT(   w->type == GGML_TYPE_F32);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+
+    GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
+    GGML_TENSOR_LOCALS(int64_t, nek,  k, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbk,  k, nb)
+    GGML_TENSOR_LOCALS(size_t,  nbw,  w, nb)
+    GGML_TENSOR_LOCALS(size_t,  nbm,  m, nb)
+    GGML_TENSOR_LOCALS(int64_t, nem,  m, ne)
+    GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
+
+    const int n_embd   = neq0;
+    const int n_head   = neq1;
+    const int n_tokens = neq2;
+    const int n_stream = neq3;
+    const int n_kv     = nek2;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // the tile dots its converted K rows with the aligned 256-bit load: kbuf is alignas(32) and a row
+    // starts at a multiple of n_embd floats
+    GGML_ASSERT(n_embd % 8 == 0);
+
+    alignas(32) float kbuf[GGML_INDEXER_ROWS*GGML_INDEXER_MAX_EMBD];
+    alignas(16) float score4[GGML_INDEXER_ROWS];
 
     for (int s = 0; s < n_stream; ++s) {
-        for (int t = 0; t < n_tokens; ++t) {
-            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
-            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
-            const char        * q_s     =                     (char *)   q->data + t*nbq2 +        s*nbq3;
+        ggml_indexer_shape sh;
+        sh.k_data = (const char *) k->data + (size_t) s*nbk3;
+        sh.k_type = k->type;
+        sh.nbk2   = nbk2;
+        sh.nbq1   = nbq1;
+        sh.n_embd = n_embd;
+        sh.n_head = n_head;
 
-            int ik = ir0;
-            while (ik < ir1) {
-                // a -inf mask makes the score -inf whatever the dots are: no work for that row
-                if (GGML_CPU_FP16_TO_FP32(m_row[ik]) == -INFINITY) {
-                    dst_row[ik] = -INFINITY;
-                    ++ik;
-                    continue;
+        for (int t0 = GGML_INDEXER_PF_QUERIES*ith; t0 < n_tokens; t0 += GGML_INDEXER_PF_QUERIES*nth) {
+            const int nt = MIN(GGML_INDEXER_PF_QUERIES, n_tokens - t0);
+
+            const char        * q_row[GGML_INDEXER_PF_QUERIES];
+            const float       * w_row[GGML_INDEXER_PF_QUERIES];
+            const ggml_fp16_t * m_row[GGML_INDEXER_PF_QUERIES];
+            float             * d_row[GGML_INDEXER_PF_QUERIES];
+
+            for (int i = 0; i < nt; ++i) {
+                const int t = t0 + i;
+                q_row[i] =                     (char *)   q->data + (size_t) t*nbq2 +        (size_t) s*nbq3;
+                w_row[i] =       (float *) ((char *)   w->data + (size_t) t*nbw1 +        (size_t) s*nbw3);
+                m_row[i] = (ggml_fp16_t *) ((char *)   m->data + (size_t) t*nbm1 + (size_t) (s%nem3)*nbm3);
+                d_row[i] =       (float *) ((char *) dst->data + (size_t) t*nb1  +        (size_t) s*nb3 );
+            }
+
+            // the tiled part covers the leading K rows visible for *every* row of the tile, whole blocks only
+            int n_vis = ggml_indexer_prefix_visible(m_row[0], n_kv);
+            for (int i = 1; i < nt && n_vis > 0; ++i) {
+                n_vis = MIN(n_vis, ggml_indexer_prefix_visible(m_row[i], n_vis));
+            }
+            const int n_blk = n_vis / GGML_INDEXER_ROWS;
+
+            for (int b = 0; b < n_blk; ++b) {
+                const int r = b*GGML_INDEXER_ROWS;
+
+                // convert the 4 K rows of this block once and reuse them for all query rows of the tile
+                const float * kr[GGML_INDEXER_ROWS];
+                for (int i = 0; i < GGML_INDEXER_ROWS; ++i) {
+                    const char * k_row = sh.k_data + (size_t) (r + i)*sh.nbk2;
+                    kr[i] = ggml_indexer_tile_row(k_row, kbuf + i*n_embd, n_embd, sh.k_type);
                 }
 
-                // longest run of visible rows from here, so that a [n_kv, tokens] causal mask only costs the scan
-                int ik1 = ik + 1;
-                while (ik1 < ir1 && GGML_CPU_FP16_TO_FP32(m_row[ik1]) != -INFINITY) {
-                    ++ik1;
+                __m128 score[GGML_INDEXER_PF_QUERIES];
+                for (int i = 0; i < nt; ++i) {
+                    score[i] = _mm_setzero_ps();
                 }
 
-                for (int r = ik; r < ik1; r += GGML_INDEXER_ROWS) {
-                    const int nr = MIN(GGML_INDEXER_ROWS, ik1 - r);
-
-                    const float * kr[GGML_INDEXER_ROWS];
-                    for (int i = 0; i < GGML_INDEXER_ROWS; ++i) {
-                        const int row = r + (i < nr ? i : nr - 1); // the tail duplicates its last row
-                        const char * k_row = k_data + (size_t) row*nbk2 + (size_t) s*nbk3;
-                        kr[i] = ggml_indexer_row_to_f32(k_row, kbuf + i*n_embd, n_embd, k->type);
+                // heads in order, so that the sum per output is the same sequence of adds as in the row path
+                for (int h = 0; h < n_head; ++h) {
+                    int i = 0;
+                    for (; i + 1 < nt; i += 2) {
+                        ggml_indexer_dots2(kr, (const float *) (q_row[i    ] + (size_t) h*nbq1),
+                                               (const float *) (q_row[i + 1] + (size_t) h*nbq1),
+                                               w_row[i][h], w_row[i + 1][h], n_embd, score[i], score[i + 1]);
                     }
-
-                    __m128 score = _mm_setzero_ps();
-
-                    int h = 0;
-                    for (; h + GGML_INDEXER_HEADS <= n_head; h += GGML_INDEXER_HEADS) {
-                        ggml_indexer_dots<GGML_INDEXER_HEADS>(kr, (const float *) (q_s + (h + 0)*nbq1),
-                                                              (const float *) (q_s + (h + 1)*nbq1),
-                                                              w_row[h + 0], w_row[h + 1], n_embd, score);
-                    }
-                    if (h < n_head) {
-                        ggml_indexer_dots<1>(kr, (const float *) (q_s + h*nbq1),
-                                             (const float *) (q_s + h*nbq1), w_row[h], 0.0f, n_embd, score);
-                    }
-
-                    _mm_storeu_ps(score4, score);
-                    for (int i = 0; i < nr; ++i) {
-                        dst_row[r + i] = score4[i] + GGML_CPU_FP16_TO_FP32(m_row[r + i]);
+                    if (i < nt) {
+                        ggml_indexer_dots<1>(kr, (const float *) (q_row[i] + (size_t) h*nbq1),
+                                                 (const float *) (q_row[i] + (size_t) h*nbq1),
+                                                 w_row[i][h], 0.0f, n_embd, score[i]);
                     }
                 }
 
-                ik = ik1;
+                for (int i = 0; i < nt; ++i) {
+                    _mm_storeu_ps(score4, score[i]);
+                    for (int j = 0; j < GGML_INDEXER_ROWS; ++j) {
+                        d_row[i][r + j] = score4[j] + GGML_CPU_FP16_TO_FP32(m_row[i][r + j]);
+                    }
+                }
+            }
+
+            // everything past the tile's common visible prefix: per row, as in the decode path
+            for (int i = 0; i < nt; ++i) {
+                ggml_indexer_row_scan(sh, q_row[i], w_row[i], m_row[i], d_row[i],
+                                      n_blk*GGML_INDEXER_ROWS, n_kv, kbuf, score4);
             }
         }
     }
@@ -14208,10 +14713,14 @@ void ggml_compute_forward_lightning_indexer(
 #ifdef __AVX__
     const int n_embd = (int) dst->src[0]->ne[0];
 
-    // the fused path needs whole 8-float vectors per row and a bounded stack buffer for the converted rows
+    // the fused paths need whole 8-float vectors per row and a bounded stack buffer for the converted rows
     if (!params->use_ref && !ggml_indexer_use_ref() &&
             n_embd % 8 == 0 && n_embd <= GGML_INDEXER_MAX_EMBD) {
-        ggml_compute_forward_lightning_indexer_fused(params, dst);
+        if (ggml_indexer_prefill_mode(dst->src[0]->ne[2])) {
+            ggml_compute_forward_lightning_indexer_prefill(params, dst);
+        } else {
+            ggml_compute_forward_lightning_indexer_fused(params, dst);
+        }
         return;
     }
 #endif

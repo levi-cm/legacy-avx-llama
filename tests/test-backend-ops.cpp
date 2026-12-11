@@ -6019,6 +6019,31 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
     }
 };
 
+struct test_dsv4_hc_mix : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    test_dsv4_hc_mix(int64_t n_embd, int64_t n_tokens) : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    std::string vars() override { return VARS_TO_STR2(n_embd, n_tokens); }
+
+    double max_nmse_err(ggml_backend_t) override { return 1e-9; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * fn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc*n_embd, 24);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24);
+        ggml_set_name(x, "x");
+        ggml_set_name(fn, "fn");
+        ggml_set_name(scale, "scale");
+        ggml_set_name(base, "base");
+        out = ggml_dsv4_hc_mix(ctx, x, fn, scale, base, 1e-6f, 1e-6f, 20);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_hc;
@@ -13727,6 +13752,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 20));
+
+    // DSV4_HC_MIX: cover the split-dot path, non-vector tails, and independent prompt tokens.
+    for (int64_t n_tokens : {1, 2, 7, 64}) {
+        test_cases.emplace_back(new test_dsv4_hc_mix(33, n_tokens));
+        test_cases.emplace_back(new test_dsv4_hc_mix(128, n_tokens));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_mix(5120, 1));
     // production n_iter (DeepSeek-V4 uses 20) across batch sizes that cross
     // subgroup and workgroup boundaries; 1 = single-token decode
     for (int64_t n_tokens : {1, 256, 336, 512, 513, 1024, 2048}) {
@@ -17586,6 +17618,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_lightning_indexer(128, 32, 512, 5, 4, 1, type_K, mode));
             }
         }
+    }
+
+    // lightning_indexer at prefill (task 048): from 17 query rows on the op takes the tiled prefill path
+    // (query rows x K rows as a GEMM, K block converted once per tile of rows), so the n_q x n_kv shapes,
+    // the mask patterns and the K types of the models have to be covered at those row counts too.
+    {
+        // prefill: 64 and 512 query rows against a 4K indexer cache, every K type and all mask patterns
+        for (int nb : { 64, 512 }) {
+            for (auto mode : { test_lightning_indexer::MASK_RANDOM, test_lightning_indexer::MASK_CAUSAL }) {
+                for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F32}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, 32, 4096, nb, 1, 1, type_K, mode));
+                }
+            }
+        }
+        // no full 4-row block is ever visible here: the tiled part is empty and the row scan must take over
+        for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 32, 4096, 64, 1, 1, type_K, test_lightning_indexer::MASK_SCATTER));
+        }
+        // tile edges: 17 = 8+8+1 query rows, 19 = 8+8+3, 23 = 8+8+7 (odd row left over in a tile)
+        for (int nb : { 17, 19, 23 }) {
+            test_cases.emplace_back(new test_lightning_indexer(64, 3, 257, nb, 1, 1, GGML_TYPE_F16, test_lightning_indexer::MASK_CAUSAL));
+        }
+        // small prefill shapes: q8_0 K with a mask that leaves no full 4-row block visible, and 4 streams
+        // sharing one mask plane. scripts/tbo.sh runs these under SDE (the big shapes are native-only).
+        test_cases.emplace_back(new test_lightning_indexer(64, 3, 257, 17, 1, 1, GGML_TYPE_Q8_0, test_lightning_indexer::MASK_SCATTER));
+        test_cases.emplace_back(new test_lightning_indexer(64, 3, 257, 17, 4, 1, GGML_TYPE_F16,    test_lightning_indexer::MASK_CAUSAL));
+        // streams at prefill (one mask plane shared by 4 streams)
+        test_cases.emplace_back(new test_lightning_indexer(128, 32, 1024, 64, 4, 1, GGML_TYPE_Q8_0, test_lightning_indexer::MASK_CAUSAL));
     }
 
     return test_cases;
