@@ -556,6 +556,7 @@ int main(int argc, char ** argv) {
         { "Q8_0  MUL_MAT 512x320 n=4 (GEMV)",        GGML_TYPE_Q8_0,  512, 320, 1, 4,    P_MUL_MAT,    false },
         { "Q8_0  MUL_MAT 256x250 n=3 (rows % 4 = 2)", GGML_TYPE_Q8_0, 256, 250, 1, 3,    P_MUL_MAT,    false },
         { "Q8_0  MUL_MAT 256x256 n=16 (PP)",         GGML_TYPE_Q8_0,  256, 256, 1, 16,   P_MUL_MAT,    false },
+        { "Q8_0  MUL_MAT 512x318 n=19 (GEMM)",       GGML_TYPE_Q8_0,  512, 318, 1, 19,   P_MUL_MAT,    false },
         { "Q8_0  MUL_MAT view (tied output) n=1",    GGML_TYPE_Q8_0,  256, 256, 1, 1,    P_MUL_MAT,    true  },
         { "Q8_0  GET_ROWS 256x256 1024 rows",        GGML_TYPE_Q8_0,  256, 256, 1, 1024, P_GET_ROWS,   false },
         { "MXFP4 MUL_MAT 256x256 n=1 (GEMV)",        GGML_TYPE_MXFP4, 256, 256, 1, 1,    P_MUL_MAT,    false },
