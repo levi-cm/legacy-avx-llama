@@ -303,8 +303,8 @@ void prof_scan_layouts(const struct ggml_cgraph * cgraph) {
     seen.reserve(256);
     for (int i = 0; i < (int) cgraph->n_nodes; i++) {
         const struct ggml_tensor * node = cgraph->nodes[i];
-        if (node == nullptr || node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID &&
-            node->op != GGML_OP_GET_ROWS) {
+        if (node == nullptr || (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID &&
+            node->op != GGML_OP_GET_ROWS)) {
             continue;
         }
         const struct ggml_tensor * src0 = node->src[0];
@@ -707,7 +707,7 @@ std::string prof_utc_now(void) {
 #else
     gmtime_r(&t, &tmv);
 #endif
-    char buf[32];
+    char buf[80];
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
                   tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
                   tmv.tm_hour, tmv.tm_min, tmv.tm_sec);

@@ -31,6 +31,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -716,7 +717,7 @@ static void ggml_barrier_hier_init(struct ggml_barrier_hier * b, int n_threads, 
 
     // each group's two sync variables must not share a 128 B line pair (target-hardware.md §1)
     GGML_ASSERT(sizeof(struct ggml_barrier_group) == 2*GGML_SYNC_LINE);
-    GGML_ASSERT((char *) &b->groups[0].epoch - (char *) &b->groups[0].arrive == GGML_SYNC_LINE);
+    GGML_ASSERT(offsetof(struct ggml_barrier_group, epoch) - offsetof(struct ggml_barrier_group, arrive) == GGML_SYNC_LINE);
 }
 
 void ggml_barrier_hier_wait(struct ggml_barrier_hier * b, int ith, int n_active) {
@@ -1839,7 +1840,7 @@ static void ggml_compute_forward_mul_mat_scale(
 }
 
 void ggml_compute_forward_mul_mat(
-        const struct ggml_compute_params * params,
+        struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
 
     const struct ggml_tensor * src0 = dst->src[0];
@@ -1847,9 +1848,8 @@ void ggml_compute_forward_mul_mat(
 
     // task 018: only a graph node owns the shared work buffer; a matmul that another op runs on its own
     // scratch tensors (ggml_call_mul_mat in ops.cpp) must not publish a pack under a scratch address
-    struct ggml_compute_params * params_mut = (struct ggml_compute_params *) params;
     const bool src1_pack_ok = dst->op == GGML_OP_MUL_MAT;
-    params_mut->src1_packed = NULL;
+    params->src1_packed = NULL;
 
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
@@ -1952,11 +1952,11 @@ UseGgmlGemm1:;
         const bool   pack_to_hold = src1_pack_ok && !params->use_ref && params->src1_pack != NULL &&
                                     pack_size <= params->src1_pack_size;
 
-        src1_pack_slot  = pack_to_hold ? ggml_cpu_src1_pack_find(params_mut, src1, vec_dot_type, pack_size) : -1;
+        src1_pack_slot  = pack_to_hold ? ggml_cpu_src1_pack_find(params, src1, vec_dot_type, pack_size) : -1;
         src1_pack_reuse = src1_pack_slot >= 0;
         if (pack_to_hold) {
             if (!src1_pack_reuse) {
-                src1_pack_slot = ggml_cpu_src1_pack_alloc(params_mut);
+                src1_pack_slot = ggml_cpu_src1_pack_alloc(params);
             }
             wdata = ggml_cpu_src1_pack_slot(params, src1_pack_slot);
         }
@@ -2006,7 +2006,7 @@ UseGgmlGemm1:;
                 g_src1_pack_stats.mm_packs++;
             }
             if (pack_to_hold) {
-                ggml_cpu_src1_pack_record(params_mut, src1_pack_slot, src1, vec_dot_type, pack_size);
+                ggml_cpu_src1_pack_record(params, src1_pack_slot, src1, vec_dot_type, pack_size);
             }
         } else if (g_src1_pack_stats.enabled && ith == 0) {
             g_src1_pack_stats.mm_reuse++;
@@ -2017,7 +2017,7 @@ UseGgmlGemm1:;
     }
 
     // task 018: the tiled/ helpers must read the same buffer this node packed into
-    params_mut->src1_packed = (src1->type == vec_dot_type) ? NULL : wdata_packed;
+    params->src1_packed = (src1->type == vec_dot_type) ? NULL : wdata_packed;
 
     if (!src1_pack_reuse) {
         if (ith == 0) {
@@ -2259,7 +2259,7 @@ static void ggml_compute_forward_mul_mat_id_scale(
 }
 
 static void ggml_compute_forward_mul_mat_id(
-        const struct ggml_compute_params * params,
+        struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
 
     const struct ggml_tensor * src0 = dst->src[0];
@@ -2296,7 +2296,6 @@ static void ggml_compute_forward_mul_mat_id(
     const int n_as  = ne02;       // n_expert
 
     // task 018: see ggml_compute_forward_mul_mat
-    struct ggml_compute_params * params_mut = (struct ggml_compute_params *) params;
     const bool src1_pack_ok = dst->op == GGML_OP_MUL_MAT_ID;
 
     bool         src1_pack_reuse = false;
@@ -2344,11 +2343,11 @@ static void ggml_compute_forward_mul_mat_id(
         const bool   pack_to_hold = src1_pack_ok && !params->use_ref && params->src1_pack != NULL &&
                                     pack_size <= params->src1_pack_size;
 
-        src1_pack_slot  = pack_to_hold ? ggml_cpu_src1_pack_find(params_mut, src1, vec_dot_type, pack_size) : -1;
+        src1_pack_slot  = pack_to_hold ? ggml_cpu_src1_pack_find(params, src1, vec_dot_type, pack_size) : -1;
         src1_pack_reuse = src1_pack_slot >= 0;
         if (pack_to_hold) {
             if (!src1_pack_reuse) {
-                src1_pack_slot = ggml_cpu_src1_pack_alloc(params_mut);
+                src1_pack_slot = ggml_cpu_src1_pack_alloc(params);
             }
             wdata = ggml_cpu_src1_pack_slot(params, src1_pack_slot);
         }
@@ -2392,7 +2391,7 @@ static void ggml_compute_forward_mul_mat_id(
                 g_src1_pack_stats.mmid_packs++;
             }
             if (pack_to_hold) {
-                ggml_cpu_src1_pack_record(params_mut, src1_pack_slot, src1, vec_dot_type, pack_size);
+                ggml_cpu_src1_pack_record(params, src1_pack_slot, src1, vec_dot_type, pack_size);
             }
         } else if (g_src1_pack_stats.enabled && ith == 0) {
             g_src1_pack_stats.mmid_reuse++;
@@ -2403,7 +2402,7 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     // task 018: the tiled MUL_MAT_ID path reads the packed src1 too, so it must see the same buffer
-    params_mut->src1_packed = (src1->type == vec_dot_type) ? NULL : wdata_packed;
+    params->src1_packed = (src1->type == vec_dot_type) ? NULL : wdata_packed;
 
     if (ith == 0) {
         // initialize matrix_row_counts
@@ -4181,14 +4180,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     // profiler was enabled with GGML_CPU_PROFILE=1 / LLAMA_PROFILE_OUT=...
     const bool prof = ggml_cpu_prof_enabled != 0;
 
-    struct ggml_compute_params params = {
-        /*.ith        =*/ state->ith,
-        /*.nth        =*/ atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK,
-        /*.wsize      =*/ 0,    // set below
-        /*.wdata      =*/ NULL, // set below
-        /*.threadpool =*/ tp,
-        /*.use_ref    =*/ cplan->use_ref,
-    };
+    struct ggml_compute_params params = {0};
+    params.ith = state->ith;
+    params.nth = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+    params.threadpool = tp;
+    params.use_ref = cplan->use_ref;
 
     // task 018: the packed-src1 reuse slots sit in front of the work buffer (see ggml_graph_plan);
     // `wdata`/`wsize` are exactly what they are without them
@@ -4197,9 +4193,6 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     params.wdata = cplan->work_data != NULL ? cplan->work_data + src1_pack_off : NULL;
     params.src1_pack_size = cplan->src1_pack_size;
     params.src1_pack      = cplan->src1_pack_size > 0 ? cplan->work_data : NULL;
-    params.src1_packed    = NULL;
-    params.src1_pack_stamp = 0;
-    memset(params.src1_pack_key, 0, sizeof(params.src1_pack_key));
 
 #ifdef GGML_USE_OPENMP
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p\n", state->ith, (const void *)cplan);

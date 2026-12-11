@@ -645,7 +645,7 @@ int main(int argc, char ** argv) {
         // keep one sharded tensor alive while reading numa_maps
         ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
         ggml_context * c = ggml_init(ip);
-        ggml_tensor * w = ggml_new_tensor_3d(c, GGML_TYPE_Q8_0, 256, 1024, 64);
+        ggml_new_tensor_3d(c, GGML_TYPE_Q8_0, 256, 1024, 64);
         ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors_from_buft(c, E.shard);
         ggml_backend_buffer_clear(b, 1);
         dump_numa_maps();
