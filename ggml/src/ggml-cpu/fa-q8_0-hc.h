@@ -16,9 +16,8 @@
 //   * one q8_0 row against H quantized Q rows -> H scores. q8 x q8 needs one pmaddwd per
 //     pmaddubsw (int16 headroom), i.e. ~7 MAC/cycle on SNB, which is the floor for 8-bit
 //     weights there (ik-llamacpp-cpu.md sec. 4).
-//   * one q8_0 V row -> H accumulators: the row block is dequantized once into registers and
-//     multiplied into each accumulator, so there is no F32 scratch row, no second pass, and the
-//     dequantization is amortized over H heads.
+//   * up to four q8_0 V rows -> H accumulators: each row is dequantized once per block for all
+//     heads. VKQ stays in registers across the keys until the next softmax rescale or chunk end.
 //   * the fp16 block scales are converted to fp32 with the SNB converter of simd-fp16-snb.h
 //     (task 004) instead of one lookup in the 256 KB ggml_table_f32_f16 per block.
 //
@@ -158,51 +157,65 @@ static inline void ggml_fa_q8_0_kq_hc(int64_t nb, const block_q8_0 * k, const fl
     }
 }
 
-// one q8_0 V row (nb blocks) dequantized once per block into registers and multiplied into the
-// accumulators: y[t][d] += w[t] * dequant(V)[d], element-wise in the same order as
-// ggml_vec_mad_f32 over the dequantized row would do it. The state index of a (query row, head)
-// pair is t = i_q1*n_h + i_h, only the first H heads of every query row are processed, and
-// every accumulator is `stride` floats long.
-template <int H>
-static inline void ggml_fa_q8_0_vmad_hc(int64_t nb, int n_q, int n_h, int64_t stride,
-                                        const block_q8_0 * v, const float * dv,
-                                        const __m256 * wv, float * y) {
-    for (int64_t ib = 0; ib < nb; ++ib) {
-        const int8_t * qs = v[ib].qs;
-        const __m256   d  = _mm256_set1_ps(dv[ib]);
+// Buffer only pointers and weights. The caller keeps each row's converted block scales in dv.
+struct ggml_fa_vrow {
+    const block_q8_0 * v;
+    __m256 w[GGML_FA_HC_MAX_Q*GGML_FA_HC_MAX_HEADS];
+};
 
-        // 32 int8 -> 4 x 8 fp32, sign extended with pmovsxbd from memory (SSE4.1) and scaled by the
-        // block scale; no shift of a wider load, and the dequantized block is shared by H heads
-        const __m256 v0 = _mm256_mul_ps(d, _mm256_cvtepi32_ps(
-            _mm256_set_m128i(ggml_fa_cvtepi8x4(qs +  4), ggml_fa_cvtepi8x4(qs +  0))));
-        const __m256 v1 = _mm256_mul_ps(d, _mm256_cvtepi32_ps(
-            _mm256_set_m128i(ggml_fa_cvtepi8x4(qs + 12), ggml_fa_cvtepi8x4(qs +  8))));
-        const __m256 v2 = _mm256_mul_ps(d, _mm256_cvtepi32_ps(
-            _mm256_set_m128i(ggml_fa_cvtepi8x4(qs + 20), ggml_fa_cvtepi8x4(qs + 16))));
-        const __m256 v3 = _mm256_mul_ps(d, _mm256_cvtepi32_ps(
-            _mm256_set_m128i(ggml_fa_cvtepi8x4(qs + 28), ggml_fa_cvtepi8x4(qs + 24))));
+static inline __m256 ggml_fa_q8_0_dequant8(const int8_t * qs, __m256 d) {
+    return _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_set_m128i(
+            ggml_fa_cvtepi8x4(qs + 4), ggml_fa_cvtepi8x4(qs))));
+}
 
-        float * yb = y + ib*QK8_0;
-        for (int i_q1 = 0; i_q1 < n_q; ++i_q1) {
-            const __m256 * wq = wv + i_q1*n_h;
-            for (int i_h = 0; i_h < H; ++i_h, yb += stride) {
-                // the accumulators are 32-byte aligned (the caller aligns the scratch), so these are
-                // plain 256-bit loads/stores: a load is one uop, a store two (the SNB store port
-                // is 128 bits wide), which is the floor for keeping DV floats out of registers
-                const __m256 w = wq[i_h];
-                const __m256 a0 = _mm256_add_ps(_mm256_mul_ps(w, v0), *(const __m256 *) (yb +  0));
-                const __m256 a1 = _mm256_add_ps(_mm256_mul_ps(w, v1), *(const __m256 *) (yb +  8));
-                const __m256 a2 = _mm256_add_ps(_mm256_mul_ps(w, v2), *(const __m256 *) (yb + 16));
-                const __m256 a3 = _mm256_add_ps(_mm256_mul_ps(w, v3), *(const __m256 *) (yb + 24));
-                *(__m256 *) (yb +  0) = a0;
-                *(__m256 *) (yb +  8) = a1;
-                *(__m256 *) (yb + 16) = a2;
-                *(__m256 *) (yb + 24) = a3;
+// Keep two VKQ vectors live across K consecutive softmax weights. The eight
+// dequantized vectors for a full tile are reused by every active head. A fixed
+// HEADS specializes the common single-query decode loop on both compilers.
+template <int K, int HEADS = 0>
+static inline void ggml_fa_q8_0_vmad_keys(int64_t nb, int n_q, int n_h, int nh,
+                                         const ggml_fa_vrow * rows, const float * dv, float * y) {
+    if (HEADS != 0) {
+        n_q = 1;
+        nh = HEADS;
+    }
+    const size_t stride = (size_t) nb*QK8_0;
+    for (size_t d = 0; d < stride; d += 16) {
+        const size_t ib = d/QK8_0;
+        __m256 lo[K], hi[K];
+        for (int k = 0; k < K; ++k) {
+            const int8_t * qs = rows[k].v[ib].qs + d%QK8_0;
+            const __m256 scale = _mm256_set1_ps(dv[k*nb + ib]);
+            lo[k] = ggml_fa_q8_0_dequant8(qs, scale);
+            hi[k] = ggml_fa_q8_0_dequant8(qs + 8, scale);
+        }
+        for (int iq = 0; iq < n_q; ++iq) {
+            for (int h = 0; h < nh; ++h) {
+                const int t = iq*n_h + h;
+                float * dst = y + t*stride + d;
+                __m256 a = _mm256_load_ps(dst);
+                __m256 b = _mm256_load_ps(dst + 8);
+                for (int k = 0; k < K; ++k) {
+                    const __m256 w = rows[k].w[t];
+                    a = _mm256_add_ps(_mm256_mul_ps(w, lo[k]), a);
+                    b = _mm256_add_ps(_mm256_mul_ps(w, hi[k]), b);
+                }
+                _mm256_store_ps(dst, a);
+                _mm256_store_ps(dst + 8, b);
             }
-            // skip the heads of this query row that are not part of this (partial) head block
-            yb += (int64_t) (n_h - H)*stride;
         }
     }
+}
+
+static inline void ggml_fa_q8_0_vmad_full(int64_t nb, int n_q, int n_h, int nh,
+                                         const ggml_fa_vrow * rows, const float * dv, float * y) {
+    // All active states are contiguous for a full head block or a single query.
+    if (n_q == 1 || n_h == nh) {
+        switch (n_q*nh) {
+            case 4: return ggml_fa_q8_0_vmad_keys<GGML_FA_HC_V_KEYS, 4>(nb, 1, 4, 4, rows, dv, y);
+            case 8: return ggml_fa_q8_0_vmad_keys<GGML_FA_HC_V_KEYS, 8>(nb, 1, 8, 8, rows, dv, y);
+        }
+    }
+    ggml_fa_q8_0_vmad_keys<GGML_FA_HC_V_KEYS>(nb, n_q, n_h, nh, rows, dv, y);
 }
 
 // Combine the per-KV-chunk online-softmax partials of one (query row, head) into one result (task
