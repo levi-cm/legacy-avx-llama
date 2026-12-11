@@ -696,12 +696,12 @@ stage_bench() {
 
     if is_dry; then
         if [ -n "$tiny" ]; then
-            tmox 900 "$BIN/llama-cli" -m "$tiny" -t 2 -n 16 -no-cnv -p "hello"
+            tmox 900 "$BIN/llama-cli" -m "$tiny" -t 2 -n 16 -st -p "hello"
             tmox 900 "$BIN/llama-bench" -m "$tiny" -t 2 -p 64 -n 16 -r 2 -o md
         elif [ "$run_gen" = 1 ]; then
             mkd "$OUT/tiny"
             run "${tiny_cmd[@]}"
-            tmox 900 "$BIN/llama-cli" -m "$OUT/tiny/<generated>.gguf" -t 2 -n 16 -no-cnv -p "hello"
+            tmox 900 "$BIN/llama-cli" -m "$OUT/tiny/<generated>.gguf" -t 2 -n 16 -st -p "hello"
         else
             say "[dry-run] (no tiny model: pass --tiny-model or add scripts/tiny-models/gen_tiny.py)"
         fi
@@ -723,7 +723,9 @@ stage_bench() {
     fi
 
     if ! is_dry && [ -n "$tiny" ]; then
-        if tmox 900 "$BIN/llama-cli" -m "$tiny" -t 2 -n 16 -no-cnv -p "The quick brown fox jumps over the lazy dog."; then
+        # -st = single turn: this tree's llama-cli has no -no-cnv (that flag is
+        # llama-completion's); without -st a prompt in CLI mode waits for input.
+        if tmox 900 "$BIN/llama-cli" -m "$tiny" -t 2 -n 16 -st -p "The quick brown fox jumps over the lazy dog."; then
             notes+=("tiny llama-cli smoke ok")
         else
             warn=1
