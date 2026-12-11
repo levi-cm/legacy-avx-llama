@@ -127,13 +127,14 @@ static void test_vmad(int nb, int n_q, int n_h, std::mt19937 & rng) {
         y0[i] = yi(rng);
     }
 
-    std::vector<__m256> wv(n_state);
+    got = y0;
+    __m256 * wv = new __m256[n_state];
     for (int t = 0; t < n_state; ++t) {
         wv[t] = _mm256_set1_ps(w[t]);
     }
 
-    got = y0;
-    ggml_fa_q8_0_vmad_hc<H>(nb, n_q, n_h, DV, v.data(), dv.data(), wv.data(), got.data());
+    ggml_fa_q8_0_vmad_hc<H>(nb, n_q, n_h, DV, v.data(), dv.data(), wv, got.data());
+    delete[] wv;
 
     want = y0;
     for (int i_q1 = 0; i_q1 < n_q; ++i_q1) {
