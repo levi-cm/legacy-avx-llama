@@ -58,7 +58,7 @@ run() {
 # Q8_0 is the base (also covers the dense repack/GET_ROWS path). Explicit
 # overrides keep each dense format present even if quantizer heuristics change.
 # MXFP4 gate/up/down on layer 0 exercise fused GLU and sharded MUL_MAT_ID.
-# Layers 1..3 additionally hit the sharded Q4_K, Q4_0, IQ4_NL and IQ4_XS paths.
+# Layers 1..3 additionally hit the sharded Q4_K, Q4_0, IQ4_NL, IQ4_XS and Q6_K paths.
 quant_mode=--native
 [ "$MODE" != --qemu ] || quant_mode=--qemu
 run "$quant_mode" "$quant" --token-embedding-type q8_0 \
@@ -67,7 +67,7 @@ run "$quant_mode" "$quant" --token-embedding-type q8_0 \
     --tensor-type 'blk\.1\.ffn_down_exps\.weight=q4_0' \
     --tensor-type 'blk\.2\.ffn_(gate|up)_exps\.weight=iq4_nl' \
     --tensor-type 'blk\.2\.ffn_down_exps\.weight=iq4_xs' \
-    --tensor-type 'blk\.3\.ffn_(gate|up|down)_exps\.weight=mxfp4' \
+    --tensor-type 'blk\.3\.ffn_(gate|up|down)_exps\.weight=q6_K' \
     --tensor-type 'blk\.0\.ffn_gate_shexp\.weight=mxfp4' \
     --tensor-type 'blk\.0\.ffn_up_shexp\.weight=q4_K' \
     --tensor-type 'blk\.0\.ffn_down_shexp\.weight=q4_0' \
@@ -117,21 +117,13 @@ for nodes in 2 4; do
             failed=1
         fi
     done
-    for layout in mxfp4_r4_snb q8_0_r4_snb q4_K_r4_snb q4_0_r4_snb iq4_nl_r4_snb iq4_xs_r4_snb; do
+    for layout in mxfp4_r4_snb q8_0_r4_snb q4_K_r4_snb q4_0_r4_snb iq4_nl_r4_snb iq4_xs_r4_snb q6_K_r4_snb; do
         require_kernel "$log" CPU_NUMA_REPL_PACKED "$layout" MUL_MAT || failed=1
     done
-    for layout in mxfp4_r4_snb q4_K_r4_snb q4_0_r4_snb iq4_nl_r4_snb iq4_xs_r4_snb; do
+    for layout in mxfp4_r4_snb q4_K_r4_snb q4_0_r4_snb iq4_nl_r4_snb iq4_xs_r4_snb q6_K_r4_snb; do
         require_kernel "$log" CPU_NUMA_SHARD "$layout" MUL_MAT_ID || failed=1
     done
+    require_kernel "$log" CPU_NUMA_REPL_PACKED q8_0_r4_snb GET_ROWS || failed=1
     require_kernel "$log" CPU_NUMA_SHARD mxfp4_r4_snb SWIGLU_CLAMP || failed=1
-    # Task 069 may land before or after this test. Before opt-in Q6_K R4 has
-    # the legacy layout name "repacked" and must execute in CPU_REPACK x1.
-    # Once opted in, the named layout must execute in the packed replicas.
-    if grep -q 'layout=q6_K_r4_snb' "$log"; then
-        require_kernel "$log" CPU_NUMA_REPL_PACKED q6_K_r4_snb MUL_MAT || failed=1
-    else
-        require_kernel "$log" CPU_REPACK repacked MUL_MAT || failed=1
-        echo "Q6_K: x1 repack on this revision (task 069 pending)"
-    fi
 done
 exit "$failed"
