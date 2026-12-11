@@ -1540,7 +1540,7 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
     out = []
     for pl in placements:
         syncs_per_layer = {"ideal": 0, "replicate": 2, "shard": 3, "naive": 2, "repl_dense": 2,
-                           "expert_rows": 2}[pl]
+                           "expert_rows": 2, "dense_x1": 2}[pl]
         barrier = syncs_per_layer * L * barrier_us * 1e-6      # seconds
         qpi_bytes = 0.0
         if pl == "ideal":
@@ -1601,6 +1601,26 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
                       f"expert), all reads local, balanced; SwiGLU {act / 1e6:.2f} MB/token, "
                       f"{act * (nodes - 1) / 1e6:.2f} MB/token cross-socket (serialized QPI bound "
                       f"{1.0 / (t_mem + barrier + qpi_bytes / qpi_bw):.2f} t/s)")
+        elif pl == "dense_x1":
+            # task 040 "either/or" baseline, kernel side: routed experts row-sharded (as expert_rows, local), but
+            # the dense weights stay x1 in a repack buffer (SNB kernel, no replicas) on interleaved pages ->
+            # (N-1)/N of the dense bytes remote. Mirror of repl_dense with dense and experts swapped: a node's
+            # DRAM serves its expert rows + KV share + all reads of the dense pages it holds; remote reads are
+            # limited per source like `naive`. (The other branch, placement wins with the plain fp16-LUT kernel,
+            # is expert_rows with --scales lut: same bytes, the kernel moves only compute.)
+            dram_per_node = (E + K) / nodes + D / nodes
+            remote_total = D * (nodes - 1) / nodes
+            per_source = remote_total / nodes
+            t_local = dram_per_node / bw_node
+            t_remote = per_source / src_bw
+            t_mem = max(t_local, t_remote)
+            t_serial = ((E + K) / nodes + D / nodes / nodes) / bw_node + t_remote
+            act = swiglu_act_bytes(cost)
+            qpi_bytes = remote_total + act * (nodes - 1)
+            per_node = tot / nodes
+            detail = (f"experts x1 row-sharded (local) + dense x1 repacked, interleaved: {(nodes - 1)}/{nodes} of "
+                      f"{D / 1e9:.2f} GB dense bytes remote; overlap model (max); no-overlap bound "
+                      f"{1.0 / (t_serial + barrier):.2f} t/s")
         elif pl == "naive":
             # pages interleaved over all nodes: 1/nodes local, rest remote
             remote_total = tot * (nodes - 1) / nodes
@@ -3258,6 +3278,10 @@ def selftest_v2(target: dict, structural: list[tuple[str, bool]]) -> int:
                            abs(v1r["expert_rows"]["bytes_per_node"] - v1r["replicate"]["bytes_per_node"]) < 1.0))
         structural.append((f"{key}: SwiGLU activation 1-5 MB/token (top-k x moe_inter x 4 B x MoE layers)",
                            1e6 <= swiglu_act_bytes(cost) <= 5e6))
+        # task 040: dense x1 (repacked, interleaved) never beats dense replicated (both experts row-sharded)
+        v1d = {p["placement"]: p for p in tg_placements(cost, target, ["expert_rows", "dense_x1"])}
+        structural.append((f"{key}: dense_x1 memory t/s <= expert_rows memory t/s (task 040 either/or)",
+                           v1d["dense_x1"]["memory_tps"] <= v1d["expert_rows"]["memory_tps"] + 1e-9))
     return fails
 
 
