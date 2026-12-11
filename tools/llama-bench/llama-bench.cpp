@@ -1196,7 +1196,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
             user.cpumask_set  = !params.cpu_mask.empty();
             user.barrier_set  = getenv("GGML_BARRIER") != nullptr && *getenv("GGML_BARRIER") != '\0';
             user.prefetch_set = getenv("GGML_MXFP4_SNB_PREFETCH") != nullptr && *getenv("GGML_MXFP4_SNB_PREFETCH") != '\0';
-            user.logical_cpus = (int32_t) std::thread::hardware_concurrency();
+            user.logical_cpus = common_tune_logical_cpus();
             const llama_tune_plan plan = llama_tune_plan_compute(profile, user);
 
             fprintf(stderr, "%s: machine profile %s%s\n", __func__, tune_path.c_str(), tune_src.c_str());

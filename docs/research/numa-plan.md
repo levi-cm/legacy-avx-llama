@@ -534,10 +534,12 @@ weight metadata creation, before mapping or allocating model data:
   stay single-copy rather than changing the numerical kernel.
 - Routed experts choose the existing row-shard buffer (including the actual
   aligned per-node row boundaries); unsupported layouts fall back to x1.
-- Engram, token embeddings and the output head stay x1. Small unsupported
+- Token embeddings and the output head stay x1 (interleaved). The Engram/PLE
+  table is row-split by node (task 076, see below). Small unsupported
   tensors (norms, biases, etc.) also stay x1. On real Linux NUMA the loading
   thread uses an interleave memory policy for x1 allocations and the existing
-  NUMA buffers bind replicas/shards. KV/state allocation uses the same scoped
+  NUMA buffers bind replicas/shards. KV caches are replicated per node (task
+  076); with `GGML_NUMA_REPL_KV=0` KV/state allocation uses the same scoped
   interleave policy. Model files may be mapped as input, but weight storage is
   allocated rather than using file-backed pages as the actual weights.
 - Explicit `GGML_NUMA_REPL_MAX_MIB`, `GGML_NUMA_REPL_EXPERTS`,
@@ -550,9 +552,11 @@ Before allocation, the planner accounts for the chosen buffers' allocation
 sizes (including repack and shard padding), aliases only once, and conservative
 page/THP striping overhead for x1 weights. It uses per-node Linux sysfs free
 RAM, capped by a matching tune profile if supplied, and leaves 5% of that RAM
-plus a conservative KV estimate from the model hparams and requested context.
-The KV storage is single-copy; for the check, reserve the whole estimate on
-each node to allow for uneven placement. The allocation estimate is not a
+plus a KV estimate from the model hparams and requested context. The KV caches
+hold one full copy per node (task 076), so the whole estimate is reserved on
+each node. The estimate is only the early, load-time check: the context then
+measures its exact cache bytes (no-alloc memory) and repeats the per-node check
+with them before it allocates the caches (see "Final placement policy"). The allocation estimate is not a
 reservation against other processes, nor does it model every scratch buffer.
 If any node exceeds its budget the loader errors rather than silently falling
 back to a plan the executor cannot implement.
@@ -571,3 +575,38 @@ selects these unsupported executor layouts. For the field kit's model-shape
 estimate without any large GGUF, run
 `python tools/numa-plan/shape-load-plan.py`. It derives ideal byte totals from
 the costmodel configs and quantization presets, not a measurement of the box.
+
+## Final placement policy under `--numa replicate` (task 076: #53 + #57)
+
+One policy, planned at load and executed as planned (`--numa-plan-dry-run` prints the plan; `GGML_NUMA_TRACE=1`
+prints each planned tensor's buffer and per-node bytes and the executor's `numa-trace:` line for each placed tensor;
+`scripts/numa-load-check.sh` compares them).
+
+| tensor class | placement | buffer type | per-node bytes in the plan | off-switch / override |
+|---|---|---|---|---|
+| dense weights (attention, shared expert, router, mHC `hc_*_fn`, indexer, Engram `wkv`, ...) | replica per node | `CPU_NUMA_REPL_PACKED` (NUMA-aware repack) / `CPU_NUMA_REPL`; non-NUMA-aware layouts stay x1 in their own buffer | full padded size on every node | `GGML_NUMA_REPL_MAX_MIB` (legacy cap A/B; `=0` x1 dense), `GGML_NUMA_REPACK=0` |
+| routed experts (`*_exps`) | rows of every expert split by node | `CPU_NUMA_SHARD` | `ggml_backend_cpu_numa_shard_alloc_size` (page-padded node part) | `GGML_NUMA_SHARD_EXPERTS=0` (x1), `GGML_NUMA_REPL_EXPERTS=1` (replicas) |
+| Engram/PLE table `per_layer_token_embd` | contiguous row range per node, bound to its node, rows fetched by a thread of the owning node | `CPU_NUMA_ROWS` | `ggml_backend_cpu_numa_rows_alloc_size` (page-aligned row range; last node + tail page) | `GGML_NUMA_ROWS=0` (x1 interleaved) |
+| `token_embd`, `output` | single copy, interleaved | plain CPU (under `MPOL_INTERLEAVE`) | conservative stripe charge | `GGML_NUMA_REPL_MAX_MIB` (legacy: replicas) |
+| norms, biases, other x1 tensors | single copy, interleaved | plain CPU | conservative stripe charge | – |
+| KV caches (all classes: std/SWA/iSWA, MLA, GLM DSA indexer, DSV4 SWA ring / CSA / HCA / indexer) + DSV4 compressor state | full copy per node, `SET_ROWS` writes every copy, reads node-local | `CPU_NUMA_KV` | load: the KV estimate (F32, requested context) on every node; context: the exact bytes of one copy (no-alloc measurement), checked against each node's RAM next to the planned weights **before** allocation | `GGML_NUMA_REPL_KV=0` (x1 interleaved, charged in full) |
+
+Weights are resident under `--numa replicate` (lazy loading off; `--lazy-mode on` → warning + resident). A failed
+binding (`mbind`) on a real multi-node box is a load error for replicas, expert shards and Engram row ranges.
+The memory breakdown (`common_memory_breakdown_print`) counts `CPU_NUMA_REPL*` / `CPU_NUMA_KV` buffers × nodes.
+
+Shape-only plan at 128K, 4 × 256 GB (decimal), 5 % margin (`python tools/numa-plan/shape-load-plan.py`; GB per node):
+
+| profile | model x1 | dense ×4 | experts | Engram rows | lookup/head | weights | KV copy | used + KV | budget | free |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| DSV4.1 d26 | 501.167 | 7.604 | 72.194 | 50.690 | 0.507 | 130.995 | 0.119 | 131.114 | 243.200 | 112.086 |
+| GLM-5.3 q4k | 419.934 | 9.564 | 101.922 | – | 0.671 | 112.156 | 6.241 | 118.398 | 243.200 | 124.802 |
+
+DSV4.1 with the Engram table x1 on one node (or ×4 replicas): 283.182 GB on that node (every node) > 243.2 GB — the
+row split is required. `tests/test-numa-plan` prints the same split on synthetic target shapes with the loader's KV
+reserve (DSV4.1 d26: 131.24 GB weights + 0.42 GB KV per node; GLM-5.3 q4k: 120.46 GB + 12.79 GB).
+
+The load-time KV estimate is not exact: on the tiny DSV4.1 model at `--ctx-size 128` it is 229,376 B against an actual
+337,408 B per node (cache padding / extra DSV4 caches dominate at tiny contexts). That is why the binding check is
+the context's exact one; `scripts/numa-load-check.sh` has a fixture where the load plan fits with the estimate but
+the exact KV copy does not, and the context refuses before allocating the caches.

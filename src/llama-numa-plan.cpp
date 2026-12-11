@@ -139,10 +139,35 @@ llama_numa_placement llama_numa_load_preference(const char * name_c, const int64
     if (role == LLAMA_NUMA_ROLE_EXPERT) {
         return LLAMA_NUMA_PLACE_SHARD_ROWS;
     }
-    if (role == LLAMA_NUMA_ROLE_ENGRAM_TABLE || name == "token_embd.weight" || name == "output.weight") {
+    if (role == LLAMA_NUMA_ROLE_ENGRAM_TABLE) {
+        // task 076 (#57): row ranges bound per node, rows fetched by a thread of the owning node. x1 on one node does
+        // not fit next to that node's model share (DSV4.1: 202.8 GB table), replicas are 4 x 202.8 GB.
+        return LLAMA_NUMA_PLACE_SHARD_ROWS;
+    }
+    if (name == "token_embd.weight" || name == "output.weight") {
         return LLAMA_NUMA_PLACE_INTERLEAVE;
     }
     return LLAMA_NUMA_PLACE_REPLICATE;
+}
+
+llama_numa_load_class llama_numa_load_class_of(const char * name_c, const int64_t ne[4]) {
+    switch (llama_numa_classify(name_c, ne)) {
+        case LLAMA_NUMA_ROLE_EXPERT:       return LLAMA_NUMA_LOAD_EXPERTS;
+        case LLAMA_NUMA_ROLE_ENGRAM_TABLE: return LLAMA_NUMA_LOAD_ENGRAM;
+        default: break;
+    }
+    return llama_numa_load_preference(name_c, ne) == LLAMA_NUMA_PLACE_INTERLEAVE ? LLAMA_NUMA_LOAD_LOOKUP :
+                                                                                  LLAMA_NUMA_LOAD_DENSE;
+}
+
+const char * llama_numa_load_class_name(llama_numa_load_class cls) {
+    switch (cls) {
+        case LLAMA_NUMA_LOAD_DENSE:   return "dense";
+        case LLAMA_NUMA_LOAD_EXPERTS: return "experts";
+        case LLAMA_NUMA_LOAD_ENGRAM:  return "engram-rows";
+        case LLAMA_NUMA_LOAD_LOOKUP:  return "lookup/head";
+        default:                      return "?";
+    }
 }
 
 llama_numa_load_budget llama_numa_load_check(
@@ -157,7 +182,8 @@ llama_numa_load_budget llama_numa_load_check(
     out.budget.resize(n);
     out.used.resize(n);
     out.by_placement.assign(LLAMA_NUMA_PLACE_COUNT, std::vector<uint64_t>(n));
-    out.by_class.assign(LLAMA_NUMA_PLACE_COUNT, std::vector<uint64_t>(n));
+    out.by_class.assign(LLAMA_NUMA_LOAD_CLASS_COUNT, std::vector<uint64_t>(n));
+    out.kv_per_node = kv_reserve_per_node;
     const auto add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
     for (size_t i = 0; i < n; ++i) {
         // D20: leave 5% of available memory, and the caller's KV reserve.
@@ -167,14 +193,14 @@ llama_numa_load_budget llama_numa_load_check(
     }
     for (const auto & item : items) {
         if (item.node_bytes.size() != n || item.placement < 0 || item.placement >= LLAMA_NUMA_PLACE_COUNT ||
-                item.preferred < 0 || item.preferred >= LLAMA_NUMA_PLACE_COUNT) {
+                item.cls < 0 || item.cls >= LLAMA_NUMA_LOAD_CLASS_COUNT) {
             return out;
         }
         for (size_t i = 0; i < n; ++i) {
             out.used[i] = add(out.used[i], item.node_bytes[i]);
             auto & bytes = out.by_placement[item.placement][i];
             bytes = add(bytes, item.node_bytes[i]);
-            auto & class_bytes = out.by_class[item.preferred][i];
+            auto & class_bytes = out.by_class[item.cls][i];
             class_bytes = add(class_bytes, item.node_bytes[i]);
         }
     }
@@ -191,16 +217,17 @@ llama_numa_load_budget llama_numa_load_check(
 std::string llama_numa_load_summary(const std::vector<llama_numa_profile_node> & nodes,
         const llama_numa_load_budget & budget) {
     std::ostringstream out;
-    out << "NUMA load plan (bytes; budget after 5% margin and KV estimate)\n";
+    out << "NUMA load plan (bytes; budget after 5% margin and the KV copy on each node)\n";
     for (size_t i = 0; i < nodes.size(); ++i) {
         out << "  node " << nodes[i].id << ": free=" << nodes[i].mem_bytes
             << " budget=" << budget.budget[i] << " planned=" << budget.used[i];
         for (int p = 0; p < LLAMA_NUMA_PLACE_COUNT; ++p) {
             out << " " << llama_numa_placement_name(static_cast<llama_numa_placement>(p)) << "=" << budget.by_placement[p][i];
         }
-        out << " dense=" << budget.by_class[LLAMA_NUMA_PLACE_REPLICATE][i]
-            << " experts=" << budget.by_class[LLAMA_NUMA_PLACE_SHARD_ROWS][i]
-            << " lookup/head=" << budget.by_class[LLAMA_NUMA_PLACE_INTERLEAVE][i] << "\n";
+        for (int c = 0; c < LLAMA_NUMA_LOAD_CLASS_COUNT; ++c) {
+            out << " " << llama_numa_load_class_name(static_cast<llama_numa_load_class>(c)) << "=" << budget.by_class[c][i];
+        }
+        out << " kv=" << budget.kv_per_node << "\n";
     }
     out << (budget.feasible ? "  fits" : "  DOES NOT FIT") << "\n";
     return out.str();

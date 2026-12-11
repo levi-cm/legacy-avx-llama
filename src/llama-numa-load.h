@@ -22,7 +22,14 @@ public:
     explicit numa_load_interleave(int n) {
 #if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy)
         if (n > 1 && !ggml_backend_cpu_numa_is_fake()) {
-            const unsigned long mask = (1UL << n) - 1;
+            // executor node k is sysfs node ggml_backend_cpu_numa_node_id(k) (not k under numactl/taskset/cgroups)
+            unsigned long mask = 0;
+            for (int k = 0; k < n; ++k) {
+                const int id = ggml_backend_cpu_numa_node_id(k);
+                if (id >= 0 && id < (int) (8 * sizeof(mask))) {
+                    mask |= 1UL << id;
+                }
+            }
             if (syscall(SYS_get_mempolicy, &old_mode, &old_mask, bits, nullptr, 0UL) != 0 ||
                 syscall(SYS_set_mempolicy, MPOL_INTERLEAVE, &mask, bits) != 0) {
                 throw std::runtime_error("NUMA plan: cannot establish interleaved single-copy allocation: " +
