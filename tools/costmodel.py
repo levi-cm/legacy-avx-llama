@@ -44,6 +44,7 @@ import ast
 import json
 import math
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -3768,7 +3769,8 @@ def _avg(f, n_tokens: int, samples: int = 2048) -> float:
 
 
 def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: dict, pf: dict,
-                  ubatch: int | None = None, fa: str = "new", overrides: dict | None = None) -> dict:
+                  ubatch: int | None = None, fa: str = "new", overrides: dict | None = None,
+                  *, threads: int | None = None) -> dict:
     """Per-prompt-token time of prefilling an n_prompt-token prompt from an empty cache.
 
     Every component is costed as max(compute, DRAM) on the whole box (compute-bound GEMMs, all
@@ -3780,7 +3782,7 @@ def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: 
     mach = target["machine"]
     cores = int(mach["nodes"]) * int(mach["cores_per_socket"])
     hz = float(mach["clock_ghz_all_core"]) * 1e9
-    C = cores * hz
+    C = min(threads if threads is not None else cores, cores) * hz  # #45: siblings share issue ports
     bw = float(target["memory"]["bw_total_gbps"]) * 1e9
     W = pf["weights"]
     A = pf["attention"]
@@ -4109,9 +4111,95 @@ R4_NUMA_TYPES = ("q4_k", "q4_0", "iq4_nl", "iq4_xs")  # #49; Q6_K pending 069
 MHC_SAVED_BARRIERS = 640  # #47, DSV4.1
 
 
+def decode_fa_grid(heads, dk, dv, threads, cores, segments, scan_sparse, old):
+    """Batch-1, one shared Q8 KV head. Each segment gives (grid rows, visible rows).
+
+    Spread visible keys uniformly within a segment. Workers take strided items
+    (ops.cpp); place the first worker on each physical core before using HT.
+    Charge sibling work to the same core, and finish each phase on its slowest core.
+    """
+    block = min(heads, 8)
+    while block > 1 and block * dv > 4096:  # common.h: 16 KiB VKQ budget
+        block //= 2
+    if block < 2:
+        raise ValueError("decode FA model requires the shared-head Q8 kernel")
+    units = math.ceil(heads / block)
+    rows = sum(length for length, _ in segments)
+    chunk_rows = rows if units >= threads else 512
+    chunks = math.ceil(rows / chunk_rows)
+    walk = [0.0] * cores
+    last_scan = [-1] * threads
+    mask_cells = 0
+    nonempty = 0
+    for chunk in range(chunks):
+        begin = chunk * chunk_rows
+        end = min(rows, begin + chunk_rows)
+        offset = 0
+        visible = 0.0
+        for length, selected in segments:
+            overlap = max(0, min(end, offset + length) - max(begin, offset))
+            visible += overlap * selected / length
+            offset += length
+        nonempty += visible > 0
+        for unit in range(units):
+            worker = (chunk * units + unit) % threads
+            nh = min(block, heads - unit * block)
+            cycles = nh * visible * (dk + dv) / 5.0  # #28 dot and V update
+            # Per chunk: quantize Q, zero VKQ, then write the partial (16 B/store cycle).
+            cycles += nh * (dk * old["q_quant_cycles_per_value"] + 2 * dv * 4 / 16)
+            if scan_sparse:
+                # The per-worker list is cached by (mask row, ic0, ic1).
+                if last_scan[worker] != chunk:
+                    mask_cells += end - begin
+                    cycles += (end - begin) * old["mask_cycles_per_key"]
+                    last_scan[worker] = chunk
+            else:
+                cycles += nh * (end - begin - visible) * old["mask_cycles_per_key"]
+            walk[worker % cores] += cycles
+
+    # Each head has a single ordered reduction. Two AVX multiplies per eight
+    # values share p0; the add can issue on p1. expf is the inherited proxy.
+    per_head = chunks + nonempty * (2 * old["exp_cycles_per_key"] + 2 * dv / 8)
+    reduce = [0.0] * cores
+    for head in range(heads):
+        reduce[(head % threads) % cores] += per_head
+    return dict(rows=rows, visible=sum(s for _, s in segments), head_block=block,
+                units=units, chunk_rows=chunk_rows, chunks=chunks, items=units * chunks,
+                mask_cells=mask_cells, walk_core_cycles=max(walk), merge_core_cycles=max(reduce),
+                partial_bytes=units * block * chunks * (8 + dv) * 4,
+                partial_write_bytes=units * block * chunks * (2 + dv) * 4,
+                partial_read_bytes=heads * (nonempty * (2 + dv) + chunks - nonempty) * 4)
+
+
+def decode_fa_layers(model, ctx, threads, cores, sparse_fa, old):
+    cfg = model.extra["cfg"]
+    heads = cfg["num_attention_heads"]
+    dk = model.kv.latent_dim
+    if model.kv.kind == "mla_dsa":
+        visible = min(ctx, model.kv.index_topk)
+        grid = decode_fa_grid(heads, dk, cfg["kv_lora_rank"], threads, cores,
+                              [(ctx, visible)], sparse_fa and visible < ctx, old)
+        return [dict(layers=model.n_layers, **grid)]
+
+    # DSV4.1: [raw window | gathered top-k]. Use the smallest padded raw
+    # cache covering the window (llama_kv_cache::get_n_kv, 256-cell grid).
+    swa = min(ctx, model.kv.swa_window)
+    raw = 256 * math.ceil(swa / 256)
+    ratios = cfg["compress_ratios"][:model.n_layers]
+    gathered = Counter(min(ctx // r, model.kv.index_topk) if r else 0 for r in ratios)
+    grids = []
+    for selected, layers in gathered.items():
+        segments = [(raw, swa)]
+        if selected:
+            segments.append((selected, selected))
+        grid = decode_fa_grid(heads, dk, dk, threads, cores, segments, False, old)
+        grids.append(dict(layers=layers, **grid))
+    return grids
+
+
 def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 32,
           packed_numa: bool = True, r4_numa: bool = True, q6_numa: bool = False, kv_local: bool = False,
-          kv_split: bool = False, imbalance_us: float = 0.0,
+          imbalance_us: float = 0.0,
           barrier_savings: int = 0, index_rate: float | None = None,
           sparse_fa: bool = True, mhc_fused: bool = True) -> dict:
     """M1 target projection under --numa replicate; #42/#49 composition is merged; Q6_K remains unplaced.
@@ -4123,24 +4211,16 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
     p = build_profile(model, preset, {}, "q8_0", None)
     c = compute_cost(model, p, ctx, "sparse")
     n = target["machine"]["nodes"]
-    C = n * target["machine"]["cores_per_socket"] * target["machine"]["clock_ghz_all_core"] * 1e9
+    cores = min(threads, n * target["machine"]["cores_per_socket"])
+    C = cores * target["machine"]["clock_ghz_all_core"] * 1e9
     bw = target["memory"]["bw_total_gbps"] * 1e9
     link = target["remote"]["bw_all_cores_serving_one_node_gbps"] * 1e9
     pf, comp = load_prefill(), load_compute()
-    heads = model.extra["cfg"]["num_attention_heads"]
     idx_heads = model.extra["cfg"].get("index_n_heads", 32)
-    head_block = min(8, max(1, heads // threads))
-    if kv_split:
-        head_block = 8
-    # #28 shares within each head block; ranges are independently scanned.
-    repeats = math.ceil(heads / head_block)
-    if kv_split:
-        repeats = 1   # task 041 target: each selected row fetched once
+    grids = decode_fa_layers(model, ctx, threads, cores, sparse_fa, pf["attention"]["old"])
     components = []
 
-    def add(key, b, cycles, remote_fraction=0.0, repeats=1):
-        logical = b
-        b *= repeats
+    def add(key, b, cycles, remote_fraction=0.0):
         local = b * (1 - remote_fraction) / n
         remote = b * remote_fraction / n
         dram = 1e3 * b / bw
@@ -4148,7 +4228,7 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
         cpu = 1e3 * cycles / C
         # Interleaved source bound, assuming overlap. Serial bound is also given.
         time = max(dram, qpi, cpu)
-        components.append(dict(key=key, logical_bytes=logical, local_bytes_node=local,
+        components.append(dict(key=key, logical_bytes=b, local_bytes_node=local,
                                remote_bytes_node=remote, dram_ms=dram, qpi_ms=qpi,
                                compute_ms=cpu, ms=time,
                                serial_ms=max(dram+qpi, cpu),
@@ -4158,34 +4238,13 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
         key = row["key"]
         typ = p.get(row["cls"], "bf16")
         if key == "attn_core":
-            # #28 uiCA 5-6 MAC/cycle, use conservative 5; at HT h=1 falls back
-            # to old per-head path, whose per-visible-row costs are in prefill.json.
-            macs = row["macs"]
-            b = row["bytes"]
-            if model.kv.kind == "csa2":
-                # layers 0/1 are SWA-only. Others gather top-k + SWA.
-                b -= 2 * model.kv.index_topk * model.kv.latent_dim * type_bits("q8_0") / 8
-                macs -= 2 * model.kv.index_topk * model.attn_macs_per_position
-            if head_block > 1:
-                cycles = macs / 5.0
-            else:
-                o = pf["attention"]["old"]
-                dk = model.kv.latent_dim
-                dv = dk if model.kv.kind == "csa2" else dk - 64
-                cycles = macs / (dk + dv) * (dk / 64 * o["kq_cycles_per_64_mac"] +
-                    dv / 32 * (o["v_dequant_cycles_per_32"] + o["v_mad_cycles_per_32"]) +
-                    o["exp_cycles_per_key"] + o["loop_cycles_per_key"])
-            # #35 collects visible columns once per worker, not once per head.
-            # Full mask collection remains; 3 cycles/cell is an assumed rate.
-            if model.kv.kind == "mla_dsa":
-                visible = min(ctx, model.kv.index_topk)
-                mask_heads = 1 if kv_split else min(threads, heads) if sparse_fa else heads
-                mask_cells = ctx if sparse_fa or kv_split else ctx-visible
-                if ctx > visible:
-                    cycles += mask_cells*model.n_layers*mask_heads*pf["attention"]["old"]["mask_cycles_per_key"]
-            # Physical DRAM lower bound, plus separate no-cache upper bound below.
-            add(key, b, cycles, 0 if kv_local else .75)
-            components[-1]["head_block_reads_bytes"] = b * repeats
+            row_bytes = model.kv.latent_dim * type_bits("q8_0") / 8
+            b = sum(g["layers"] * g["visible"] * row_bytes for g in grids)
+            walk = sum(g["layers"] * g["walk_core_cycles"] for g in grids)
+            add(key, b, walk * cores, 0 if kv_local else .75)
+            components[-1]["head_block_reads_bytes"] = b * grids[0]["units"]
+            merge = sum(g["layers"] * g["merge_core_cycles"] for g in grids)
+            add("fa_merge", 0, merge * cores)  # cache-resident partials; cold sensitivity below
         elif key == "indexer_scan":
             # One K-row read, but every head dots it (#16); v2 counted one head.
             elems = c.kv["index_read_elems"]
@@ -4236,7 +4295,9 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
     # Before #42 dense Q8_0 is generic; after #42 mostly R4. GLM Q4_K is R4.
     generic_frac = (.15 if packed_numa else .65) if model.key == "dsv41" else .15
     pack = round(pack * (1 - .345*generic_frac))
-    count = max(0, node + pack + entry["split_end_barriers"] - barrier_savings
+    # The inventory counts graph/pack barriers. HC has a work setup barrier
+    # before the walk and a producer/consumer barrier before reduction.
+    count = max(0, node + pack + entry["split_end_barriers"] + 2 * model.n_layers - barrier_savings
                 - (MHC_SAVED_BARRIERS if model.key == "dsv41" and mhc_fused else 0))
     sync_ms = count * target["sync"]["barrier_us"] / 1000
     imbalance_ms = count * imbalance_us / 1000
@@ -4246,8 +4307,12 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
     serial = sum(r["serial_ms"] for r in components) + sync_ms + imbalance_ms + qpi_ms
     a = next(r for r in components if r["key"] == "attn_core")
     fa_uncached = a["head_block_reads_bytes"]
-    fa_worst_ms = max(a["compute_ms"], fa_uncached/bw*1e3,
+    writes = sum(g["layers"] * g["partial_write_bytes"] for g in grids)
+    reads = sum(g["layers"] * g["partial_read_bytes"] for g in grids)
+    fa_worst_ms = max(a["compute_ms"], (fa_uncached + writes)/bw*1e3,
                       fa_uncached*(0 if kv_local else .75)/n/link*1e3)
+    reduce = next(r for r in components if r["key"] == "fa_merge")
+    cold_merge_ms = max(reduce["ms"], reads/bw*1e3)
     ideal = sum(r["logical_bytes"] for r in components)/bw*1e3
     # RAM is placement-dependent; table and KV have one copy (055 pending).
     ram = c.ram["engram_table_bytes"]/n+c.ram["kv_bytes_at_ctx"]/n
@@ -4258,8 +4323,8 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
     return dict(model=model.key, ctx=ctx, threads=threads, components=components, ram_bytes_node=ram,
                 barriers=count, sync_ms=sync_ms, imbalance_ms=imbalance_ms,
                 activation_qpi_ms=qpi_ms, ms=total, tps=1000/total,
-                serial_ms=serial, uncached_fa_ms=total-a["ms"]+fa_worst_ms,
-                ideal_ms=ideal, ideal_tps=1000/ideal, head_block=head_block,
+                serial_ms=serial, uncached_fa_ms=total+(fa_worst_ms-a["ms"])+(cold_merge_ms-reduce["ms"]),
+                ideal_ms=ideal, ideal_tps=1000/ideal, head_block=grids[0]["head_block"], fa_grids=grids,
                 first_touch_qpi_ms=sum(r["remote_bytes_node"]*n/link*1e3 for r in components
                                        if r["key"] in ("attn_core", "indexer_scan", "engram_rows")))
 
@@ -4274,7 +4339,7 @@ def m1_pp(model: Model, preset: str, target: dict, ubatch: int, *, packed_numa=T
           "expert_q4_k": 8.92, "expert_q4_k_unpack": 0.0,
           "q6_k": 4.27, "q6_k_unpack": 0.0}  # one output row per prompt
     ov.update(overrides or {})
-    result = prefill_model(model, p, ctx, target, load_prefill(), ubatch, fa, ov)
+    result = prefill_model(model, p, ctx, target, load_prefill(), ubatch, fa, ov, threads=threads)
     result["threads"] = threads  # same 32 physical cores; no calibrated HT PP speedup
     n = target["machine"]["nodes"]
     link = target["remote"]["bw_all_cores_serving_one_node_gbps"] * 1e9
@@ -4304,8 +4369,26 @@ def m1_selftest(target: dict) -> list[tuple[str, bool]]:
     b = m1_tg(gl, "q4k", 131072, target)
     k = next(r for r in b["components"] if r["key"] == "indexer_scan")
     expected = gl.kv.index_read_elems(131072)*gl.extra["cfg"]["index_n_heads"] / INDEXER_TG_RATE / (32*2.9e9)*1000
+    old = load_prefill()["attention"]["old"]
+    def grid(rows, threads):
+        return decode_fa_grid(64, 576, 512, threads, min(32, threads), [(rows, rows)], False, old)
+    one, two = grid(512, 32), grid(513, 32)
+    glm_grid, = b["fa_grids"]
     return [("M1: indexer scores all 32 heads", math.isclose(k["compute_ms"], expected)),
-            ("M1: HT does not double physical cores; h=1 fallback", m1_tg(ds,"d26",131072,target,threads=64)["head_block"] == 1),
+            ("M1: #66 split only with fewer units than workers",
+             grid(513, 8)["chunks"] == 1 and one["chunks"] == 1 and two["chunks"] == 2),
+            ("M1: #66 extra partial per head at row 513",
+             two["partial_bytes"] == 2 * one["partial_bytes"] == 2 * 64 * (8 + 512) * 4 and
+             two["merge_core_cycles"] == 2 * one["merge_core_cycles"]),
+            ("M1: short SWA and gathered rows use distinct grids",
+             [(g["layers"], g["visible"], g["items"]) for g in a["fa_grids"]] ==
+             [(2, 128, 8), (38, 640, 16)]),
+            ("M1: GLM scans mask once per head block across all absolute chunks",
+             glm_grid["head_block"] == 8 and glm_grid["chunks"] == 256 and
+             glm_grid["mask_cells"] == 8 * 131072 and glm_grid["visible"] == 2048),
+            ("M1: no extra physical compute or bandwidth at 64 threads",
+             all(math.isclose(base["ms"], m1_tg(m, p, 131072, target, threads=64)["ms"])
+                 for m, p, base in ((ds, "d26", a), (gl, "q4k", b)))),
             ("M1: all-local opt-in removes Q4_K remote reads", all(r["remote_bytes_node"] == 0 for r in m1_tg(gl,"q4k",131072,target,r4_numa=True,q6_numa=True,kv_local=True)["components"])),
             ("M1: fused MoE reduces barriers", a["barriers"] < 4004-3*40),
             ("M1: Q8 KV bytes per row", math.isclose(k["logical_bytes"], gl.kv.index_read_elems(131072)*34/32)),
@@ -4321,7 +4404,8 @@ def m1_selftest(target: dict) -> list[tuple[str, bool]]:
             ("M1: Q6 head remains remote until 069", next(c for c in b["components"] if c["key"]=="head")["remote_bytes_node"] > 0),
             ("M1: PP and TG indexer use different rates", load_prefill()["indexer"]["mac_per_cycle"] == 7 and INDEXER_TG_RATE == 5.48),
             ("M1: #45 Q8 and Q4 PP rates", all(rate in next(c for c in m1_pp(m,p,target,512)["components"] if c["key"]==k)["note"] for m,p,k,rate in ((ds,"d26","w_q8_0","4.62"),(gl,"q4k","w_q4_k","8.92")))),
-            ("M1: PP context and HT explicit", m1_pp(ds,"d26",target,512,ctx=4096,threads=64)["threads"] == 64 and m1_pp(ds,"d26",target,512,ctx=4096)["n_prompt"] == 4096)]
+            ("M1: PP HT shares port budget", m1_pp(ds,"d26",target,512,ctx=4096,threads=64)["tok_s"] ==
+             m1_pp(ds,"d26",target,512,ctx=4096,threads=32)["tok_s"])]
 
 
 
@@ -4338,7 +4422,6 @@ def m1_levers(model: Model, preset: str, target: dict) -> dict:
         return 100 * (old / new - 1)
 
     tg_alts = {
-        "041_kv_split": tg(kv_split=True),
         "055_kv_local": tg(kv_local=True),
         "069_q6_numa": tg(q6_numa=True),
         "070_indexer_2x": tg(index_rate=2*INDEXER_TG_RATE),
@@ -4355,7 +4438,7 @@ def m1_levers(model: Model, preset: str, target: dict) -> dict:
     return {
         "tg_gain_pct": {k: gain(v["ms"], base["ms"]) for k,v in tg_alts.items()},
         "pp_gain_pct": {k: gain(v["ms_per_token"], prompt["ms_per_token"]) for k,v in pp_alts.items()},
-        "cold_fa_split_gain_pct": gain(tg_alts["041_kv_split"]["ms"], base["uncached_fa_ms"]),
+        "fa_cache_reuse_gain_pct": gain(base["ms"], base["uncached_fa_ms"]),
         "straggler_gain_pct": gain(tg(imbalance_us=.5)["ms"], base["ms"]),
         "q6_numa_ram_bytes_node": tg_alts["069_q6_numa"]["ram_bytes_node"],
     }
