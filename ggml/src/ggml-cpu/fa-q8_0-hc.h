@@ -24,16 +24,20 @@
 //
 // Only SNB-legal instructions are used: SSE2..SSE4.1 integer in 128-bit lanes and AVX1 float,
 // no FMA, no F16C, no AVX2. The online softmax itself stays in the caller (ops.cpp) and is
-// unchanged. tests/test-fa-q8_0-hc.cpp checks every kernel here against a scalar reference for
-// block counts 1..18, 1..8 shared heads and 1..4 query rows.
+// unchanged; task 041 adds the log-sum-exp merge of the per-KV-chunk partials here
+// (ggml_fa_q8_0_hc_merge_state), which is what lets the KV range be split over threads.
+// tests/test-fa-q8_0-hc.cpp checks every kernel here against a scalar reference for block counts
+// 1..18, 1..8 shared heads, 1..4 query rows and 1..8 KV chunks (incl. fully masked ones).
 
 #if !defined(GGML_COMMON_DECL)
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
 #endif
 
+#include "common.h"          // GGML_FA_HC_PARTIAL_HDR: the partial layout this header expects
 #include "simd-fp16-snb.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -199,6 +203,58 @@ static inline void ggml_fa_q8_0_vmad_hc(int64_t nb, int n_q, int n_h, int64_t st
             yb += (int64_t) (n_h - H)*stride;
         }
     }
+}
+
+// Combine the per-KV-chunk online-softmax partials of one (query row, head) into one result (task
+// 041): partials[c] holds [M_c, S_c, 8-2 pad, VKQ_c[DV]] for chunk c, `stride` floats apart, oldest
+// chunk first. The 8-float header keeps the VKQ block 32-byte aligned so the loop below is one
+// 256-bit load + one 256-bit store per 8 floats. This is the log-sum-exp merge of the f16/f32 split
+// path in ops.cpp (ggml_flash_attn_ext_reduce_partials), vectorized: the same arithmetic, one
+// 8-float group at a time, and it leaves VKQ unnormalized (the caller scales by 1/S and writes the
+// row).
+//
+// A chunk with S == 0 is skipped. That is not just a shortcut: it is what makes the result
+// independent of how many *trailing* chunks are empty, i.e. of the K/V tensor length beyond the
+// unmasked columns, which is the batch-invariance contract of task 027/031 (a verification batch's
+// K/V tensor is longer than the n = 1 reference's). For the first contributing chunk the merge is
+// exactly `VKQ = 0*0 + VKQ_c*1`, i.e. n_chunks == 1 reproduces the single-pass accumulator bit for
+// bit.
+static inline void ggml_fa_q8_0_hc_merge_state(int64_t nb_v, int64_t n_chunks, const float * partials,
+                                               int64_t stride, float * VKQ, float * M, float * S) {
+    const int64_t DV = nb_v*QK8_0;
+
+    memset(VKQ, 0, DV*sizeof(float));
+
+    float m = -INFINITY;
+    float s = 0.0f;
+
+    for (int64_t c = 0; c < n_chunks; ++c) {
+        const float * p = partials + c*stride;
+
+        if (p[1] == 0.0f) {
+            continue;
+        }
+
+        // same as fmaxf() + two expf(), and the same weights the scalar path uses
+        const float mn = fmaxf(m, p[0]);
+        const float so = expf(m - mn);
+        const float sn = expf(p[0] - mn);
+        const __m256 vso = _mm256_set1_ps(so);
+        const __m256 vsn = _mm256_set1_ps(sn);
+
+        const float * pc = p + GGML_FA_HC_PARTIAL_HDR;
+        for (int64_t d = 0; d < DV; d += 8) {
+            const __m256 a = _mm256_mul_ps(*(const __m256 *) (VKQ + d), vso);
+            const __m256 b = _mm256_mul_ps(*(const __m256 *) (pc  + d), vsn);
+            *(__m256 *) (VKQ + d) = _mm256_add_ps(a, b);
+        }
+
+        s = s*so + p[1]*sn;
+        m = mn;
+    }
+
+    *M = m;
+    *S = s;
 }
 
 #endif // __AVX__
