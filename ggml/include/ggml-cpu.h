@@ -22,6 +22,10 @@ extern "C" {
 
         // use only reference implementations
         bool use_ref;
+
+        // task 018: bytes of the dedicated packed-src1 region, which sits in front of the work buffer
+        // (work_data + [0, src1_pack_size), with wdata = work_data + pad64(src1_pack_size)). 0 = reuse off.
+        size_t src1_pack_size;
     };
 
     // numa strategies
@@ -44,6 +48,19 @@ extern "C" {
     GGML_BACKEND_API int                        ggml_backend_cpu_numa_repl_n_replicas(void);
     // address of a tensor's copy on node `node`, NULL if the tensor is not in a replica buffer (tests/diagnostics)
     GGML_BACKEND_API void *                     ggml_backend_cpu_numa_repl_replica_data(const struct ggml_tensor * tensor, int node);
+    // routed experts row-sharded by node (task 032; on by default with REPLICATE, GGML_NUMA_SHARD_EXPERTS=0 turns it off):
+    // buffer type for MUL_MAT_ID weights, node k holds rows R_k of every expert; NULL unless sharding is on
+    GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_shard_buffer_type(void);
+    GGML_BACKEND_API int                        ggml_backend_cpu_numa_shard_n_nodes(void);
+    // node `node`'s part of a sharded tensor (rows [*row0, *row1) of every expert, node-major) and its size in bytes;
+    // NULL if the tensor is not sharded (tests/diagnostics)
+    GGML_BACKEND_API void *                     ggml_backend_cpu_numa_shard_part(const struct ggml_tensor * tensor, int node,
+                                                                                 size_t * size, int64_t * row0, int64_t * row1);
+    // the MUL_MAT_ID row split thread ith of nth uses for weight `tensor` (rows in units of `unit`): *n_seg segments,
+    // segment s = rows [row0[s], row1[s]) read from node node[s]'s part (-1: not sharded); arrays of >= 8 entries (tests)
+    GGML_BACKEND_API void                       ggml_backend_cpu_numa_shard_work(const struct ggml_tensor * tensor, int ith, int nth,
+                                                                                 int unit, int * n_seg, int * node,
+                                                                                 int64_t * row0, int64_t * row1);
 
     GGML_BACKEND_API struct ggml_tensor * ggml_new_i32(struct ggml_context * ctx, int32_t value);
     GGML_BACKEND_API struct ggml_tensor * ggml_new_f32(struct ggml_context * ctx, float value);

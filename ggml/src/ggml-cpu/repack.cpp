@@ -5008,12 +5008,14 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 #endif
 
 #ifdef GGML_REPACK_MXFP4_R4_SNB
+static_assert(GGML_NUMA_SHARD_ROW_ALIGN % 4 == 0, "node-sharded experts: a 4-row R4 group must not straddle two nodes");
 // MXFP4 R4 SNB (task 008): 4-row interleaved MXFP4 for Sandy Bridge (AVX1 float + 128-bit integer only).
 // One kernel serves GEMV (1..4 columns per call) and, in 4-column chunks over L2-sized row tiles, larger batches.
 // Layout: repack.h. Design and cost model: docs/research/kernel-mxfp4-tg.md.
 class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
     typedef void (*gemv_fn)(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols,
                             const void * const * vy, float * const * s);
+    typedef gemv_fn gemm_fn;  // same signature; may be null (scalar reference mode)
 
     struct mmid_row_mapping {
         int32_t i1;
@@ -5024,9 +5026,20 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         return (char *) GGML_PAD((uintptr_t) p, 64);
     }
 
+    // column tile of the prompt-processing GEMM: 8 columns per weight pass. With 8 columns the per-block nibble
+    // unpack (4 psrlw) is amortised over 8 columns instead of 4 and two columns share one 256-bit float step, which
+    // is 11.5 p0 uops per 128 weights x column against 12 for the 4-column GEMV; the kernel takes an even column
+    // count, so an odd trailing column runs on the GEMV. See docs/research/kernel-mxfp4-pp.md.
+    static constexpr int64_t GEMM_NCOLS = 8;
+
     static gemv_fn select_gemv(const ggml_compute_params * params) {
         // use_ref (test-backend-ops reference mode): scalar kernel on the same repacked layout
         return params->use_ref ? ggml_gemv_mxfp4_r4_snb_generic : ggml_gemv_mxfp4_r4_snb;
+    }
+
+    // null in reference mode: the scalar GEMV (4 columns per call) is the reference for the GEMM too
+    static gemm_fn select_gemm(const ggml_compute_params * params) {
+        return params->use_ref ? nullptr : ggml_gemm_mxfp4_r4_snb;
     }
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
@@ -5102,24 +5115,38 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
 
     // groups [g0, g1) of 4 rows times ncols columns; yptr(c) / sptr(c) give activation buffer / dst row of column c
     template <typename YF, typename SF>
-    static void run(gemv_fn gemv, int n, const char * w, size_t gstride, int64_t g0, int64_t g1, int64_t ncols,
-                    const YF & yptr, const SF & sptr) {
+    static void run(gemv_fn gemv, gemm_fn gemm, int n, const char * w, size_t gstride, int64_t g0, int64_t g1,
+                    int64_t ncols, const YF & yptr, const SF & sptr) {
         if (g0 >= g1 || ncols <= 0) {
             return;
         }
-        // > 4 columns: row tiles of ~64 KiB of weights stay in L2 while the 4-column chunks pass over them
-        const int64_t gt = ncols <= 4 ? g1 - g0 : MAX(1, 65536 / (int64_t) gstride);
+        // row tiles of ~64 KiB of weights stay in L2 while the 4- or 8-column chunks pass over them
+        const int64_t gt       = ncols <= 4 ? g1 - g0 : MAX(1, 65536 / (int64_t) gstride);
+        const bool    use_gemm = gemm != nullptr && ncols > 4;
+        const int64_t nc       = use_gemm ? GEMM_NCOLS : 4;
         for (int64_t gb = g0; gb < g1; gb += gt) {
             const int64_t ng = MIN(gt, g1 - gb);
-            for (int64_t c0 = 0; c0 < ncols; c0 += 4) {
-                const int    nc = (int) MIN(4, ncols - c0);
-                const void * y[4];
-                float *      s[4];
-                for (int j = 0; j < nc; ++j) {
+            for (int64_t c0 = 0; c0 < ncols; c0 += nc) {
+                const int    ncol = (int) MIN(nc, ncols - c0);
+                const void * y[GEMM_NCOLS];
+                float *      s[GEMM_NCOLS];
+                for (int j = 0; j < ncol; ++j) {
                     y[j] = yptr(c0 + j);
                     s[j] = sptr(c0 + j) + 4 * gb;
                 }
-                gemv(n, (int) ng, w + gb * gstride, gstride, nc, y, s);
+                if (use_gemm) {
+                    const int    npair = ncol & ~1;
+                    const char * wb    = w + gb * gstride;
+                    if (npair > 0) {
+                        gemm(n, (int) ng, wb, gstride, npair, y, s);
+                    }
+                    if (ncol & 1) {
+                        // odd trailing column: column kernels handle 1..4 columns
+                        gemv(n, (int) ng, wb, gstride, 1, y + npair, s + npair);
+                    }
+                } else {
+                    gemv(n, (int) ng, w + gb * gstride, gstride, ncol, y, s);
+                }
             }
         }
     }
@@ -5150,7 +5177,7 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         const int64_t g0      = ngroups * params->ith / params->nth;
         const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
 
-        run(select_gemv(params), (int) ne00, (const char *) src0->data, 4 * nb01, g0, g1, ncols,
+        run(select_gemv(params), select_gemm(params), (int) ne00, (const char *) src0->data, 4 * nb01, g0, g1, ncols,
             [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
             [&](int64_t c) {
                 const int64_t i11 = c % ne11;
@@ -5206,10 +5233,12 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
 
         ggml_barrier(params->threadpool);
 
-        const int64_t ngroups = ne01 / 4;
-        const int64_t g0      = ngroups * params->ith / params->nth;
-        const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
-        const gemv_fn gemv    = select_gemv(params);
+        // static split of 4-row groups: groups * ith / nth, or the thread's node's rows when the experts are
+        // row-sharded by NUMA node (task 032, ggml_cpu_mmid_work_init); the group results do not depend on it
+        ggml_cpu_mmid_work w;
+        ggml_cpu_mmid_work_init(params, src0, 4, &w);
+        const gemv_fn gemv = select_gemv(params);
+        const gemm_fn gemm = select_gemm(params);
 
         for (int64_t a = 0; a < n_as; ++a) {
             const int64_t cne1 = counts[a];
@@ -5217,9 +5246,11 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
                 continue;
             }
             const mmid_row_mapping * rm = rows + a * ne12;
-            run(gemv, (int) ne00, (const char *) src0->data + a * nb02, 4 * nb01, g0, g1, cne1,
-                [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
-                [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
+            for (int s = 0; s < w.n_seg; ++s) {
+                run(gemv, gemm, (int) ne00, ggml_cpu_mmid_expert_data(params, src0, w.node[s], a), 4 * nb01, w.u0[s], w.u1[s], cne1,
+                    [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
+                    [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
+            }
         }
     }
 
@@ -5284,54 +5315,78 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
 
         ggml_barrier(params->threadpool);
 
-        const int64_t ngroups = ne01 / 4;
-        const int64_t g0      = ngroups * params->ith / params->nth;
-        const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
-        const gemv_fn gemv    = select_gemv(params);
+        // the same row split as forward_mul_mat_id (default or node-sharded, task 032), from the gate weight;
+        // mmid_glu_supported made sure up is sharded the same way
+        ggml_cpu_mmid_work w;
+        ggml_cpu_mmid_work_init(params, wg, 4, &w);
+        GGML_UNUSED(ne01);
+        const gemv_fn gemv = select_gemv(params);
+        const gemm_fn gemm = select_gemm(params);
 
         const bool  clamp = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP;
         const float limit = clamp ? ggml_get_op_params_f32(glu, 3) : 0.0f;
 
-        // scratch tile: up to MMID_GLU_TILE groups x 4 columns of gate and up outputs (2 x 4 KiB, stays in L1)
-        alignas(64) float tg[4][4 * MMID_GLU_TILE];
-        alignas(64) float tu[4][4 * MMID_GLU_TILE];
+        // scratch tile: up to MMID_GLU_TILE groups x GEMM_NCOLS columns of gate and up outputs (2 x 8 KiB)
+        alignas(64) float tg[GEMM_NCOLS][4 * MMID_GLU_TILE];
+        alignas(64) float tu[GEMM_NCOLS][4 * MMID_GLU_TILE];
 
         // TG (<= 4 columns per expert): the whole range in MMID_GLU_TILE steps, gate and up tiles alternate.
         // more columns: as in run(), row tiles that keep ~32 KiB of gate + ~32 KiB of up weights in L2 while the
         // 4-column chunks pass over them
         for (int64_t a = 0; a < n_as; ++a) {
             const int64_t cne1 = counts[a];
-            if (cne1 == 0 || g0 >= g1) {
+            if (cne1 == 0) {
                 continue;
             }
             const mmid_row_mapping * rm = rows + a * ne12;
-            const char *             pg = (const char *) wg->data + a * wg->nb[2];
-            const char *             pu = (const char *) wu->data + a * wu->nb[2];
             const int64_t gt = cne1 <= 4 ? MMID_GLU_TILE : MAX(1, MIN((int64_t) MMID_GLU_TILE, 32768 / (int64_t) gstride));
+            // same column chunking as run() (unfused MUL_MAT_ID): > 4 columns -> GEMM on column pairs of 8-column chunks
+            // plus the GEMV for an odd trailing column, so fused and unfused stay bit-identical (task 030 / #21)
+            const bool    use_gemm = gemm != nullptr && cne1 > 4;
+            const int64_t cstep    = use_gemm ? GEMM_NCOLS : 4;
 
-            for (int64_t gb = g0; gb < g1; gb += gt) {
-                const int ng = (int) MIN(gt, g1 - gb);
-                for (int64_t c0 = 0; c0 < cne1; c0 += 4) {
-                    const int    nc = (int) MIN(4, cne1 - c0);
-                    const void * y[4];
-                    float *      sg[4];
-                    float *      su[4];
-                    for (int j = 0; j < nc; ++j) {
-                        const mmid_row_mapping & r = rm[c0 + j];
-                        y[j]  = ybuf + ((r.i1 % ne11) + r.i2 * ne11) * ystride;
-                        sg[j] = tg[j];
-                        su[j] = tu[j];
-                    }
-                    gemv((int) ne00, ng, pg + gb * gstride, gstride, nc, y, sg);
-                    gemv((int) ne00, ng, pu + gb * gstride, gstride, nc, y, su);
-                    for (int j = 0; j < nc; ++j) {
-                        const mmid_row_mapping & r = rm[c0 + j];
-                        float * d = (float *) ((char *) glu->data + r.i1 * glu->nb[1] + r.i2 * glu->nb[2]) + 4 * gb;
-                        // the same element-wise functions as the GLU op, so any row split gives the same bits
-                        if (clamp) {
-                            ggml_vec_swiglu_clamp_f32(4 * ng, d, tg[j], tu[j], limit);
+            for (int s = 0; s < w.n_seg; ++s) {
+                const int64_t g0 = w.u0[s];
+                const int64_t g1 = w.u1[s];
+                const char *  pg = ggml_cpu_mmid_expert_data(params, wg, w.node[s], a);
+                const char *  pu = ggml_cpu_mmid_expert_data(params, wu, w.node[s], a);
+
+                for (int64_t gb = g0; gb < g1; gb += gt) {
+                    const int ng = (int) MIN(gt, g1 - gb);
+                    for (int64_t c0 = 0; c0 < cne1; c0 += cstep) {
+                        const int    nc = (int) MIN(cstep, cne1 - c0);
+                        const void * y[GEMM_NCOLS];
+                        float *      sg[GEMM_NCOLS];
+                        float *      su[GEMM_NCOLS];
+                        for (int j = 0; j < nc; ++j) {
+                            const mmid_row_mapping & r = rm[c0 + j];
+                            y[j]  = ybuf + ((r.i1 % ne11) + r.i2 * ne11) * ystride;
+                            sg[j] = tg[j];
+                            su[j] = tu[j];
+                        }
+                        if (use_gemm) {
+                            const int npair = nc & ~1;
+                            if (npair > 0) {
+                                gemm((int) ne00, ng, pg + gb * gstride, gstride, npair, y, sg);
+                                gemm((int) ne00, ng, pu + gb * gstride, gstride, npair, y, su);
+                            }
+                            if (nc & 1) {
+                                gemv((int) ne00, ng, pg + gb * gstride, gstride, 1, y + npair, sg + npair);
+                                gemv((int) ne00, ng, pu + gb * gstride, gstride, 1, y + npair, su + npair);
+                            }
                         } else {
-                            ggml_vec_swiglu_f32(4 * ng, d, tg[j], tu[j]);
+                            gemv((int) ne00, ng, pg + gb * gstride, gstride, nc, y, sg);
+                            gemv((int) ne00, ng, pu + gb * gstride, gstride, nc, y, su);
+                        }
+                        for (int j = 0; j < nc; ++j) {
+                            const mmid_row_mapping & r = rm[c0 + j];
+                            float * d = (float *) ((char *) glu->data + r.i1 * glu->nb[1] + r.i2 * glu->nb[2]) + 4 * gb;
+                            // the same element-wise functions as the GLU op, so any row split gives the same bits
+                            if (clamp) {
+                                ggml_vec_swiglu_clamp_f32(4 * ng, d, tg[j], tu[j], limit);
+                            } else {
+                                ggml_vec_swiglu_f32(4 * ng, d, tg[j], tu[j]);
+                            }
                         }
                     }
                 }
@@ -5341,6 +5396,10 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
     }
 
     static constexpr int MMID_GLU_TILE = 64;  // groups of 4 rows per scratch tile
+
+    // task 032: both MUL_MAT_ID paths use ggml_cpu_mmid_work_init / ggml_cpu_mmid_expert_data, and the R4 layout
+    // keeps 4-row group g at bytes [4 g nb01, 4 (g + 1) nb01) of its expert
+    bool numa_shard_ok() const override { return true; }
 
     // shape/type checks for the fused path; anything else falls back to the three unfused nodes
     static bool mmid_glu_supported(const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * glu) {
@@ -5363,6 +5422,10 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         }
         if (wg->type != GGML_TYPE_MXFP4 || wu->type != GGML_TYPE_MXFP4 || !ggml_are_same_shape(wg, wu) ||
             wg->nb[1] != wu->nb[1] || wg->nb[2] != wu->nb[2] || wg->ne[1] % 4 != 0 || wg->ne[3] != 1) {
+            return false;
+        }
+        // one row split for both weights: both row-sharded by NUMA node (task 032) or neither
+        if (ggml_cpu_numa_shard_n > 0 && ggml_cpu_numa_is_sharded(wg) != ggml_cpu_numa_is_sharded(wu)) {
             return false;
         }
         const ggml_tensor * src1 = gate->src[1];
@@ -5661,6 +5724,19 @@ static enum ggml_status ggml_backend_cpu_repack_buffer_init_tensor(ggml_backend_
 
     GGML_UNUSED(buffer);
     return GGML_STATUS_SUCCESS;
+}
+
+ggml::cpu::tensor_traits * ggml_cpu_repack_traits(const struct ggml_tensor * t) {
+#ifdef GGML_USE_CPU_REPACK
+    return const_cast<ggml::cpu::tensor_traits *>(ggml_repack_get_optimal_repack_type(t));
+#else
+    GGML_UNUSED(t);
+    return nullptr;
+#endif
+}
+
+int ggml_cpu_repack_tensor(ggml::cpu::tensor_traits * traits, struct ggml_tensor * t, const void * data, size_t size) {
+    return static_cast<ggml::cpu::repack::tensor_traits_base *>(traits)->repack(t, data, size);
 }
 
 static void ggml_backend_cpu_repack_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor,

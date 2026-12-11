@@ -10,6 +10,13 @@
 
 ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void);
 
+// Task 032: the repacked layout + kernel CPU_REPACK would give tensor t (nullptr = none, or repack disabled in
+// this build), and the repack into t->data. The CPU_NUMA_SHARD buffer (numa-repl.cpp) uses them to hold
+// repacked routed experts, so experts keep the repack kernels when they are row-sharded by NUMA node.
+ggml::cpu::tensor_traits * ggml_cpu_repack_traits(const struct ggml_tensor * t);
+int                        ggml_cpu_repack_tensor(ggml::cpu::tensor_traits * traits, struct ggml_tensor * t,
+                                                  const void * data, size_t size);
+
 template <int K> constexpr int QK_0() {
     if constexpr (K == 1) {
         return QK1_0;
@@ -271,6 +278,8 @@ void ggml_mxfp4_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_R
 void ggml_gemv_mxfp4_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #if defined(__AVX__) && !defined(__AVX2__)
 void ggml_gemv_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+// prompt processing: 1..8 columns per weight pass (task 030), same layout and activation buffer
+void ggml_gemm_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #endif
 
 #if defined(__cplusplus)

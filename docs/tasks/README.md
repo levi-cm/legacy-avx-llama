@@ -30,6 +30,12 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 6. **MSVC trap:** `/arch:AVX` silently compiles AVX2 intrinsics (e.g. `_mm256_cvtepu16_epi32`, `_mm256_and_si256`)
    into `vpmovzxwd ymm` / `vpand ymm` — no error, no warning (seen in #16). Only SDE `-snb` and the scan catch it:
    run your new code under SDE, keep all integer SIMD 128-bit.
+6a. **Bytes rule (memory-bound TG).** Token generation on the target is memory-bound. A weight layout may not add bytes
+   per weight for compute's sake: repacks are **byte-neutral** (same bpw as the GGUF type, e.g. keep fp16 block scales
+   and convert them per block with `ggml_snb_f16_to_f32_x4` from `simd-fp16-snb.h`, keep packed sub-block scales and
+   unpack in the loop) as long as the kernel keeps ≥ 1.5× compute margin over the memory bound (uiCA weights/cycle vs
+   the needed rate at 30 GB/s/socket on 8 cores). Any byte increase needs the TG cost from `tools/costmodel.py` in the PR
+   and orchestrator approval (cap +3 %). (Seen in #25: +5.6 % bytes = ≈ −5 % GLM TG for no TG gain.)
 7. **ISA oracle on PCAlina:** Intel SDE
    `C:\Users\alina\levi-cm-projects\legacy-avx-llama\.dev\sde-external-10.13.1-2026-07-28-win\sde.exe -snb -- <prog> <args>`.
    Check the exit code. SDE prints a message and stops on an instruction SNB lacks.
@@ -78,25 +84,35 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 015 | numa-exec | B | (010 plan) — Opus lane | merged #18 |
 | 016 | indexer-fused | B | (012 findings) | merged #16 |
 | 017 | avx1-tiny-ops | B | (012 findings) | merged #13 |
-| 018 | src1-pack-reuse | B | (012 findings) | open |
+| 018 | src1-pack-reuse | B | (012 findings) | merged #23 |
 | 019 | avx1-src1-quantizers | B | (012 findings) | merged #15 |
 | 020 | q8_0-tg-kernel | B | (008 repack framework; coordinate) | open |
 | 021 | costmodel-v2 | B | (002, 012, 004) | merged #10 |
 | 022 | fused-moe-gate-up | B/M2 | (008) — Opus lane | merged #17 |
-| 023 | backend-ops-repack-mode | B | (008) | open |
+| 023 | backend-ops-repack-mode | B | (008) | merged #24 |
 | 024 | numa-planner-v2 | B | (010, 021) | merged #22 |
 | 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | open |
 | 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | open |
 | 027 | scan-object-attribution | B | (001) | open |
 | 028 | tiny-ops-round2 | B | (017) | merged #20 |
 | 029 | kit-e2e-qemu | B | (011, 001, 007) | open |
-| 030 | mxfp4-pp-gemm | M3 | (008) | open |
-| 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | open |
+| 030 | mxfp4-pp-gemm | M3 | (008) | merged #21 |
+| 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | merged #27 |
 | 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | open |
 | 033 | autotune-apply | M1 | (006, 015, 009) | open |
 | 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
 | 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | open |
 | 036 | multi-stream-serving | B | (008, 013) | open |
+| 037 | glm-dsa-long-context | B | (016, 026) | open |
+| 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | open |
+| 039 | long-prefill | M3 | — Opus lane | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
+
+Repacked kernels (task 023): `test-backend-ops -b CPU --repack -o MUL_MAT,MUL_MAT_ID -p 'type_a=mxfp4'`
+(env `GGML_TEST_REPACK=1`) allocates the MUL_MAT/MUL_MAT_ID src0 weights in the CPU extra (repack) buffer
+types, like the model loader, and compares them against the plain buffer + `use_ref` reference. The run prints
+how many cases really ran repacked and why the others did not, and fails when a type with a repack path got no
+repacked case. `GGML_TEST_REPACK_VERBOSE=1` prints the decision per node. Wire it into `scripts/tbo.sh` when
+task 007 lands.
