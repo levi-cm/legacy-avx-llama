@@ -440,7 +440,7 @@ for t in "${TESTS[@]}"; do
 done
 
 if [ "$ATHLON" = 1 ]; then
-    for t in "${MODEL_TESTS[@]}" graph-ref-check numa-spec-invariance server-lan-check; do
+    for t in "${MODEL_TESTS[@]}" graph-ref-check numa-spec-invariance server-lan-check test:serving-determinism; do
         record "$t" SKIP 0 "model-backed suite omitted on Athlon"
     done
     for t in "${SMOKE[@]}"; do run_test "$t" --version; done
@@ -525,6 +525,47 @@ elif [ "$QUICK" = 0 ]; then
             record "server-lan-check" FAIL "$MS" "exit $RC"
             say "server-lan-check ${C_RED}FAIL${C_OFF} (exit $RC) — see $OUT/server-lan-check.log"
             grep '^FAIL' "$OUT/server-lan-check.log" | head -8 | sed 's/^/      /'
+        fi
+    fi
+
+    # Task 093: exercise all serving features together in three slots. On
+    # Windows the 60 s execution budget starts after the run slot is acquired.
+    # The DSpark fixture generator (scripts/tiny-models/gen_spec_tiny.py) needs numpy. PCAlina's default python has
+    # none, so the project-local venv C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/pyenv (Python 3.12 + numpy,
+    # AGENTS.md) is used when present; LAVX_NUMPY_PY overrides. The first train-C gate failed here on ModuleNotFoundError.
+    SERVING_PY=${LAVX_NUMPY_PY:-}
+    if [ -z "$SERVING_PY" ]; then
+        for cand in "$PY" C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/pyenv/Scripts/python.exe; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import numpy, yaml' >/dev/null 2>&1; then
+                SERVING_PY=$cand
+                break
+            fi
+        done
+    fi
+    if [ ! -f "$LAN_BIN" ] || [ "${#ORACLE[@]}" -eq 0 ]; then
+        record "test:serving-determinism" SKIP 0 "no server binary or ISA oracle"
+    elif [ ! -f "$SPEC_MODEL" ] || [ ! -f "$NUMA_SPEC_SOURCE" ]; then
+        record "test:serving-determinism" SKIP 0 "no tiny DSV4.1 fixtures (set LAVX_TINY_DIR)"
+    elif [ -z "$SERVING_PY" ]; then
+        record "test:serving-determinism" FAIL 0 "no python with numpy (create .dev/pyenv, see AGENTS.md, or set LAVX_NUMPY_PY)"
+        say "test:serving-determinism ${C_RED}FAIL${C_OFF} (no python with numpy for the DSpark fixture)"
+    else
+        SERVING_RUN=()
+        if [ "$PLATFORM" = windows ]; then
+            # Per-process limit after the run slot is acquired. 60 s was tight once fixture generation and the SDE
+            # server start share it on a loaded host (same lesson as numa-spec-invariance, 52f5948).
+            SERVING_RUN=(bash scripts/oracle-run.sh --timeout "${SERVING_DET_TIMEOUT:-300}" --)
+        fi
+        run_logged "$OUT/test-serving-determinism.log" "$STEP_TIMEOUT" "${SERVING_RUN[@]}" \
+            "$SERVING_PY" -B scripts/serving-determinism.py --smoke --bin "$LAN_BIN" \
+            --tiny-dir "$TINY_DIR" --oracle "${ORACLE[*]}" --log-dir "$OUT/serving-determinism"
+        if [ "$RC" -eq 0 ]; then
+            record "test:serving-determinism" PASS "$MS" "3 slots, DSpark, checkpoint reuse, 2 fake NUMA nodes"
+            say "test:serving-determinism PASS ($(ms_human "$MS"))"
+        else
+            record "test:serving-determinism" FAIL "$MS" "exit $RC, see test-serving-determinism.log"
+            say "test:serving-determinism FAIL (exit $RC) — see $OUT/test-serving-determinism.log"
+            tail -10 "$OUT/test-serving-determinism.log"
         fi
     fi
 fi
