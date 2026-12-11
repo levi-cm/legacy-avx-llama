@@ -31,6 +31,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "gguf.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -40,10 +41,65 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace {
+
+// Prepare an independent, synthetic-only fixture with every token routed to
+// expert 0. This guarantees that n=5..16 exercises >4 columns of one expert
+// in a verification batch, including the fused gate/up path. Keep all other
+// quantized bytes and metadata unchanged; never modify the source GGUF.
+int pin_expert_zero(const char * source, const char * dest) {
+    if (strcmp(source, dest) == 0) {
+        fprintf(stderr, "fixture source and destination must differ\n");
+        return 2;
+    }
+    ggml_context * data = nullptr;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(
+        gguf_init_from_file(source, {false, &data}), gguf_free);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> tensors(data, ggml_free);
+    if (!meta || !tensors) {
+        return 2;
+    }
+    const int64_t arch = gguf_find_key(meta.get(), "general.architecture");
+    const int64_t layers = gguf_find_key(meta.get(), "deepseek41.block_count");
+    const int64_t experts = gguf_find_key(meta.get(), "deepseek41.expert_count");
+    const int64_t used = gguf_find_key(meta.get(), "deepseek41.expert_used_count");
+    if (arch < 0 || strcmp(gguf_get_val_str(meta.get(), arch), "deepseek41") != 0 ||
+        layers < 0 || experts < 0 || used < 0 ||
+        gguf_get_val_u32(meta.get(), layers) != 4 || gguf_get_val_u32(meta.get(), experts) != 8 ||
+        gguf_get_val_u32(meta.get(), used) != 1) {
+        fprintf(stderr, "expected the four-layer top-1 tiny DSV4.1 fixture\n");
+        return 2;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const std::string prefix = "blk." + std::to_string(i);
+        auto * gate = ggml_get_tensor(data, (prefix + ".ffn_gate_inp.weight").c_str());
+        auto * bias = ggml_get_tensor(data, (prefix + ".exp_probs_b.bias").c_str());
+        if (!gate || !bias || gate->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 ||
+            gate->ne[0] != 256 || gate->ne[1] != 8 || ggml_nelements(gate) != 256 * 8 ||
+            ggml_nelements(bias) != 8) {
+            fprintf(stderr, "unexpected synthetic router shape/type at layer %d\n", i);
+            return 2;
+        }
+        // Equal unbiased router scores, strict unique top-1 after adding the bias.
+        memset(gate->data, 0, ggml_nbytes(gate));
+        memset(bias->data, 0, ggml_nbytes(bias));
+        static_cast<float *>(bias->data)[0] = 1.0f;
+    }
+    for (int64_t i = 0; i < gguf_get_n_tensors(meta.get()); ++i) {
+        const char * name = gguf_get_tensor_name(meta.get(), i);
+        gguf_set_tensor_data(meta.get(), name, ggml_get_tensor(data, name)->data);
+    }
+    if (!gguf_write_to_file(meta.get(), dest, false)) {
+        fprintf(stderr, "failed to write pinned-router fixture\n");
+        return 2;
+    }
+    printf("Pinned all four top-1 routers to expert 0: %s\n", dest);
+    return 0;
+}
 
 struct trace_rec {
     std::string name; // match key: names, with graph-position names (node_N / leaf_N) replaced by '?'
@@ -181,6 +237,9 @@ int argmax(const std::vector<float> & v) {
 } // namespace
 
 int main(int argc, char ** argv) {
+    if (argc == 4 && strcmp(argv[1], "--pin-expert-zero") == 0) {
+        return pin_expert_zero(argv[2], argv[3]);
+    }
     opts o;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
