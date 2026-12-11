@@ -12,9 +12,9 @@
 # from the CRT/STL (msvcprt.lib vector algorithms, __isa_available-guarded AVX2) and are WARN.
 # Tests run under Intel SDE -snb (C:\...\.dev\sde-external-10.13.1-2026-07-28-win\sde.exe,
 # override SNB_SDE).
-# Linux (target box, Athlon, WSL): cmake -march=sandybridge (gcc/clang, -j2, nice on the
-# Athlon), scan of the final binaries with objdump (hits FAIL), run tests under
-# `qemu-x86_64 -cpu SandyBridge`.
+# Linux (target box, Athlon, WSL): cmake -march=sandybridge, scan the final ELF
+# binaries with objdump, and run tests under `qemu-x86_64 -cpu SandyBridge`.
+# --athlon builds and scans all targets, then runs a bounded QEMU subset.
 #
 # Results: summary table on stdout + tmp/gate/<timestamp>/summary.md with one log per step.
 # Exit codes: 0 = build + scan + all tests passed, 1 = a step failed, 2 = usage/setup error.
@@ -68,6 +68,10 @@ esac
 
 if [ "$ATHLON" = 1 ] && { [ "$PLATFORM" != linux ] || [ "$QUICK" = 1 ] || [ "$NO_ORACLE" = 1 ]; }; then
     echo "gate: --athlon requires Linux, the full target list and the QEMU oracle" >&2
+    exit 2
+fi
+if [ "$ATHLON" = 1 ] && ! command -v qemu-x86_64 >/dev/null 2>&1; then
+    echo "gate: --athlon requires qemu-x86_64" >&2
     exit 2
 fi
 
@@ -193,6 +197,7 @@ else
             cmake -S . -B "$BUILD_DIR" "${GEN[@]}" -DCMAKE_BUILD_TYPE=Release \
                 -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_SSE42=ON -DGGML_AVX2=OFF \
                 -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_AVX512=OFF -DGGML_OPENMP=OFF \
+                -DGGML_CCACHE=OFF \
                 -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=ON \
                 -DCMAKE_C_FLAGS=-march=sandybridge -DCMAKE_CXX_FLAGS=-march=sandybridge
         if [ "$RC" -ne 0 ]; then
@@ -368,7 +373,7 @@ run_test() {  # run_test <binary-name> [args...]
             if [ "$PLATFORM" = linux ]; then
                 test_args=(-b CPU -j 1)
                 if [ "$ATHLON" = 1 ]; then
-                    test_args+=(-o MUL_MAT -p '^type_a=q4_K,type_b=f32,m=16,n=(1|4),k=256,')
+                    test_args+=(-o MUL_MAT -p '^type_a=q4_K,type_b=f32,m=16,n=(1|4),k=256,bs=\[1,1\],nr=\[1,1\],per=\[0,1,2,3\],')
                 fi
             fi ;;
     esac
@@ -391,15 +396,23 @@ run_test() {  # run_test <binary-name> [args...]
     if [ "$PLATFORM" = windows ] && command -v cygpath >/dev/null 2>&1; then
         target=$(cygpath -w "$exe")   # SDE is a Windows binary: needs a Windows path
     fi
-    TEST_ARG_HARDWARE_CONCURRENCY=1 run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "${test_args[@]}" "$@"
+    if [ "$name" = test-backend-ops ] && [ "$PLATFORM" = linux ]; then
+        TEST_ARG_HARDWARE_CONCURRENCY=1 run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "${test_args[@]}" "$@"
+    else
+        run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "${test_args[@]}" "$@"
+    fi
     local rc=$RC ms=$MS
     # test-backend-ops compares backends against the CPU backend; with only the CPU
     # backend it skips all work, so exit 0 there does not test anything.
     if [ "$name" = test-backend-ops ]; then
-        if [ "$ATHLON" = 1 ] && ! grep -Eq 'MUL_MAT\(.*\): .*OK' "$log"; then
-            record "test:$name" FAIL "$ms" "no passing CPU reference case (exit $rc)"
-            say "test:$name FAIL (no passing CPU reference case) — see $log"
-            return
+        if [ "$ATHLON" = 1 ] && [ "$rc" -eq 0 ]; then
+            for n in 1 4; do
+                if ! grep -Eq "MUL_MAT\(type_a=q4_K,type_b=f32,m=16,n=$n,k=256,.*\): .*OK" "$log"; then
+                    record "test:$name" FAIL "$ms" "no passing CPU reference MUL_MAT case for n=$n"
+                    say "test:$name FAIL (no passing CPU reference case for n=$n) — see $log"
+                    return
+                fi
+            done
         fi
         if grep -qi "Skipping CPU backend" "$log"; then
             record "test:$name" SKIP "$ms" "no reference backend (skips CPU), exit $rc"
