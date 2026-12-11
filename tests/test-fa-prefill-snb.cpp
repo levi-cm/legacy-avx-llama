@@ -11,6 +11,7 @@
 #include "ggml.h"
 #include "fa-prefill-snb.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -114,6 +115,22 @@ static double run_case(const fa_case & c, uint32_t seed, double * max_abs_out, d
     unit.out_hs = out_hs;
     // misaligned workspace base on purpose: the kernel aligns it itself
     ggml_fa_pf_run(unit, wbuf.data() + 1);
+
+    if (c.nh == 16) {
+        // Cover empty lists, exact capacity and overflow for the same masks as the stream path.
+        const int32_t count = (int32_t) std::count_if(mask.begin(), mask.end(), [](uint16_t m) { return m != 0xFC00; });
+        std::vector<int32_t> cols(c.n_kv);
+        if (ggml_fa_pf_collect_cols(mask.data(), c.n_kv, cols.data(), count) != count) {
+            return INFINITY;
+        }
+        std::vector<float> listed(out.size(), 12345.0f);
+        unit.out = listed.data();
+        ggml_fa_pf_run(unit, wbuf.data() + 1, cols.data(), count);
+        if (memcmp(out.data(), listed.data(), out.size()*sizeof(float)) != 0 ||
+            (count > 0 && ggml_fa_pf_collect_cols(mask.data(), c.n_kv, cols.data(), count - 1) != -1)) {
+            return INFINITY;
+        }
+    }
 
     double max_err = 0.0, max_abs = 0.0, max_score = 0.0;
     std::vector<double> s(c.n_kv), o(c.dv);

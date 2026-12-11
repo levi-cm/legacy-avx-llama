@@ -9,6 +9,9 @@
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
 
+// Bound the per-thread sparse mask list to 256 KiB (GLM-5.3 uses 2048 entries).
+#define GGML_FA_COLS_MAX 65536
+
 // Flash-attention decode on a Q8_0 K/V cache with heads as columns (task 026): at most this many
 // query heads that share a K/V row, and this many query rows (decode streams), are processed
 // together. See ggml_compute_forward_flash_attn_ext_q8_0_hc in ops.cpp.

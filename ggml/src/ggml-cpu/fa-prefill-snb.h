@@ -17,8 +17,8 @@
 //
 // What this does instead, per work unit = (query row, KV head, block of <= 32 query heads that
 // share the KV head):
-//   1. scan the mask row once (8 fp16 lanes per compare) and collect the visible keys in tiles of
-//      GGML_FA_PF_TILE;
+//   1. collect the visible keys in tiles of GGML_FA_PF_TILE, using a shared column list or
+//      scanning the mask (8 fp16 lanes per compare);
 //   2. dequantize each visible q8_0 row once to fp32 (V reuses the K rows when V is a view of K,
 //      the MLA / DSV4.1 layout);
 //   3. KQ as a small fp32 GEMM with the heads as the vector lanes: Q is transposed once per unit to
@@ -304,7 +304,51 @@ static inline float * ggml_fa_pf_align32(float * p) {
     return (float *) (((uintptr_t) p + 31) & ~(uintptr_t) 31);
 }
 
-static inline void ggml_fa_pf_run(const ggml_fa_pf_unit & u, float * wbuf) {
+// Walk the unmasked columns in ascending order. The visitor can stop when a list overflows.
+template <typename Visit>
+static inline bool ggml_fa_pf_walk_mask(const uint16_t * mask, int64_t n_kv, Visit visit) {
+    const __m128i ninf = _mm_set1_epi16((short) 0xFC00);
+    int64_t ic = 0;
+    for (; ic + 8 <= n_kv; ic += 8) {
+        const __m128i m8 = _mm_loadu_si128((const __m128i *) (mask + ic));
+        unsigned vis = ~(unsigned) _mm_movemask_epi8(_mm_cmpeq_epi16(m8, ninf)) & 0xFFFFu;
+        while (vis) {
+            unsigned long bit;
+#if defined(_MSC_VER)
+            _BitScanForward(&bit, vis);
+#else
+            bit = (unsigned long) __builtin_ctz(vis);
+#endif
+            vis &= ~(3u << (bit & ~1u));
+            if (!visit(ic + (bit >> 1))) {
+                return false;
+            }
+        }
+    }
+    for (; ic < n_kv; ++ic) {
+        if (mask[ic] != 0xFC00 && !visit(ic)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A negative result means the hint was too small. The caller must scan the whole mask instead.
+static inline int32_t ggml_fa_pf_collect_cols(
+        const uint16_t * mask, int64_t n_kv, int32_t * cols, int32_t cap) {
+    int32_t n = 0;
+    const bool fits = ggml_fa_pf_walk_mask(mask, n_kv, [&](int64_t ic) {
+        if (n == cap) {
+            return false;
+        }
+        cols[n++] = (int32_t) ic;
+        return true;
+    });
+    return fits ? n : -1;
+}
+
+static inline void ggml_fa_pf_run(
+        const ggml_fa_pf_unit & u, float * wbuf, const int32_t * cols = nullptr, int32_t n_cols = 0) {
     const int64_t nh = u.nh;
     const int64_t hp = ggml_fa_pf_pad8(nh);
     const int64_t dk = u.dk;
@@ -441,38 +485,20 @@ static inline void ggml_fa_pf_run(const ggml_fa_pf_unit & u, float * wbuf) {
         nt = 0;
     };
 
-    // collect the visible keys (mask != -inf), 8 mask values per compare
-    const uint16_t * mp = u.mask;
-    const __m128i ninf = _mm_set1_epi16((short) 0xFC00);
-    int64_t ic = 0;
-    for (; ic + 8 <= u.n_kv; ic += 8) {
-        const __m128i m8 = _mm_loadu_si128((const __m128i *) (mp + ic));
-        unsigned vis = ~(unsigned) _mm_movemask_epi8(_mm_cmpeq_epi16(m8, ninf)) & 0xFFFFu;
-        while (vis) {
-            unsigned long bit;
-#if defined(_MSC_VER)
-            _BitScanForward(&bit, vis);
-#else
-            bit = (unsigned long) __builtin_ctz(vis);
-#endif
-            const int64_t j = ic + (int64_t) (bit >> 1);
-            vis &= ~(3u << (bit & ~1u));
-            ID[nt] = (int32_t) j;
-            MV[nt] = ggml_fa_pf_f16(mp[j]);
-            if (++nt == T) {
-                flush();
-            }
-        }
-    }
-    for (; ic < u.n_kv; ++ic) {
-        if (mp[ic] == 0xFC00) {
-            continue;
-        }
+    const auto append = [&](int64_t ic) {
         ID[nt] = (int32_t) ic;
-        MV[nt] = ggml_fa_pf_f16(mp[ic]);
+        MV[nt] = ggml_fa_pf_f16(u.mask[ic]);
         if (++nt == T) {
             flush();
         }
+        return true;
+    };
+    if (cols) {
+        for (int32_t i = 0; i < n_cols; ++i) {
+            append(cols[i]);
+        }
+    } else {
+        ggml_fa_pf_walk_mask(u.mask, u.n_kv, append);
     }
     if (nt > 0) {
         flush();

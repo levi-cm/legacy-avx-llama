@@ -11721,6 +11721,28 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+struct test_flash_attn_ext_sparse_prefill : public test_flash_attn_ext {
+    const bool overflow;
+
+    test_flash_attn_ext_sparse_prefill(ggml_type type_v, bool overflow)
+        : test_flash_attn_ext(64, 32, 2, {33, 2}, 521, 17, true, true, 0, 0, GGML_PREC_F32,
+                             GGML_TYPE_Q8_0, type_v, {0, 1, 2, 3}, true, type_v == GGML_TYPE_Q8_0, 37,
+                             0, 1, true),
+          overflow(overflow) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",hint_overflow=" + std::to_string(overflow);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        if (overflow) {
+            ggml_flash_attn_ext_set_n_kv_max(out, 20);
+        }
+        return out;
+    }
+};
+
 struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     const int64_t n_swa;
     const int64_t pos_shift;
@@ -16947,6 +16969,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, 1024,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false));
+
+    // Shared prefill masks across multiple head blocks, with two streams, padding and a SIMD tail.
+    for (bool overflow : { false, true }) {
+        test_cases.emplace_back(new test_flash_attn_ext_sparse_prefill(GGML_TYPE_Q8_0, overflow));
+        test_cases.emplace_back(new test_flash_attn_ext_sparse_prefill(GGML_TYPE_Q4_0, overflow));
+    }
 
     // Sparse mask hint: supported decode/prefill layouts and dense fallbacks.
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
