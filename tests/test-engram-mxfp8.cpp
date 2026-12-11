@@ -70,7 +70,7 @@ llama_model_ptr load(const std::string & base, const std::string & shard) {
     const char * paths[] = {base.c_str(), shard.c_str()};
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
-    mp.use_mmap = false; // ordinary weights can replicate, marked table still mmap/lazy
+    mp.load_mode = LLAMA_LOAD_MODE_NONE; // ordinary weights can replicate, marked table still mmap/lazy
     mp.lazy_mode = LLAMA_LAZY_MODE_ON;
     return llama_model_ptr(llama_model_load_from_splits(paths, 2, mp));
 }
