@@ -1250,6 +1250,12 @@ bool llama_kv_cache::get_can_shift() const {
     if (hparams.is_mla() || hparams.n_lora_kv > 0 || is_indexer) {
         return false;
     }
+    // The shape-matched tiny controls also diverge with F32 KV when a chunk
+    // is moved after a deletion. Refuse the measured non-MLA failures too;
+    // this does not establish fresh-prefill equivalence for other families.
+    if (model.arch == LLM_ARCH_LLAMA || model.arch == LLM_ARCH_QWEN3MOE) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
