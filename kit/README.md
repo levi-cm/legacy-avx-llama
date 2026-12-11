@@ -77,6 +77,26 @@ API key, `-ctk q8_0 -ctv q8_0`, 128K context, D2) and starts `llama-server`. Cli
 `Authorization: Bearer <key from kit/server.env>`. The API key is never printed into
 `REPORT.md` or the archive — keep `kit/server.env` private (it is git-ignored).
 
+### What the server exposes on the LAN (task 078)
+
+| setting | kit default | what it means |
+|---|---|---|
+| bind | the box's LAN IPv4, port 8080 (never `0.0.0.0`) | without a key llama-server refuses any non-loopback bind |
+| key | 64 hex digits (`openssl rand -hex 32`), `kit/server.env` mode 600, passed in the environment | compared in constant time; never in argv, `/props` or the report; the server log shows only its last 4 characters |
+| routes without the key | `/health`, `/v1/health`, the web UI's static files | everything else needs the key, unknown paths too (401, not 404) |
+| off unless you add the flag | `/metrics`, `POST /props`, slot save/restore, tools/MCP/CORS proxy, `--connect` tunnel, router mode | |
+| on for every key holder | `GET /slots` (shows the prompts in flight), `GET /props` (model path, chat template) | `--no-slots` hides `/slots` |
+| slots / context | 4 slots (server default), one 128K KV pool shared by them | one request may use all 128K |
+| longest prompt | the context (128K): a longer prompt is rejected before any prefill | a full 128K prefill takes hours on the box |
+| longest answer | **no cap**: a request's `max_tokens` wins over `-n`; generation stops when the context is full | one runaway request can generate for ~4 h and fill the KV pool the other slots need |
+| client disconnect | stops the request | except streams with `X-Conversation-Id` (resumable): those run to the end; `DELETE /v1/stream?conv_id=…` stops them |
+| `n_probs` / `logprobs` | **no cap** (up to the vocabulary per token) | large values cost RAM per generated token |
+| HTTP | 3600 s read/write timeout, request body ≤ 100 MB, CORS `*` | a browser page cannot use the API without the key |
+
+Anyone who has the key can keep the box busy for hours. Give the key only to your own clients, keep the
+port closed to the internet (no port forwarding) and limit it to your LAN subnet in the firewall. To
+change the key: `bash kit/run.sh --only server --new-key`, then restart `kit/serve.sh`.
+
 ## Privacy
 
 By default the kit redacts, in every file under `report/`:

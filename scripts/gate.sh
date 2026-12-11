@@ -369,6 +369,30 @@ if [ "$QUICK" = 0 ]; then
     for t in "${SMOKE[@]}"; do
         run_test "$t" --version
     done
+    # task 078 (D27): llama-server on loopback under the ISA oracle, key from the environment like
+    # kit/serve.sh: every route needs the key (except /health), no key in logs/props, request
+    # bounds, no non-loopback bind without a key
+    LAN_MODEL="$TINY_DIR/tiny-llama-f32-q8_0.gguf"
+    LAN_BIN="$BIN/llama-server"; [ -f "$LAN_BIN" ] || LAN_BIN="$BIN/llama-server.exe"
+    if [ ! -f "$LAN_BIN" ]; then
+        record "server-lan-check" SKIP 0 "llama-server not built"
+    elif [ ! -f "$LAN_MODEL" ]; then
+        record "server-lan-check" SKIP 0 "no tiny model ($LAN_MODEL)"
+        say "server-lan-check ${C_DIM}SKIP (no tiny model, set LAVX_TINY_DIR)${C_OFF}"
+    elif [ "${#ORACLE[@]}" -eq 0 ]; then
+        record "server-lan-check" SKIP 0 "no oracle"
+    else
+        run_logged "$OUT/server-lan-check.log" "$STEP_TIMEOUT" "${PYTHON:-python}" scripts/server-lan-check.py \
+            --bin "$LAN_BIN" --model "$LAN_MODEL" --oracle "${ORACLE[*]}" --log-dir "$OUT/server-lan-check"
+        if [ "$RC" -eq 0 ]; then
+            record "server-lan-check" PASS "$MS" "$(grep -c '^ok' "$OUT/server-lan-check.log") checks"
+            say "server-lan-check ${C_GRN}PASS${C_OFF} ($(ms_human "$MS"))"
+        else
+            record "server-lan-check" FAIL "$MS" "exit $RC"
+            say "server-lan-check ${C_RED}FAIL${C_OFF} (exit $RC) — see $OUT/server-lan-check.log"
+            grep '^FAIL' "$OUT/server-lan-check.log" | head -8 | sed 's/^/      /'
+        fi
+    fi
 fi
 
 # ---------------------------------------------------------------- 4. summary
