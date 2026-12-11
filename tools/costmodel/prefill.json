@@ -4,9 +4,9 @@
   "keep_window_extra": 0,
   "weights": {
     "q8_0": {
-      "mac_per_cycle": 4.83,
+      "mac_per_cycle": 4.44,
       "assumed": false,
-      "source": "uiCA -arch SNB 53.00 cycles per 256 MAC: llamafile tinyBLAS_Q0_AVX<q8_0,q8_0>::gemm<4,2> AVX1 inner body (sign trick, pmaddwd per pmaddubsw, two fp16-table scale lookups per block x column), gcc 14 -O3 -march=sandybridge, task 039 (docs/research/prefill-snb.md sec. 2)"
+      "source": "uiCA -arch SNB 28.86 cycles per 128 MAC.column: main's Q8_0_R4 PP path (task 020, snb-q8_0-gemv.h snb_q8_0_gemm_q8: one column at a time, the 4 fp16 block scales re-converted per column), gcc 14 -O3 -march=sandybridge, task 039. Before #32 (llamafile tinyBLAS_Q0_AVX gemm<4,2>): 53.00 per 256 = 4.83."
     },
     "mxfp4": {
       "cycles_per_1024_mac_col": {"1": 133.0, "2": 108.0, "3": 104.3, "4": 103.0, "gemm4": 103.2, "gemm8": 101.0},
