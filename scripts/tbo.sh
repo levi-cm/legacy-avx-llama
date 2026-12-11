@@ -122,10 +122,14 @@ SUBSET=(
     "mul_mat_id_moe;MUL_MAT_ID;^type_a=($TYPES),type_b=bf16,n_mats=8,n_used=2,.*,k=1024,"
     "mul_mat_id_pp;MUL_MAT_ID;^type_a=(q8_0|iq4_nl|q6_K|f8_e4m3),type_b=(f32|bf16),n_mats=(4|16|37),n_used=(2|4),.*,n=(3|13|17|24),"
     "mul_mat_id_tg;MUL_MAT_ID;^type_a=(q4_0|q4_K|f16|iq4_nl),type_b=f32,n_mats=(4|8|512|1024),n_used=(4|10),.*,n=1,"
-    # repacked SNB kernels (#8 MXFP4 R4 GEMV, #21 GEMM, #35 Q4_0/IQ4_NL/IQ4_XS R4 GEMV, later Q8_0/Q4_K/Q6_K):
-    # weights go into the repack buffer (#24) and the repacked kernels are compared against the reference path
+    # repacked SNB kernels (#8 MXFP4 R4 GEMV, #21 GEMM, #32 Q8_0 R4, #33 Q4_0/IQ4_NL/IQ4_XS R4; later Q4_K/Q6_K):
+    # weights in the repack buffer (#24), compared against the reference path
     "mul_mat_repack;MUL_MAT;^type_a=mxfp4,;--repack"
     "mul_mat_id_repack;MUL_MAT_ID;^type_a=mxfp4,;--repack"
+    # Q8_0 (task 020): CPU_SNB_Q8_0 R4 repack, TG (n=1) and PP (n=4) shapes
+    "mul_mat_repack_q8_0;MUL_MAT;^type_a=q8_0,type_b=f32,m=16,n=(1|4),k=256,;--repack"
+    "mul_mat_repack_q8_0_pp;MUL_MAT;^type_a=q8_0,type_b=f32,m=(16|32|64),n=(7|8|16|32|64),k=(256|1024),;--repack"
+    # Q4_0 / IQ4_NL / IQ4_XS (task 035)
     "mul_mat_repack_iq4;MUL_MAT;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
     "mul_mat_id_repack_iq4;MUL_MAT_ID;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
     # FLASH_ATTN_EXT: decode (nb=1) and prompt (nb=32/64) with f16 / q8_0 KV, plus bf16 KV

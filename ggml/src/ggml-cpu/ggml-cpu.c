@@ -1436,11 +1436,175 @@ static inline void ggml_deinterleave_f32(
     }
 }
 
+// src1 pack counters (task 018). Off by default: enabled only when GGML_SRC1_PACK_STATS is set in the
+// environment at ggml_cpu_init() time. Thread 0 is the only writer and the counters are reset and printed
+// once per graph compute, so they need no atomics. `sites` = matmuls that need their src1 packed
+// (src1 type != vec_dot_type), `packs` = packs actually executed, `pack_barriers` = barriers whose job is
+// to publish a pack (or, for MUL_MAT_ID, that live in the pack path).
+// GGML_SRC1_PACK_TRACE=1 additionally prints one line per such matmul, which is what the sharing map of
+// docs/tasks/018 comes from.
+struct ggml_cpu_src1_pack_stats {
+    bool     enabled;
+    bool     trace;
+    uint64_t seq; // matmuls seen in the current graph compute
+    uint64_t mm_sites, mm_packs, mm_reuse, mm_barriers;
+    uint64_t mmid_sites, mmid_packs, mmid_reuse, mmid_barriers;
+};
+
+static struct ggml_cpu_src1_pack_stats g_src1_pack_stats = {0}; // `enabled`/`trace` are set once in ggml_cpu_init()
+
+static void ggml_cpu_src1_pack_stats_reset(void) {
+    if (!g_src1_pack_stats.enabled) {
+        return;
+    }
+    g_src1_pack_stats.seq        = 0;
+    g_src1_pack_stats.mm_sites   = g_src1_pack_stats.mm_packs   = 0;
+    g_src1_pack_stats.mm_reuse   = g_src1_pack_stats.mm_barriers = 0;
+    g_src1_pack_stats.mmid_sites = g_src1_pack_stats.mmid_packs = 0;
+    g_src1_pack_stats.mmid_reuse = g_src1_pack_stats.mmid_barriers = 0;
+}
+
+static void ggml_cpu_src1_pack_stats_print(void) {
+    if (!g_src1_pack_stats.enabled) {
+        return;
+    }
+    fprintf(stderr,
+            "ggml_src1_pack: mul_mat sites=%" PRIu64 " packs=%" PRIu64 " reuse=%" PRIu64 " pack_barriers=%" PRIu64
+            " | mul_mat_id sites=%" PRIu64 " packs=%" PRIu64 " reuse=%" PRIu64 " pack_barriers=%" PRIu64 "\n",
+            g_src1_pack_stats.mm_sites,   g_src1_pack_stats.mm_packs,   g_src1_pack_stats.mm_reuse,   g_src1_pack_stats.mm_barriers,
+            g_src1_pack_stats.mmid_sites, g_src1_pack_stats.mmid_packs, g_src1_pack_stats.mmid_reuse, g_src1_pack_stats.mmid_barriers);
+}
+
+// one line per matmul that needs its src1 packed: which activation it is, and whether it reuses a pack
+static void ggml_cpu_src1_pack_trace(
+        const char *               op,
+        const struct ggml_tensor * src1,
+        enum ggml_type             vec_dot_type,
+        size_t                     pack_size,
+        const char *               action) {
+    if (!g_src1_pack_stats.trace) {
+        return;
+    }
+    fprintf(stderr, "ggml_src1_pack: #%3" PRIu64 " %-10s vdt=%-6s src1=%-16s [%lld,%lld,%lld,%lld] %p %6zu B %s\n",
+            g_src1_pack_stats.seq, op, ggml_type_name(vec_dot_type),
+            src1->name[0] ? src1->name : "(unnamed)",
+            (long long) src1->ne[0], (long long) src1->ne[1], (long long) src1->ne[2], (long long) src1->ne[3],
+            src1->data, pack_size, action);
+}
+
+// task 018: reuse of the packed src1. A matmul whose src1 must be packed (src1->type != vec_dot_type)
+// packs it into one of the dedicated slots `params->src1_pack + slot*params->src1_pack_size` and records
+// a key of what is there. A later matmul of the same graph with the identical src1 tensor, type, shape
+// and strides reads that pack instead of packing again, and skips the barrier that only exists to publish
+// the pack. Both packs would produce the same bytes, so the result is bit-identical. A key is dropped as
+// soon as a computed node writes into the src1 range it was made from (ggml_cpu_src1_pack_invalidate),
+// and reuse is off for the whole graph when the plan reserved no region (use_ref,
+// GGML_SRC1_PACK_REUSE=0, or nothing to pack). Slots are replaced least-recently-used first.
+static void * ggml_cpu_src1_pack_slot(const struct ggml_compute_params * params, int slot) {
+    return (char *) params->src1_pack + (size_t) slot * params->src1_pack_size;
+}
+
+static bool ggml_cpu_src1_pack_key_matches(
+        const struct ggml_cpu_src1_pack * key,
+        const struct ggml_tensor *         src1,
+        enum ggml_type                     vec_dot_type,
+        size_t                             pack_size) {
+    return key->valid
+        && key->src1_data    == src1->data
+        && key->src1_type    == src1->type
+        && key->vec_dot_type == vec_dot_type
+        && key->pack_size    == pack_size
+        && key->ne[0] == src1->ne[0] && key->ne[1] == src1->ne[1]
+        && key->ne[2] == src1->ne[2] && key->ne[3] == src1->ne[3]
+        && key->nb[0] == src1->nb[0] && key->nb[1] == src1->nb[1]
+        && key->nb[2] == src1->nb[2] && key->nb[3] == src1->nb[3];
+}
+
+// slot holding an identical pack (which then stays the most recently used one), or -1
+static int ggml_cpu_src1_pack_find(
+        struct ggml_compute_params * params,
+        const struct ggml_tensor *   src1,
+        enum ggml_type               vec_dot_type,
+        size_t                       pack_size) {
+    for (int slot = 0; slot < GGML_CPU_SRC1_PACK_SLOTS; slot++) {
+        struct ggml_cpu_src1_pack * key = &params->src1_pack_key[slot];
+        if (ggml_cpu_src1_pack_key_matches(key, src1, vec_dot_type, pack_size)) {
+            key->stamp = ++params->src1_pack_stamp;
+            return slot;
+        }
+    }
+    return -1;
+}
+
+// the least recently used slot, for a new pack
+static int ggml_cpu_src1_pack_alloc(struct ggml_compute_params * params) {
+    int slot = 0;
+    for (int i = 1; i < GGML_CPU_SRC1_PACK_SLOTS; i++) {
+        if (params->src1_pack_key[i].stamp < params->src1_pack_key[slot].stamp) {
+            slot = i;
+        }
+    }
+    return slot;
+}
+
+static void ggml_cpu_src1_pack_record(
+        struct ggml_compute_params * params,
+        int                          slot,
+        const struct ggml_tensor *   src1,
+        enum ggml_type               vec_dot_type,
+        size_t                       pack_size) {
+    struct ggml_cpu_src1_pack * key = &params->src1_pack_key[slot];
+
+    key->valid        = true;
+    key->stamp        = ++params->src1_pack_stamp;
+    key->src1_data    = src1->data;
+    key->src1_nbytes  = ggml_nbytes(src1);
+    key->pack_size    = pack_size;
+    key->src1_type    = src1->type;
+    key->vec_dot_type = vec_dot_type;
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        key->ne[i] = src1->ne[i];
+        key->nb[i] = src1->nb[i];
+    }
+}
+
+// drop every cached pack that was made from bytes the node that just ran wrote
+static void ggml_cpu_src1_pack_invalidate(
+        struct ggml_compute_params * params,
+        const struct ggml_tensor *   written) {
+    if (written->data == NULL) {
+        return;
+    }
+
+    const uintptr_t w0 = (uintptr_t) written->data;
+    const uintptr_t w1 = w0 + ggml_nbytes(written);
+
+    for (int slot = 0; slot < GGML_CPU_SRC1_PACK_SLOTS; slot++) {
+        struct ggml_cpu_src1_pack * key = &params->src1_pack_key[slot];
+        if (!key->valid) {
+            continue;
+        }
+        const uintptr_t s0 = (uintptr_t) key->src1_data;
+        const uintptr_t s1 = s0 + key->src1_nbytes;
+        if (w0 < s1 && s0 < w1) {
+            key->valid = false;
+        }
+    }
+}
+
+// GGML_SRC1_PACK_REUSE=0 disables the whole mechanism: ggml_graph_plan then reserves no region, so the
+// pack path is exactly main's. Read per plan (not once per process) so a test can compare both modes
+// in one run; it is one getenv per graph compute.
+static bool ggml_cpu_src1_pack_reuse_enabled(void) {
+    const char * env = getenv("GGML_SRC1_PACK_REUSE");
+    return env == NULL || atoi(env) != 0;
+}
 // ggml_compute_forward_mul_mat
 
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
+    const void * wdata_in,
     const enum ggml_type type,
     const int64_t num_rows_per_vec_dot,
     const int64_t ir0_start,
@@ -1469,7 +1633,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
         return;
     }
 
-    const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+    const void * wdata = (src1->type == vec_dot_type) ? src1->data : wdata_in;
     const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
     assert(ne12 % ne02 == 0);
@@ -1590,6 +1754,12 @@ void ggml_compute_forward_mul_mat(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
+    // task 018: only a graph node owns the shared work buffer; a matmul that another op runs on its own
+    // scratch tensors (ggml_call_mul_mat in ops.cpp) must not publish a pack under a scratch address
+    struct ggml_compute_params * params_mut = (struct ggml_compute_params *) params;
+    const bool src1_pack_ok = dst->op == GGML_OP_MUL_MAT;
+    params_mut->src1_packed = NULL;
+
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
         ggml_compute_forward_fwht(params, dst);
@@ -1640,7 +1810,8 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    if (!params->use_ref && src1_cont) {
+    // small batches (speculative verification) stay on the batch-invariant vec_dot path, see GGML_CPU_BATCH_INVARIANT_N
+    if (!params->use_ref && src1_cont && ne11 > GGML_CPU_BATCH_INVARIANT_N) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -1661,7 +1832,17 @@ void ggml_compute_forward_mul_mat(
 UseGgmlGemm1:;
 #endif
 
+    // task 018: `wdata_packed` is where this node's packed src1 lives: the shared work buffer, or the
+    // dedicated pack region when a previous matmul of this graph already packed the identical src1.
+    bool         src1_pack_reuse = false;
+    int          src1_pack_slot  = -1;
+    const void * wdata_packed    = params->wdata;
+
     if (src1->type != vec_dot_type) {
+        if (g_src1_pack_stats.enabled && ith == 0) {
+            g_src1_pack_stats.mm_sites++;
+        }
+
         char * wdata = params->wdata;
 
         const size_t nbw0 = ggml_type_size(vec_dot_type);
@@ -1674,6 +1855,27 @@ UseGgmlGemm1:;
         GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                     (src1->type == GGML_TYPE_F16 && vec_dot_type == GGML_TYPE_F32));
 
+        // task 018: pack into the dedicated region when the plan reserved one of this size, so that
+        // later matmuls of this graph with the same src1 can reuse it instead of packing it again
+        const size_t pack_size    = (size_t) ne13*nbw3;
+        const bool   pack_to_hold = src1_pack_ok && !params->use_ref && params->src1_pack != NULL &&
+                                    pack_size <= params->src1_pack_size;
+
+        src1_pack_slot  = pack_to_hold ? ggml_cpu_src1_pack_find(params_mut, src1, vec_dot_type, pack_size) : -1;
+        src1_pack_reuse = src1_pack_slot >= 0;
+        if (pack_to_hold) {
+            if (!src1_pack_reuse) {
+                src1_pack_slot = ggml_cpu_src1_pack_alloc(params_mut);
+            }
+            wdata = ggml_cpu_src1_pack_slot(params, src1_pack_slot);
+        }
+
+        if (g_src1_pack_stats.trace && ith == 0) {
+            ggml_cpu_src1_pack_trace("MUL_MAT", src1, vec_dot_type, pack_size,
+                    src1_pack_reuse ? "reuse" : pack_to_hold ? "pack" : "pack(wdata)");
+            g_src1_pack_stats.seq++;
+        }
+
     #if 0
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
@@ -1685,41 +1887,63 @@ UseGgmlGemm1:;
             }
         }
     #else
-        const int64_t bs = ggml_blck_size(vec_dot_type);
+        if (!src1_pack_reuse) {
+            const int64_t bs = ggml_blck_size(vec_dot_type);
 
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
-                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                        int64_t ne10_block_start = (ith * ne10/bs) / nth;
+                        int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
+                        const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
+                        void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
 
-                    const int64_t ne10_block_size = (ne10_block_end - ne10_block_start) * bs;
+                        const int64_t ne10_block_size = (ne10_block_end - ne10_block_start) * bs;
 
-                    if (src1->type == GGML_TYPE_F16) {
-                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) wdata_row, ne10_block_size);
-                    } else if (src1->type == GGML_TYPE_BF16) {
-                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, ne10_block_size, vec_dot_type);
-                    } else {
-                        from_float((const float *) src1_row, wdata_row, ne10_block_size);
+                        if (src1->type == GGML_TYPE_F16) {
+                            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) wdata_row, ne10_block_size);
+                        } else if (src1->type == GGML_TYPE_BF16) {
+                            ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, ne10_block_size, vec_dot_type);
+                        } else {
+                            from_float((const float *) src1_row, wdata_row, ne10_block_size);
+                        }
                     }
                 }
             }
+
+            if (g_src1_pack_stats.enabled && ith == 0) {
+                g_src1_pack_stats.mm_packs++;
+            }
+            if (pack_to_hold) {
+                ggml_cpu_src1_pack_record(params_mut, src1_pack_slot, src1, vec_dot_type, pack_size);
+            }
+        } else if (g_src1_pack_stats.enabled && ith == 0) {
+            g_src1_pack_stats.mm_reuse++;
         }
     #endif
+
+        wdata_packed = wdata;
     }
 
-    if (ith == 0) {
-        // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-        atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
-    }
+    // task 018: the tiled/ helpers must read the same buffer this node packed into
+    params_mut->src1_packed = (src1->type == vec_dot_type) ? NULL : wdata_packed;
 
-    ggml_barrier(params->threadpool);
+    if (!src1_pack_reuse) {
+        if (ith == 0) {
+            // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
+            atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
+        }
+
+        if (g_src1_pack_stats.enabled && ith == 0 && src1->type != vec_dot_type) {
+            g_src1_pack_stats.mm_barriers++;
+        }
+
+        ggml_barrier(params->threadpool);
+    }
 
 #if GGML_USE_LLAMAFILE
-    if (!params->use_ref && src1->type != vec_dot_type) {
-        const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+    if (!params->use_ref && src1->type != vec_dot_type && ne11 > GGML_CPU_BATCH_INVARIANT_N) {
+        const void* wdata = wdata_packed;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
         for (int64_t i13 = 0; i13 < ne13; i13++)
@@ -1796,7 +2020,15 @@ UseGgmlGemm2:;
         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
             num_rows_per_vec_dot = 1;
         }
-        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
+        ggml_compute_forward_mul_mat_one_chunk(params, dst, wdata_packed, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
+
+        if (src1_pack_reuse) {
+            // task 018: a reused pack has nothing to publish and no barrier that resets the shared chunk
+            // counter, so the chunks are dealt round-robin instead of through it. Chunk indices, chunk
+            // shapes and every dot call are unchanged, so the result stays bit-identical.
+            current_chunk += nth;
+            continue;
+        }
 
         if (nth >= nchunk0 * nchunk1) {
             break;
@@ -1972,6 +2204,14 @@ static void ggml_compute_forward_mul_mat_id(
     const int n_ids = ids->ne[0]; // n_expert_used
     const int n_as  = ne02;       // n_expert
 
+    // task 018: see ggml_compute_forward_mul_mat
+    struct ggml_compute_params * params_mut = (struct ggml_compute_params *) params;
+    const bool src1_pack_ok = dst->op == GGML_OP_MUL_MAT_ID;
+
+    bool         src1_pack_reuse = false;
+    int          src1_pack_slot  = -1;
+    const void * wdata_packed    = params->wdata;
+
     void * wdata_cur = params->wdata;
 
     if (src1->type != vec_dot_type) {
@@ -1994,6 +2234,10 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
     if (src1->type != vec_dot_type) {
+        if (g_src1_pack_stats.enabled && ith == 0) {
+            g_src1_pack_stats.mmid_sites++;
+        }
+
         char * wdata = params->wdata;
 
         const size_t nbw0 = ggml_type_size(vec_dot_type);
@@ -2003,6 +2247,26 @@ static void ggml_compute_forward_mul_mat_id(
 
         assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+
+        // task 018: same reuse as MUL_MAT; here the barrier stays (it also publishes matrix_rows)
+        const size_t pack_size    = (size_t) ne13*nbw3;
+        const bool   pack_to_hold = src1_pack_ok && !params->use_ref && params->src1_pack != NULL &&
+                                    pack_size <= params->src1_pack_size;
+
+        src1_pack_slot  = pack_to_hold ? ggml_cpu_src1_pack_find(params_mut, src1, vec_dot_type, pack_size) : -1;
+        src1_pack_reuse = src1_pack_slot >= 0;
+        if (pack_to_hold) {
+            if (!src1_pack_reuse) {
+                src1_pack_slot = ggml_cpu_src1_pack_alloc(params_mut);
+            }
+            wdata = ggml_cpu_src1_pack_slot(params, src1_pack_slot);
+        }
+
+        if (g_src1_pack_stats.trace && ith == 0) {
+            ggml_cpu_src1_pack_trace("MUL_MAT_ID", src1, vec_dot_type, pack_size,
+                    src1_pack_reuse ? "reuse" : pack_to_hold ? "pack" : "pack(wdata)");
+            g_src1_pack_stats.seq++;
+        }
 
 #if 0
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
@@ -2015,24 +2279,40 @@ static void ggml_compute_forward_mul_mat_id(
             }
         }
 #else
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    size_t bs = ggml_blck_size(vec_dot_type);
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
-                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
-                    if (src1->type == GGML_TYPE_BF16) {
-                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs, vec_dot_type);
-                    } else {
-                        from_float((const float *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
+        if (!src1_pack_reuse) {
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                        size_t bs = ggml_blck_size(vec_dot_type);
+                        int64_t ne10_block_start = (ith * ne10/bs) / nth;
+                        int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
+                        const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
+                        void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
+                        if (src1->type == GGML_TYPE_BF16) {
+                            ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs, vec_dot_type);
+                        } else {
+                            from_float((const float *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
+                        }
                     }
                 }
             }
+
+            if (g_src1_pack_stats.enabled && ith == 0) {
+                g_src1_pack_stats.mmid_packs++;
+            }
+            if (pack_to_hold) {
+                ggml_cpu_src1_pack_record(params_mut, src1_pack_slot, src1, vec_dot_type, pack_size);
+            }
+        } else if (g_src1_pack_stats.enabled && ith == 0) {
+            g_src1_pack_stats.mmid_reuse++;
         }
 #endif
+
+        wdata_packed = wdata;
     }
+
+    // task 018: the tiled MUL_MAT_ID path reads the packed src1 too, so it must see the same buffer
+    params_mut->src1_packed = (src1->type == vec_dot_type) ? NULL : wdata_packed;
 
     if (ith == 0) {
         // initialize matrix_row_counts
@@ -2062,6 +2342,10 @@ static void ggml_compute_forward_mul_mat_id(
         *current_chunk_ctr = nth;
     }
 
+    if (g_src1_pack_stats.enabled && ith == 0 && src1->type != vec_dot_type) {
+        g_src1_pack_stats.mmid_barriers++;
+    }
+
     ggml_barrier(params->threadpool);
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
@@ -2076,12 +2360,33 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        const char * src0_cur = (const char *) ggml_cpu_src_data(params, src0) + cur_a * nb02;
-        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const void * wdata = (src1->type == vec_dot_type) ? src1->data : wdata_packed;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
         const int64_t nr0 = ne01;
         const int64_t nr1 = cne1;
+
+        if (ggml_cpu_numa_shard_n > 0 && ggml_cpu_numa_is_sharded(src0)) {
+            // experts row-sharded by NUMA node (task 032): node-aligned static row split, all columns per thread,
+            // no chunk stealing (a stolen chunk could lie on another node). Each dst element is still one vec_dot
+            // over the whole row, so the result does not depend on the split.
+            struct ggml_cpu_mmid_work w;
+            ggml_cpu_mmid_work_init(params, src0, 16, &w);
+            for (int s = 0; s < w.n_seg; ++s) {
+                const int64_t ir0_start = w.u0[s] * 16;
+                const int64_t ir0_end   = MIN(w.u1[s] * 16, nr0);
+                if (ir0_start < ir0_end) {
+                    ggml_compute_forward_mul_mat_id_one_chunk(
+                        dst, src0, src1, ids, cur_a,
+                        ir0_start, ir0_end, 0, nr1,
+                        ggml_cpu_mmid_expert_data(params, src0, w.node[s], cur_a), matrix_rows, row_size, src1_cont, wdata
+                    );
+                }
+            }
+            continue;
+        }
+
+        const char * src0_cur = (const char *) ggml_cpu_src_data(params, src0) + cur_a * nb02;
 
         int chunk_size = 16;
         if (nr0 == 1 || nr1 == 1) {
@@ -2135,6 +2440,68 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+// task 036 (D1, 1-3 parallel streams): GGML_KERNEL_PATH=<prefix>|1 logs one line per computed
+// MUL_MAT / MUL_MAT_ID / FLASH_ATTN_EXT node with the kernel path it takes and its column count n,
+// so that a multi-slot server decode can be traced op by op (LLAMA_OP_DUMP gives the graph, this
+// gives the dispatch). Unset (the default) is a no-op: one getenv at the first of these ops.
+// Only thread 0 logs, in graph order. Columns: op, dst name, src0 type, n, path, detail.
+static void ggml_kernel_path_log(const struct ggml_compute_params * params, const struct ggml_tensor * t, const char * path) {
+    static int state = 0; // 0 = not read yet, 1 = off, 2 = on
+    static FILE * fp = NULL;
+
+    if (params->ith != 0) {
+        return;
+    }
+
+    if (state == 0) {
+        const char * env = getenv("GGML_KERNEL_PATH");
+        state = 1;
+        if (env != NULL && *env != '\0') {
+            if (strcmp(env, "1") == 0) {
+                fp    = stderr;
+                state = 2;
+            } else {
+                char path_buf[1024];
+                snprintf(path_buf, sizeof(path_buf), "%s.txt", env);
+                fp = fopen(path_buf, "w");
+                if (fp != NULL) {
+                    state = 2;
+                }
+            }
+        }
+    }
+
+    if (state != 2) {
+        return;
+    }
+
+    int64_t n = 0;
+    char   det[128] = "-";
+    switch (t->op) {
+        case GGML_OP_MUL_MAT:
+            n = t->src[1]->ne[1]*t->src[1]->ne[2]*t->src[1]->ne[3];
+            break;
+        case GGML_OP_MUL_MAT_ID:
+            // n_tokens columns per expert at most: ds is [n_ff, n_expert_used, n_tokens]
+            n = t->src[1]->ne[1]*t->src[1]->ne[2]*t->src[1]->ne[3];
+            snprintf(det, sizeof(det), "n_ids=%lld experts=%lld",
+                     (long long) t->src[2]->ne[0], (long long) t->src[0]->ne[2]);
+            break;
+        case GGML_OP_FLASH_ATTN_EXT:
+            n = t->ne[2]*t->ne[3]; // tokens/sequences; heads are in ne1
+            snprintf(det, sizeof(det), "n_head=%lld dst_ne=%lld,%lld,%lld kv_rows=%lld",
+                     (long long) t->src[0]->ne[2], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                     t->src[5] != NULL ? (long long) t->src[5]->ne[0] : (long long) -1);
+            break;
+        default:
+            return;
+    }
+
+    fprintf(fp, "%s\t%s\t%s\tn=%lld\t%s\t%s\n", ggml_op_name(t->op), t->name,
+            ggml_type_name(t->src[0]->type), (long long) n, path, det);
+    fflush(fp);
+}
+
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
@@ -2144,6 +2511,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
 
     // extra_buffer op?
     if (ggml_cpu_extra_compute_forward(params, tensor)) {
+        ggml_kernel_path_log(params, tensor, "repack");
         if (tensor->op == GGML_OP_MUL_MAT) {
             ggml_compute_forward_mul_mat_scale(params, tensor);
         } else if (tensor->op == GGML_OP_MUL_MAT_ID) {
@@ -2151,6 +2519,8 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         }
         return;
     }
+
+    ggml_kernel_path_log(params, tensor, "plain");
 
     switch (tensor->op) {
         case GGML_OP_DUP:
@@ -3239,6 +3609,8 @@ struct ggml_cplan ggml_graph_plan(
 #endif
 
     size_t work_size = 0;
+    // task 018: bytes needed by the dedicated packed-src1 region (0 = reuse off)
+    size_t src1_pack_size = 0;
 
     struct ggml_cplan cplan;
     memset(&cplan, 0, sizeof(struct ggml_cplan));
@@ -3458,6 +3830,17 @@ struct ggml_cplan ggml_graph_plan(
             }
         }
 
+        // task 018: reserve room for the largest src1 pack of the graph, so that a matmul can hand its
+        // packed src1 to a later matmul with the same src1 instead of packing it again
+        if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+            const enum ggml_type vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
+            const struct ggml_tensor * src1 = node->src[1];
+            if (src1->type != vec_dot_type) {
+                const size_t need = ggml_row_size(vec_dot_type, src1->ne[0])*src1->ne[1]*src1->ne[2]*src1->ne[3];
+                src1_pack_size = MAX(src1_pack_size, need);
+            }
+        }
+
         work_size = MAX(work_size, cur);
     }
 
@@ -3465,10 +3848,21 @@ struct ggml_cplan ggml_graph_plan(
         work_size += CACHE_LINE_SIZE*(n_threads);
     }
 
-    cplan.threadpool = threadpool;
-    cplan.n_threads  = MIN(max_tasks, n_threads);
-    cplan.work_size  = work_size;
-    cplan.work_data  = NULL;
+    // task 018: the packed-src1 region goes in front of the work buffer, so `wsize`/`wdata` of every node
+    // stay exactly what they are without reuse (ops that zero the whole work buffer must not hit it).
+    // GGML_CPU_SRC1_PACK_SLOTS slots, each 64-byte aligned and as large as the biggest pack of the graph.
+    if (src1_pack_size > 0 && ggml_cpu_src1_pack_reuse_enabled()) {
+        src1_pack_size = GGML_PAD(src1_pack_size, CACHE_LINE_SIZE);
+        work_size += GGML_CPU_SRC1_PACK_SLOTS * src1_pack_size;
+    } else {
+        src1_pack_size = 0;
+    }
+
+    cplan.threadpool     = threadpool;
+    cplan.n_threads      = MIN(max_tasks, n_threads);
+    cplan.work_size      = work_size;
+    cplan.work_data      = NULL;
+    cplan.src1_pack_size = src1_pack_size;
 
     return cplan;
 }
@@ -3503,6 +3897,7 @@ static int ggml_cpu_try_fuse_ops(
             const int          outputs[] = { node_n + 2 };
             if (ggml_can_fuse_subgraph(cgraph, node_n, 3, ops, outputs, 1) &&
                 ggml_cpu_extra_compute_forward_mmid_glu(params, glu->src[0], glu->src[1], glu)) {
+                ggml_kernel_path_log(params, node, "repack+glu"); // gate and up ran fused, one pack
                 return 2;
             }
         }
@@ -3549,11 +3944,22 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_params params = {
         /*.ith        =*/ state->ith,
         /*.nth        =*/ atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK,
-        /*.wsize      =*/ cplan->work_size,
-        /*.wdata      =*/ cplan->work_data,
+        /*.wsize      =*/ 0,    // set below
+        /*.wdata      =*/ NULL, // set below
         /*.threadpool =*/ tp,
         /*.use_ref    =*/ cplan->use_ref,
     };
+
+    // task 018: the packed-src1 reuse slots sit in front of the work buffer (see ggml_graph_plan);
+    // `wdata`/`wsize` are exactly what they are without them
+    const size_t src1_pack_off = GGML_CPU_SRC1_PACK_SLOTS * cplan->src1_pack_size;
+    params.wsize = cplan->work_size - src1_pack_off;
+    params.wdata = cplan->work_data != NULL ? cplan->work_data + src1_pack_off : NULL;
+    params.src1_pack_size = cplan->src1_pack_size;
+    params.src1_pack      = cplan->src1_pack_size > 0 ? cplan->work_data : NULL;
+    params.src1_packed    = NULL;
+    params.src1_pack_stamp = 0;
+    memset(params.src1_pack_key, 0, sizeof(params.src1_pack_key));
 
 #ifdef GGML_USE_OPENMP
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p\n", state->ith, (const void *)cplan);
@@ -3562,6 +3968,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+        const int node_start = node_n;
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
         if (ggml_op_is_empty(node->op)) {
@@ -3580,6 +3987,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
+        }
+
+        // task 018: a node that wrote into the src1 of a cached pack drops that pack
+        for (int i = node_start; i <= node_n; i++) {
+            ggml_cpu_src1_pack_invalidate(&params, cgraph->nodes[i]);
         }
 
         if (state->ith == 0 && cplan->abort_callback &&
@@ -3836,6 +4248,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     GGML_ASSERT(cplan->n_threads > 0);
     GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
 
+    ggml_cpu_src1_pack_stats_reset();
+
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
 
@@ -3902,6 +4316,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (disposable_threadpool) {
         ggml_threadpool_free(threadpool);
     }
+
+    ggml_cpu_src1_pack_stats_print();
 
     return ret;
 }
@@ -4413,6 +4829,17 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_MOE_FUSION");
             ggml_cpu_disable_moe_fusion = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            const char * env = getenv("GGML_SRC1_PACK_STATS");
+            g_src1_pack_stats.enabled = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            const char * env = getenv("GGML_SRC1_PACK_TRACE");
+            g_src1_pack_stats.trace   = (env != NULL && atoi(env) == 1);
+            g_src1_pack_stats.enabled = g_src1_pack_stats.enabled || g_src1_pack_stats.trace;
         }
 
         is_first_call = false;

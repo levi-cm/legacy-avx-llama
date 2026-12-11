@@ -10,6 +10,13 @@
 
 ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void);
 
+// Task 032: the repacked layout + kernel CPU_REPACK would give tensor t (nullptr = none, or repack disabled in
+// this build), and the repack into t->data. The CPU_NUMA_SHARD buffer (numa-repl.cpp) uses them to hold
+// repacked routed experts, so experts keep the repack kernels when they are row-sharded by NUMA node.
+ggml::cpu::tensor_traits * ggml_cpu_repack_traits(const struct ggml_tensor * t);
+int                        ggml_cpu_repack_tensor(ggml::cpu::tensor_traits * traits, struct ggml_tensor * t,
+                                                  const void * data, size_t size);
+
 template <int K> constexpr int QK_0() {
     if constexpr (K == 1) {
         return QK1_0;
