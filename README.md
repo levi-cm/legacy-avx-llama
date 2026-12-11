@@ -44,7 +44,8 @@ cmake --build build -j 4
 `GGML_OPENMP=OFF` is required: with OpenMP, `ggml_barrier` is `#pragma omp barrier` and the engine's own
 threadpool (NUMA-aware hierarchical barrier, per-node thread pinning, `--numa replicate`) never runs.
 
-On the target itself the field kit (`kit/run.sh`, see `kit/README.md`) does this plus tuning and tests.
+On the target, follow the [owner's first-run guide](docs/OWNER-RUN.md) to build, test, tune,
+and serve a model with the field kit.
 
 ## Gate (is this tree mergeable from the ISA side?)
 
