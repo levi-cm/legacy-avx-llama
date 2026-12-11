@@ -556,23 +556,25 @@ llama_context::llama_context(
             llama_memory_params params_probe = params_mem;
             params_probe.no_alloc = true;
             std::unique_ptr<llama_memory_i> probe(model.create_memory(params_probe, cparams));
-            uint64_t kv_node = 0;
-            if (probe) {
-                for (const auto & [buft, size] : probe->memory_breakdown()) {
-                    kv_node += size; // CPU_NUMA_KV: one replica = the bytes on each node
-                }
-            }
+            const uint64_t kv_node = numa_kv_bytes_per_node(probe.get());
+            // Embedded MTP creates two contexts against the same weights. During target init hold
+            // the estimate for NextN. During MTP init replace it with the probe and keep the live trunk KV.
+            const bool shared_mtp = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other &&
+                                    llama_get_model(params.ctx_other) == &model;
+            const uint64_t other_kv = shared_mtp ? numa_kv_bytes_per_node(llama_get_memory(params.ctx_other))
+                                                 : model.numa_plan_mtp_kv_reserve;
+            const uint64_t estimate = shared_mtp ? model.numa_plan_mtp_kv_reserve : model.numa_plan_kv_reserve;
             bool fits = true;
             uint64_t worst = 0;
             for (size_t i = 0; i < model.numa_plan_avail.size() && i < model.numa_plan_used.size(); ++i) {
-                const uint64_t need = model.numa_plan_used[i] + kv_node;
-                fits = fits && need <= model.numa_plan_avail[i];
-                worst = std::max(worst, need);
+                const uint64_t room = model.numa_plan_avail[i] - model.numa_plan_used[i];
+                fits = fits && other_kv <= room && kv_node <= room - other_kv;
+                worst = std::max(worst, model.numa_plan_used[i] + kv_node + other_kv);
             }
             LLAMA_LOG_INFO("%s: NUMA plan: KV actual=%" PRIu64 " bytes per node (%s, x%d), load-time estimate=%" PRIu64
-                ", largest node weights+KV=%" PRIu64 " bytes: %s\n", __func__, kv_node,
+                ", companion KV=%" PRIu64 ", largest node weights+KV=%" PRIu64 " bytes: %s\n", __func__, kv_node,
                 ggml_backend_cpu_numa_kv_buffer_type() ? "CPU_NUMA_KV" : "single copy, charged in full",
-                ggml_backend_cpu_numa_repl_n_replicas(), model.numa_plan_kv_reserve, worst, fits ? "fits" : "DOES NOT FIT");
+                ggml_backend_cpu_numa_repl_n_replicas(), estimate, other_kv, worst, fits ? "fits" : "DOES NOT FIT");
             if (!fits) {
                 const char * error = "NUMA plan: the KV caches do not fit next to the planned weights on every node; "
                                      "use a smaller context (or GGML_NUMA_REPL_KV=0 for a single interleaved copy)";

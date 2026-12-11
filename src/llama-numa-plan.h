@@ -246,6 +246,7 @@ struct llama_numa_load_item {
     llama_numa_load_class cls = LLAMA_NUMA_LOAD_DENSE;
 };
 struct llama_numa_load_budget {
+    std::vector<uint64_t> available; // after margin and any co-resident model, before this load's KV
     std::vector<uint64_t> budget;
     std::vector<uint64_t> used;
     std::vector<std::vector<uint64_t>> by_placement;
@@ -256,7 +257,8 @@ struct llama_numa_load_budget {
 llama_numa_load_budget llama_numa_load_check(
         const std::vector<llama_numa_profile_node> & nodes,
         const std::vector<llama_numa_load_item> & items,
-        uint64_t kv_reserve_per_node);
+        uint64_t kv_reserve_per_node,
+        const std::vector<uint64_t> & target_remaining = {});
 std::string llama_numa_load_summary(const std::vector<llama_numa_profile_node> & nodes,
         const llama_numa_load_budget & budget);
 

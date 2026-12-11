@@ -35,6 +35,9 @@ const char * llama_file_version_name(llama_fver version);
 bool llama_tensor_weight_fix_mxfp8(ggml_tensor * tensor, size_t size, size_t align);
 
 struct llama_model_loader {
+    // Retry only a drafter's over-budget metadata pass, before mapping or allocating weights.
+    struct retry_interleaved_dense {};
+    bool interleave_dense = false;
     // Holds information on a model weight
     struct llama_tensor_weight {
         uint16_t  idx; // source file index

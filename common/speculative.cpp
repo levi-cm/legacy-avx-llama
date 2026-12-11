@@ -3278,7 +3278,8 @@ common_speculative_init_result::common_speculative_init_result(
     }
 
     // the draft context holds as many tokens per sequence as the target context
-    cparams.n_ctx = llama_n_ctx(ctx_tgt);
+    cparams.n_ctx = ctx_tgt ? llama_n_ctx(ctx_tgt) :
+            (cparams.n_ctx ? cparams.n_ctx : llama_model_n_ctx_train(model_tgt));
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?
@@ -3290,6 +3291,9 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.speculative.draft.mparams.path;
         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
 
+        mparams.numa_plan_target = model_tgt;
+        mparams.numa_plan_target_ctx = ctx_tgt;
+        mparams.numa_plan_n_ctx = cparams.n_ctx;
         llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
         if (model_dft == NULL) {
             LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
@@ -3297,6 +3301,9 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->model.reset(model_dft);
+        if (mparams.numa_plan_dry_run) {
+            return;
+        }
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
