@@ -6527,6 +6527,13 @@ template <int NC, bool PF>
 static void gemv_mxfp4_r4_snb_impl(int n, int ngroups, const uint8_t * GGML_RESTRICT x, size_t gstride,
                                    const void * const * vy, float * const * s, ptrdiff_t pf) {
     const int nb = n / QK_MXFP4;
+    // GCC reduces spills by unrolling the paired-column loop. MSVC retains nested
+    // loops and more address bookkeeping, so keep its block-pair layout.
+#if defined(__GNUC__) && !defined(__clang__)
+    constexpr bool pair_columns = NC % 2 == 0;
+#else
+    constexpr bool pair_columns = false;
+#endif
 
     const __m128i lut  = _mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);  // kvalues_mxfp4 + 12
     const __m128i m4   = _mm_set1_epi8(0x0f);
@@ -6553,7 +6560,7 @@ static void gemv_mxfp4_r4_snb_impl(int n, int ngroups, const uint8_t * GGML_REST
                 _mm_prefetch((const char *) qs + pf, _MM_HINT_T0);
                 _mm_prefetch((const char *) qs + pf + 64, _MM_HINT_T0);
             }
-            if constexpr (NC % 2 == 0) {
+            if constexpr (pair_columns) {
                 mxfp4_r4_snb_gemv_pair<NC>(qs, es, yp, acc, lut, m4, ones);
             } else {
                 const uint8_t * y0[NC];
@@ -6605,7 +6612,10 @@ static void gemv_mxfp4_r4_snb_impl(int n, int ngroups, const uint8_t * GGML_REST
             }
             mxfp4_r4_snb_block<NC>(qs, yp, s0, isum0, lut, m4, ones);
 
-            const __m128 dx = mxfp4_r4_snb_dx(es);
+            int32_t e4;
+            memcpy(&e4, es, sizeof(e4));
+            const __m128i e16 = _mm_avg_epu16(_mm_unpacklo_epi8(zero, _mm_cvtsi32_si128(e4)), zero);
+            const __m128  dx  = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, e16));
             MXFP4_R4_SNB_UNROLL
             for (int c = 0; c < NC; ++c) {
                 const __m128 dxy = _mm_mul_ps(dx, _mm_load_ps((const float *) (yp[c] + 256)));
@@ -6615,7 +6625,7 @@ static void gemv_mxfp4_r4_snb_impl(int n, int ngroups, const uint8_t * GGML_REST
         MXFP4_R4_SNB_UNROLL
         for (int c = 0; c < NC; ++c) {
             __m128 even, odd;
-            if constexpr (NC % 2 == 0) {
+            if constexpr (pair_columns) {
                 const int cp = c & ~1;
                 even = c & 1 ? _mm256_extractf128_ps(acc[cp], 1) : _mm256_castps256_ps128(acc[cp]);
                 odd  = c & 1 ? _mm256_extractf128_ps(acc[cp + 1], 1) : _mm256_castps256_ps128(acc[cp + 1]);
