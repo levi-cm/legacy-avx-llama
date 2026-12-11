@@ -13,6 +13,14 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **015 merged (#18)** (Opus lane): NUMA execution design **B** (`docs/research/numa-exec-design.md`):
+  meta-backend design A rejected (CPU graph_compute is blocking, meta backend launches devices serially → 4 nodes would
+  run one after another, ≈ 2.3 t/s; plus 80 all-reduces/token). New opt-in `--numa replicate`: `CPU_NUMA_REPL` buffer type
+  with one copy of each dense weight per node (mbind on Linux; `GGML_NUMA_FAKE_NODES=N` for testing), threads read
+  MUL_MAT / MUL_MAT_ID / GET_ROWS src0 from their node's copy (O(1) lookup); experts single-copy unless
+  `GGML_NUMA_REPL_EXPERTS=1`; tensors > 4 GiB never copied (Engram). Logits byte-identical flag off/on on 9 models
+  (native, SDE, QEMU 4 fake nodes × 4 threads); gate PASS; native mbind shows `bind:0`. Modelled DSV4.1 d26: cross-socket
+  weight bytes 9.63 → 3.38 GB/token, 5.1 → 6.6–8.9 t/s. **M2 decision:** experts row-sharded by node (PLAN §2.1) → task 032.
 - 2026-12-11 · **022 merged (#17)** (Opus lane): MoE gate+up+SwiGLU(/clamp) fused on CPU for SNB MXFP4 repacked experts —
   design (b): `ggml_cpu_try_fuse_ops` recognises MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU, packs the activation once, runs
   008's kernel into per-thread scratch, applies SwiGLU there; no loader/graph change. 0 ulp vs unfused (SDE + QEMU),
@@ -128,7 +136,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 012 op-inventory | pi | #3 | **merged** |
 | 013 server-defaults | pi | #5 | **merged** |
 | 014 bf16-snb-paths | pi | #9 | **merged** |
-| 015 numa-exec (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
+| 015 numa-exec (Opus) | claude | #18 | **merged** |
 | 016 indexer-fused | pi | #16 | **merged** |
 | 017 avx1-tiny-ops | pi | #13 | **merged** |
 | 018 src1-pack-reuse | – | – | starting |
@@ -145,6 +153,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 029 kit-e2e-qemu | – | – | starting |
 | 030 mxfp4-pp-gemm | – | – | starting |
 | 031 spec-decoding-snb (Opus) | – | – | starting |
+| 032 expert-row-shard (Opus) | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
@@ -160,6 +169,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- NUMA (#18): call the 010 planner at load instead of env policy; explicit placement of single-copy weights + KV; replicas of
+  repacked layouts; per-node RAM budget check; thread→node mapping with `--cpu-mask`; costmodel v2 barrier footnote assumes
+  015 removes the ~4 000 barriers/token — under design B it doesn't (009's hierarchical barrier is what counts).
 - costmodel: `index_scan_macs()` is 32× low (lane 016); MSVC memory-operand folding in the indexer loop (hand asm / R=6 → ~512 cycles/row).
 - NUMA planner v2: expert replication factor r=2 with least-loaded routing (costmodel v2 recommendation; 109 GB/node
   free under the ×1 plan). Costmodel: r=4 row reports row-split semantics (E[max] 1.50); also model r=2 with experts
