@@ -6484,7 +6484,10 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
             }
             const mmid_row_mapping * rm = rows + a * cap;
             for (int seg = 0; seg < w.n_seg; ++seg) {
-                q4_r4_snb_run(gemv, params->use_ref ? nullptr : ggml_gemm_q4_K_r4_snb, 8, (int) ne00,
+                // GEMM only for token batches above the batch-invariance bound (task 075): per-expert columns can
+                // exceed 16 with duplicate ids even when the batch has <= 16 tokens
+                q4_r4_snb_run(gemv, (params->use_ref || ne12 <= GGML_CPU_BATCH_INVARIANT_N) ? nullptr : ggml_gemm_q4_K_r4_snb,
+                    8, (int) ne00,
                     ggml_cpu_mmid_expert_data(params, src0, w.node[seg], a), gstride, w.u0[seg], w.u1[seg], cne1,
                     [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
                     [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
