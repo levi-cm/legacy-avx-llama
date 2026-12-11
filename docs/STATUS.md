@@ -202,9 +202,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ### Open questions / needs
 - Opus (claudeAgent) lanes fail to start intermittently ("Claude Code process exited with code 2 before it
   started": 015 1st try, 022 1st try); a retry has worked so far. If it persists, report to the planning thread.
-- D26 says the first model file is "~150 GB". DSV4.1 Flash with MXFP4 experts + Q8 rest is ≈ 298 GB weights
-  + 203 GB Engram ≈ 501 GB (Unsloth Q8_K_XL backbone 508 GB); 150 GB matches **V4** Flash (284B). Asked the
-  planning thread which file is meant. Planner handles both; no lane blocked.
+- ~~D26 file size~~ answered 2026-12-11: V4.1 Flash ≈ 500 GB (D26 amended). Placement note D26-note: experts row-sharded
+  (task 032) instead of ×2 — flagged to the planning thread, owner may overrule.
 - PBJLEUE WSL has only other projects' distros (asg-build, sweep-build, cliproxy-test; Debian 12, 4 cores,
   5 GB). No dedicated distro for this repo. Fake-NUMA (`numa=fake=4`) also needs a custom WSL kernel
   cmdline. Until decided, NUMA logic is tested with sysfs fixtures + QEMU on the Athlon.
