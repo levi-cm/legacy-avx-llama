@@ -643,7 +643,7 @@ static uint32_t ggml_get_numa_affinity(void) {
 }
 #endif
 
-void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
+static void ggml_numa_init_impl(enum ggml_numa_strategy numa_flag) {
     if (g_state.numa.n_nodes > 0) {
         fprintf(stderr, "ggml_numa_init: NUMA already initialized\n");
 
@@ -729,6 +729,14 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     UNUSED(numa_flag);
     // TODO
 #endif
+}
+
+void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
+    ggml_numa_init_impl(numa_flag);
+    if (numa_flag == GGML_NUMA_STRATEGY_REPLICATE) {
+        // per-node weight replicas (numa-repl.cpp); threads are pinned like DISTRIBUTE
+        ggml_cpu_numa_repl_init((int) g_state.numa.n_nodes);
+    }
 }
 
 bool ggml_is_numa(void) {
@@ -1259,7 +1267,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 const int64_t i2 = i12;
                 const int64_t i3 = i13;
 
-                const char * src0_row = (const char*)src0->data + (0 + i02 * nb02 + i03 * nb03);
+                const char * src0_row = (const char*)ggml_cpu_src_data(params, src0) + (0 + i02 * nb02 + i03 * nb03);
 
                 // desc: when src1 is not a contiguous memory block we have to calculate the offset using the strides
                 //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
@@ -1400,7 +1408,7 @@ void ggml_compute_forward_mul_mat(
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
                                      ne01, ne11, ne00/ggml_blck_size(src0->type),
-                                     (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
+                                     (const char *)ggml_cpu_src_data(params, src0) + i12/r2*nb02 + i13/r3*nb03,
                                      nb01/ggml_type_size(src0->type),
                                      (const char *)src1->data + i12*nb12 + i13*nb13,
                                      nb11/ggml_type_size(src1->type),
@@ -1481,7 +1489,7 @@ UseGgmlGemm1:;
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
                                      ne01, ne11, ne00/ggml_blck_size(src0->type),
-                                     (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
+                                     (const char *)ggml_cpu_src_data(params, src0) + i12/r2*nb02 + i13/r3*nb03,
                                      nb01/ggml_type_size(src0->type),
                                      (const char *)wdata + (i12*ne11 + i13*ne12*ne11)*row_size,
                                      row_size/ggml_type_size(vec_dot_type),
@@ -1831,7 +1839,7 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+        const char * src0_cur = (const char *) ggml_cpu_src_data(params, src0) + cur_a * nb02;
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -2344,6 +2352,13 @@ static void set_numa_thread_affinity(int thread_n) {
     switch(g_state.numa.numa_strategy) {
         case GGML_NUMA_STRATEGY_DISTRIBUTE:
             // run thread on node_num thread_n / (threads per node)
+            node_num = thread_n % g_state.numa.n_nodes;
+            break;
+        case GGML_NUMA_STRATEGY_REPLICATE:
+            // same mapping as ggml_cpu_numa_repl_data(): thread ith reads the replica of node ith % n_nodes
+            if (ggml_cpu_numa_repl_is_fake()) {
+                return;
+            }
             node_num = thread_n % g_state.numa.n_nodes;
             break;
         case GGML_NUMA_STRATEGY_ISOLATE:
