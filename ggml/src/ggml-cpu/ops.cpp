@@ -12817,7 +12817,7 @@ void ggml_compute_forward_top_k_mask(
         if (dst->type == GGML_TYPE_F16) {
             const ggml_fp16_t ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
             int64_t c = 0;
-#if defined(__SSE2__)
+#if defined(__AVX__)
             // 128-bit integer stores only (Sandy Bridge has no AVX2, and F16C is forbidden): 8 cells per store
             const __m128i vninf = _mm_set1_epi16((int16_t) ninf);
             if (!ggml_cpu_snb_vec_disabled()) {

@@ -61,6 +61,12 @@ extern "C" {
     GGML_BACKEND_API void                       ggml_backend_cpu_numa_shard_work(const struct ggml_tensor * tensor, int ith, int nth,
                                                                                  int unit, int * n_seg, int * node,
                                                                                  int64_t * row0, int64_t * row1);
+    // task 040: replicas in a repacked layout (CPU_NUMA_REPL_PACKED, offered before the repack buffer types so a weight
+    // gets both its SNB kernel and a copy per node; GGML_NUMA_REPACK=0 = placement in the standard layout only)
+    GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_repl_packed_buffer_type(void);
+    // layout of a tensor in a NUMA buffer (replicas or shards): the repack traits' layout name (e.g. "q8_0_r4_snb"),
+    // "standard" for the GGUF layout, NULL if the tensor is not in a NUMA buffer (tests/diagnostics)
+    GGML_BACKEND_API const char *               ggml_backend_cpu_numa_tensor_layout(const struct ggml_tensor * tensor);
 
     GGML_BACKEND_API struct ggml_tensor * ggml_new_i32(struct ggml_context * ctx, int32_t value);
     GGML_BACKEND_API struct ggml_tensor * ggml_new_f32(struct ggml_context * ctx, float value);

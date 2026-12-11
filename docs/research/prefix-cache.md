@@ -158,10 +158,12 @@ logprob delta 5.16 and 4.77 nats, respectively); `tiny-qwen3moe` diverges at tok
 and 3.01 nats). All four runs claimed `cache_n=288`.
 
 Task 062 therefore keeps all DSA caches disabled and refuses plain KV-cache MLA / low-rank-KV
-models as well (`llama_kv_cache::get_can_shift()`). The verified Llama and Qwen3MoE controls
-are also refused under the task's fail-safe rule; other, untested generic families still need
-an audit. DSV4 remains disabled because compressed rows mix positions and their metadata derives
-from blocks. For these families:
+models as well (`llama_kv_cache::get_can_shift()`). DSV4 remains disabled because compressed rows
+mix positions and their metadata derives from blocks. *(Orchestrator review:)* since the drift is
+causal, not a RoPE defect, `--cache-reuse` is an approximation for **every** cache — the lane's
+extra refusal of the Llama / Qwen3MoE controls was dropped: other architectures keep mainline's
+opt-in approximate behaviour (measured above: 3–5 nats), only the target families are refused so
+a served DSV4.1 / GLM-5.3 never drifts silently. For the refused families:
 
 * `--cache-reuse N` logs `cache reuse is not supported - ignoring n_cache_reuse = N` and
   evaluates the changed suffix normally (only the unchanged common prefix is reused);

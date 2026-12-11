@@ -1250,12 +1250,10 @@ bool llama_kv_cache::get_can_shift() const {
     if (hparams.is_mla() || hparams.n_lora_kv > 0 || is_indexer) {
         return false;
     }
-    // The shape-matched tiny controls also diverge with F32 KV when a chunk
-    // is moved after a deletion. Refuse the measured non-MLA failures too;
-    // this does not establish fresh-prefill equivalence for other families.
-    if (model.arch == LLM_ARCH_LLAMA || model.arch == LLM_ARCH_QWEN3MOE) {
-        return false;
-    }
+    // Every other cache keeps mainline's behaviour: --cache-reuse / ctx-shift are opt-in approximations by
+    // design (a moved chunk keeps the causal history of the tokens that were dropped; task 062 measured
+    // tiny-llama / tiny-qwen3moe drifting by 3-5 nats). This fork only refuses them for its target families
+    // above, so a served DSV4.1 / GLM-5.3 never drifts silently.
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;

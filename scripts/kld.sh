@@ -27,6 +27,11 @@
 #                      Q8_0 model - see scripts/tiny-models/README.md for the measured table)
 #   --mode custom   : only --max-mean-kld/--min-top1 apply
 #
+# KV cache: both runs use llama-perplexity's defaults, i.e. a q8_0 K/V cache since #5 (set
+# LLAMA_ARG_CACHE_TYPE_K/V=f16 to reproduce the pre-#5 numbers). On quantized random-weight models an
+# SNB-vs-scalar KLD measures the distance between two noise draws, not which build is worse: use
+# scripts/kld-truth.sh (each build's KLD against an F32 truth run) for that question (task 050).
+#
 # Reference build
 #   scalar/SSE2 reference of the same tree:
 #       SNB_BUILD_PROFILE=ref bash scripts/snb-build.sh .dev/build-ref llama-perplexity
@@ -52,7 +57,7 @@ MAX_KLD=""; MIN_TOP1=""
 THREADS=1; KEEP=0; QUIET=0
 SDE_DEFAULT="C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/sde-external-10.13.1-2026-07-28-win/sde.exe"
 
-usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
