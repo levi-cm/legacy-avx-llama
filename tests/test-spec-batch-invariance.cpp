@@ -9,6 +9,12 @@
 //
 //   test-spec-batch-invariance -m MODEL [-t N] [--n-max 5] [--steps 24] [--prompt 32] [--ctk q8_0] [--ctv q8_0]
 //                              [--fa auto|on|off] [--nextn] [--layer-inp L1,L2,..] [--trace]
+//                              [--numa replicate] [--one-batch]
+//
+// --numa replicate reloads the model after the NUMA-off reference, then checks n=1 as well as n=2..n_max.
+// Run in separate processes for each GGML_NUMA_FAKE_NODES value: NUMA registration is process-global.
+// --one-batch is the short gate path: one full verification batch at each n, followed by a singleton
+// after rejecting all drafts. The default still exercises repeated partial acceptance.
 //
 // --nextn / --layer-inp switch on, for the batch side only, the target-feature extraction the MTP (h_nextn rows,
 // unmasked, as draft-mtp sets it) and DSpark/DFlash (attention input of the listed layers) drafters need, so the
@@ -22,6 +28,7 @@
 
 #include "common.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "ggml.h"
 #include "llama.h"
 
@@ -99,6 +106,8 @@ struct opts {
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool trace = false;
     bool nextn = false;
+    bool numa = false;
+    bool one_batch = false;
     std::vector<uint32_t> layer_inp;
 };
 
@@ -213,25 +222,37 @@ int main(int argc, char ** argv) {
             }
         } else if (a == "--trace") {
             o.trace = true;
+        } else if (a == "--numa") {
+            if (std::string(next()) != "replicate") {
+                fprintf(stderr, "only --numa replicate is supported\n");
+                return 2;
+            }
+            o.numa = true;
+        } else if (a == "--one-batch") {
+            o.one_batch = true;
         } else {
             fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
         }
     }
-    if (o.model.empty() || o.n_max < 2) {
+    if (o.model.empty() || o.n_max < 2 || o.steps < 1 || (o.one_batch && o.steps < o.n_max) || o.n_prompt < 2 ||
+        o.n_prompt + o.steps > 512 || o.threads < 1) {
         fprintf(stderr, "usage: %s -m MODEL [-t N] [--n-max 5] [--steps 24] [--prompt 32] [--ctk T] [--ctv T] "
-                        "[--fa auto|on|off] [--nextn] [--layer-inp L1,L2,..] [--trace]\n", argv[0]);
+                        "[--fa auto|on|off] [--nextn] [--layer-inp L1,L2,..] [--trace] "
+                        "[--numa replicate] [--one-batch]\n", argv[0]);
         return 2;
     }
 
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
-        if (level >= GGML_LOG_LEVEL_WARN) {
+        if (level >= GGML_LOG_LEVEL_WARN || strstr(text, "numa-trace:") != nullptr ||
+            strstr(text, "NUMA weight replication on:") != nullptr) {
             fputs(text, stderr);
         }
     }, nullptr);
 
     llama_model_params mp = llama_model_default_params();
+    mp.use_extra_bufts = true;
     llama_model * model = llama_model_load_from_file(o.model.c_str(), mp);
     if (!model) {
         fprintf(stderr, "failed to load %s\n", o.model.c_str());
@@ -271,6 +292,10 @@ int main(int argc, char ** argv) {
         }
         tr_ref.enabled = false;
         ref.push_back(l[0]);
+        if (!std::all_of(l[0].begin(), l[0].end(), [](float x) { return std::isfinite(x); })) {
+            fprintf(stderr, "non-finite reference logits at step %d\n", s);
+            return 2;
+        }
         if (o.trace) {
             ref_trace.push_back(tr_ref.recs);
         }
@@ -278,23 +303,43 @@ int main(int argc, char ** argv) {
     }
     llama_free(ctx);
 
+    if (o.numa) {
+        // Nothing holds a weight or a threadpool from the first load when we enable placement.
+        llama_model_free(model);
+        llama_numa_init(GGML_NUMA_STRATEGY_REPLICATE);
+        const int replicas = ggml_backend_cpu_numa_repl_n_replicas();
+        const char * fake = getenv("GGML_NUMA_FAKE_NODES");
+        if (replicas < 2 || (fake && replicas != atoi(fake))) {
+            fprintf(stderr, "unexpected NUMA replica count: %d\n", replicas);
+            return 2;
+        }
+        printf("NUMA replicate: %d nodes, comparing against NUMA-off singleton logits\n", replicas);
+        model = llama_model_load_from_file(o.model.c_str(), mp);
+        if (!model) {
+            fprintf(stderr, "failed to reload NUMA model\n");
+            return 2;
+        }
+    }
+
     printf("model %s, n_vocab %d, threads %d, ctk %s, ctv %s, fa %s, steps %d, batch side: nextn %d, layer_inp %zu\n",
            o.model.c_str(), n_vocab, o.threads, ggml_type_name(o.ctk), ggml_type_name(o.ctv),
            llama_flash_attn_type_name(o.fa), o.steps, (int) o.nextn, o.layer_inp.size());
 
     int n_fail = 0;
-    for (int n = 2; n <= o.n_max; ++n) {
+    for (int n = o.numa ? 1 : 2; n <= o.n_max; ++n) {
         tracer tr;
         ctx = make_ctx(model, o, &tr);
         if (!ctx) {
             fprintf(stderr, "failed to create context\n");
             return 2;
         }
-        if (o.nextn) {
+        if (n > 1 && o.nextn) {
             llama_set_embeddings_nextn(ctx, true, /*masked*/ false);
         }
-        for (const uint32_t lid : o.layer_inp) {
-            llama_set_embeddings_layer_inp(ctx, lid, true);
+        if (n > 1) {
+            for (const uint32_t lid : o.layer_inp) {
+                llama_set_embeddings_layer_inp(ctx, lid, true);
+            }
         }
         if (!decode(ctx, nullptr, toks, 0, o.n_prompt - 1, 0, false, nullptr, n_vocab)) {
             fprintf(stderr, "prompt decode failed\n");
@@ -305,8 +350,9 @@ int main(int argc, char ** argv) {
         std::string first_node;
         int s = 0;
         int accept_cycle = 0;
-        while (s < o.steps) {
-            const int nb = std::min(n, o.steps - s);
+        const bool short_run = o.one_batch && n > 1;
+        while (s < (short_run ? 2 : o.steps)) {
+            const int nb = short_run && s > 0 ? 1 : std::min(n, o.steps - s);
             const int i  = o.n_prompt - 1 + s;
             std::vector<std::vector<float>> l;
             tr.enabled = o.trace && first_node.empty();
