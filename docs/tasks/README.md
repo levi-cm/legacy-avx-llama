@@ -186,7 +186,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 091 | glm-prefill-sparse | M3 | — Astra | open |
 | 092 | ht-thread-policy | analysis | — Astra | open |
 | 093 | serving-determinism | M2 | — Astra | open |
-| 094 | drafter-numa | M2 | — Astra | open |
+| 094 | drafter-numa | M2 | — Astra | merged #78 |
 | 095 | owner-run-guide | docs | — Astra | open |
 | 096 | mxfp4-gemv-gcc | M2 | — Sol | open |
 | 097 | margin-audit-2 | analysis | — Sol | merged #74 |

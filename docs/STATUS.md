@@ -28,6 +28,11 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **094 merged (#78)** (Astra; resumed after a provider error): the NUMA load plan covers speculative-decoding drafters —
+  DSpark (second model) is budgeted against the target already occupying each node (metadata-only retry can make the draft's dense
+  weights single-copy interleaved; refusal before allocation if it doesn't fit), GLM's embedded NextN/MTP shares the target's weight plan
+  and reserves a second KV cache (dry-run KV charge 917 504 → 1 081 344 B/node on tiny). `scripts/numa-drafter-check.py`; spec decoding
+  bit-identical with NUMA on 2/4 fake nodes (176 rows). Gate on #78 + main PASS (608/608 SDE, numa-spec-invariance PASS with 300 s limit).
 - 2026-12-11 · **097 merged (#74)**, kernel margin audit round 2 (docs + tools, Sol): TG batch 1 ≥ 1.5× on GCC for every format
   (IQ4_XS 1.54×); MSVC IQ4_NL 1.40× / IQ4_XS 1.24× (dev compiler only). Every batch-4 row < 1.5× (compute-limited, as #45). **Q6_K R4
   PP at n = 512 is 0.87× (GCC) / 0.84× (MSVC) of the plain tiled path → protocol 6b breach of #31**; negligible for GLM-5.3 today (Q6_K
