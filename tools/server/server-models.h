@@ -418,7 +418,7 @@ public:
     // these functions are thread-safe
     void load(const std::string & name);
     void load(const std::string & name, const load_options & opts);
-    void unload(const std::string & name);
+    void unload(const std::string & name, bool wait_for_exit = false);
     void unload_all();
 
     // a model started through the service API: the args of a `llama serve` invocation
