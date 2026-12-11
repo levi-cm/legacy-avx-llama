@@ -132,21 +132,21 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
 | 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | merged #36 |
 | 039 | long-prefill | M3 | — Opus lane | merged #34 |
-| 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | open |
+| 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | PR #42 |
 | 041 | fa-decode-kv-split | M3 | (026) | open |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
 | 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
-| 045 | iq4-q4_0-pp-gemm | M3 | (035) | PR #39 |
+| 045 | iq4-q4_0-pp-gemm | M3 | (035) | merged #39 |
 | 046 | fa-prefill-residual | invest. | (039) | open |
 | 048 | indexer-prefill-gemm | M3 | (016, 039) | open |
 | 049 | prefix-cache | B | (039) | merged #38 |
-| 050 | dsv41-drift | M1 check | — Opus | open |
+| 050 | dsv41-drift | M1 check | — Opus | merged #43 |
 | 051 | expert-prefetch | M2 | (029) — Opus | merged #40 (no code) |
 | 055 | kv-placement | M2 | (018, 029, 041) — Opus | open |
 | 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | open |
 | 058 | upstream-scan | B | — Opus | merged #41 |
-| 059 | mhc-mix-fusion | M2 | (050, 013/020) — Opus | spec, after 050 |
-| 060 | r4-shard-opt-in | M2 | (040, 029, 025, 033) | spec, after 040 |
+| 059 | mhc-mix-fusion | M2 | (050, 013/020) — Codex | open |
+| 060 | r4-numa-opt-in | M2 | (040 #42, 025, 033, 045) | spec, after #42 |
 | 061 | tbo-subset-trim | infra | (011, 023) — Codex | open |
 | 062 | mla-kshift | B | (049) — Codex | open |
 
