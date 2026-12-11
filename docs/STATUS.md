@@ -28,6 +28,10 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **043 merged (#69)** (DeepSeek lane hung → Sol finished on main): Q8_0 R4 PP GEMM, 4-column tile for n > 16 (batch
+  invariance kept), weights via `ggml_cpu_src_data` (NUMA). GCC model **6.76 MAC/c** (llvm-mca 7.53) vs plain tinyBLAS 4.83 and the
+  R4 per-column 4.62 → protocol 6b met (target ≥ 6; stretch 8 above the 7.53 p0 bound of exact int8 widening). Truth check SmolLM2
+  Q8_0 ctx 512: ratio 1.000. #56: ≈ +30 % DSV4.1 prefill. DSV4.1's 3-D grouped `wo_a` still runs the plain path (follow-up).
 - 2026-12-11 · **Planning-thread defaults after M1**: (1) server limits secure by default → task 079; (2) GLM latent-norm eps from the
   publisher (config.json, else their modeling code → 1e-6) → task 080; (3) disk: `snb-build.sh` refuses below 30 GB free, `scripts/
   lane-cleanup.sh` deletes build dirs of merged/closed lanes (run after merges) — cd06607; (4) continue post-M1 work, callbacks only for
@@ -471,7 +475,7 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 | 040 numa-aware-repack (Opus) | claude | #42 | **merged** |
 | 041 fa-decode-kv-split | pi | #66 | **merged** |
 | 042 kit-serving-defaults | – | – | starting |
-| 043 q8_0-pp-gemm | pi → codex | #69 | gating |
+| 043 q8_0-pp-gemm | pi → codex | #69 | **merged** |
 | 045 iq4-q4_0-pp-gemm | pi | #39 | **merged** |
 | 046 fa-prefill-residual | pi | #51 | **merged** (path ON by default) |
 | 048 indexer-prefill-gemm | pi | #50 | **merged** |

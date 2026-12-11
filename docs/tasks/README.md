@@ -141,7 +141,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | merged #42 |
 | 041 | fa-decode-kv-split | M3 | (026) | merged #66 |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
-| 043 | q8_0-pp-gemm | M3 | (032, 034) | PR #69 (gating) |
+| 043 | q8_0-pp-gemm | M3 | (032, 034) | merged #69 |
 | 045 | iq4-q4_0-pp-gemm | M3 | (035) | merged #39 |
 | 046 | fa-prefill-residual | invest. | (039) | merged #51 (path ON) |
 | 048 | indexer-prefill-gemm | M3 | (016, 039) | merged #50 |
