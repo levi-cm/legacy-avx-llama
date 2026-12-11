@@ -129,7 +129,7 @@ SUBSET=(
     # Q8_0 (task 020): CPU_SNB_Q8_0 R4 repack, TG (n=1) and PP (n=4) shapes
     "mul_mat_repack_q8_0;MUL_MAT;^type_a=q8_0,type_b=f32,m=16,n=(1|4),k=256,;--repack"
     "mul_mat_repack_q8_0_pp;MUL_MAT;^type_a=q8_0,type_b=f32,m=(16|32|64),n=(7|8|16|32|64),k=(256|1024),;--repack"
-    # Q4_0 / IQ4_NL / IQ4_XS (task 035)
+    # Q4_0 / IQ4_NL / IQ4_XS (task 035); n > 16 column shapes also cover the task-045 PP GEMM
     "mul_mat_repack_iq4;MUL_MAT;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
     "mul_mat_id_repack_iq4;MUL_MAT_ID;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
     # Q4_K (task 025): TG (n = 1..4, 4-row GEMV) and PP shapes (n > 4, 4-column chunks over row tiles)

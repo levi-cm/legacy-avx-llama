@@ -126,29 +126,34 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | merged #27 |
 | 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | merged #29 |
 | 033 | autotune-apply | M1 | (006, 015, 009) | merged #26 |
-| 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
+| 034 | q6_K-tg-kernel | B | (025 pattern, 019) | PR #31 (gating) |
 | 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | merged #33 |
 | 036 | multi-stream-serving | B | (008, 013) | merged #30 |
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
 | 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | merged #36 |
 | 039 | long-prefill | M3 | — Opus lane | merged #34 |
-| 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | open |
+| 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | PR #42 |
 | 041 | fa-decode-kv-split | M3 | (026) | open |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
 | 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
-| 045 | iq4-q4_0-pp-gemm | M3 | (035) | PR #39 |
+| 045 | iq4-q4_0-pp-gemm | M3 | (035) | merged #39 |
 | 046 | fa-prefill-residual | invest. | (039) | open |
 | 048 | indexer-prefill-gemm | M3 | (016, 039) | open |
 | 049 | prefix-cache | B | (039) | merged #38 |
-| 050 | dsv41-drift | M1 check | — Opus | open |
+| 050 | dsv41-drift | M1 check | — Opus | merged #43 |
 | 051 | expert-prefetch | M2 | (029) — Opus | merged #40 (no code) |
 | 055 | kv-placement | M2 | (018, 029, 041) — Opus | open |
 | 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | open |
-| 058 | upstream-scan | B | — Opus | open |
-| 059 | mhc-mix-fusion | M2 | (050, 013/020) — Opus | spec, after 050 |
-| 060 | r4-shard-opt-in | M2 | (040, 029, 025, 033) | spec, after 040 |
-| 061 | tbo-subset-trim | infra | (011, 023) — Codex | open |
+| 058 | upstream-scan | B | — Opus | merged #41 |
+| 059 | mhc-mix-fusion | M2 | (050, 013/020) — Codex | open |
+| 060 | r4-numa-opt-in | M2 | (040 #42, 025, 033, 045) | spec, after #42 |
+| 061 | tbo-subset-trim | infra | (011, 023) — Codex | PR #44 (gating) |
 | 062 | mla-kshift | B | (049) — Codex | open |
+| 063 | router-topk-fusion | M2 | (017, 022, 028) — Codex | open |
+| 064 | perf-budget-audit | analysis | (002, 021, all merged) — Codex | open |
+| 065 | kernel-margin-audit | analysis | (008…045) — Codex | merged #45 |
+| 066 | rmsnorm-quant-fusion | M2 | (018, 019) — Codex | open |
+| 067 | numa-plan-at-load | M2 | (010, 024, 040 #42) — Codex | spec, after #42 |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
@@ -159,3 +164,21 @@ types, like the model loader, and compares them against the plain buffer + `use_
 how many cases really ran repacked and why the others did not, and fails when a type with a repack path got no
 repacked case. `GGML_TEST_REPACK_VERBOSE=1` prints the decision per node. Wire it into `scripts/tbo.sh` when
 task 007 lands.
+
+Repack formats and NUMA placement (task 040, `docs/research/numa-repack-design.md`): a new SNB repack format must also
+work under `--numa replicate`, where its weights live in the NUMA buffer types (`CPU_NUMA_REPL_PACKED` replicas of the
+repacked bytes for dense weights, `CPU_NUMA_SHARD` node row ranges for routed experts) instead of its own buffer type.
+To plug in:
+1. the format's `extra_buffer_type` implements `layout_traits(t)` (= the traits its `init_tensor` installs for `t`);
+2. its `tensor_traits` implement `layout_name()`, `repack(t, data, size)` (GGUF layout → `t->data`), `repacked_size(t)`
+   and `layout_supports_op(op)` (its `supports_op` minus "src0 is in my buffer"; refuse `view_offs != 0` when rows are
+   interleaved);
+3. every kernel reads the weight via `ggml_cpu_src_data(params, src0)` → `numa_repl_ok() { return true; }`;
+4. MUL_MAT_ID kernels split rows with `ggml_cpu_mmid_work_init` and read experts with `ggml_cpu_mmid_expert_data`, the
+   layout keeps row r at `r * nb01` (row interleave divides 64) → `numa_shard_ok() { return true; }`;
+5. add the type to `tests/test-numa-repack.cpp` (probe row + bit-identical vs the format's own buffer + poison) and
+   show logits byte-identical off vs `GGML_NUMA_FAKE_NODES=2 --numa replicate` in the PR.
+A format that skips 3–4 still works: its weights stay x1 in its own buffer type (no node-local copies). Never add a
+"step aside under NUMA" guard to `supports_op` (that was #32's stopgap). `GGML_NUMA_TRACE=1` logs each placed weight's
+buffer type + layout and, at exit, which buffer type / layout ran which op; `GGML_NUMA_REPACK=0` = placement without
+repacked layouts (A/B escape hatch).
