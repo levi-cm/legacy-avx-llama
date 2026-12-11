@@ -12,6 +12,7 @@ float64) and compares them with what the engine computed, node by node:
 
     python scripts/tiny-models/graph-ref-check.py patch IN.gguf OUT.gguf key=value [tensor:NAME*=F ...]
     python scripts/tiny-models/graph-ref-check.py check MODEL.gguf DUMP_DIR [--mutate=NAME] [--tol=1e-4] [--attn-tol=2e-3]
+    python scripts/tiny-models/graph-ref-check.py same DUMP_ONE_UBATCH DUMP_SMALL_UBATCHES [--nodes=a,b] [--tol=1e-3]
 
 Tolerances: --tol for every value check (F32 model: float32 accumulation order, measured <= 3e-7), --attn-tol
 for attention outputs (CPU flash attention reads F16 copies of an F32 KV cache: measured <= 3e-4). Quantized
@@ -989,8 +990,29 @@ def cmd_check(argv):
     return 0 if rep.fails == 0 else 1
 
 
+def cmd_same(argv):
+    """same DUMP_A DUMP_B [--nodes=a,b] [--tol=X]: the last occurrence of each node agrees (rel err <= tol).
+    Ties decode-sized ubatches (DSV4.1 sparse gather path, compressor state restore, Engram history from the
+    cache, FA decode kernels) to a single-ubatch run whose nodes were checked against the reference."""
+    a, b = Dump(argv[0]), Dump(argv[1])
+    nodes = next((x.split('=', 1)[1] for x in argv[2:] if x.startswith('--nodes=')), 'result_norm,result_output').split(',')
+    tol = float(next((x.split('=', 1)[1] for x in argv[2:] if x.startswith('--tol=')), '1e-3'))
+    rep = Report(tol)
+    for n in nodes:
+        _, x = a.get(n)
+        _, y = b.get(n)
+        if len(x) != len(y):
+            rep.eq(f'{n} shape', False, f'{len(x)} vs {len(y)} values')
+            continue
+        rep.err(f'{n}: {os.path.basename(argv[1].rstrip("/"))} vs {os.path.basename(argv[0].rstrip("/"))}',
+                rel_err(list(y), list(x)))
+    print(f'graph-ref-check same: {rep.n - rep.fails}/{rep.n} checks passed')
+    return 0 if rep.fails == 0 else 1
+
+
 if __name__ == '__main__':
-    if len(sys.argv) < 3 or sys.argv[1] not in ('patch', 'check'):
+    cmds = {'patch': cmd_patch, 'check': cmd_check, 'same': cmd_same}
+    if len(sys.argv) < 3 or sys.argv[1] not in cmds:
         print(__doc__)
         sys.exit(2)
-    sys.exit(cmd_patch(sys.argv[2:]) if sys.argv[1] == 'patch' else cmd_check(sys.argv[2:]))
+    sys.exit(cmds[sys.argv[1]](sys.argv[2:]))
