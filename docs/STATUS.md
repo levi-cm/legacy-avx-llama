@@ -222,6 +222,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 039 long-prefill (Opus) | – | – | starting |
 | 040 numa-aware-repack (Opus) | – | – | starting |
 | 042 kit-serving-defaults | – | – | starting |
+| 043 q8_0-pp-gemm | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
@@ -237,6 +238,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- #34 (039, prefill): Q4_K PP GEMM on #25's layout must land with/before #25 (task 044 after 025b); ubatch 2048 for GLM (+12–15 %);
+  indexer as GEMM (+4–6 % @256K); prefix-cache reuse check on tiny DSV4.1/GLM; unexplained deepseek41 KLD residual 0.038 with Q-rounding
+  emulation (new FA prefill vs main) — investigate. FA decode heads-as-columns KV-range split (#28 follow-up).
 - **Repack × NUMA (task 040):** SNB repack buffer types are registered before the NUMA ones → on the target a weight gets either
   its SNB kernel or node-local placement. #32 (Q8_0) gets a guard stepping aside under `--numa replicate`; 040 makes them compose.
 - #25 (Q4_K repack, 025): changes required — 4.75 bpw (+5.6 % bytes, ≈ −5 % GLM TG on a memory-bound target) → byte-neutral

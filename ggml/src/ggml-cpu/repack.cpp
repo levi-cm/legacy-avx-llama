@@ -5053,8 +5053,11 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
                 {
                     const int64_t n_as = op->src[0]->ne[2];
                     const int64_t ne12 = src1->ne[2];
+                    // per-expert row capacity: ggml allows duplicate expert ids in a token's id row, so one expert can
+                    // collect up to n_ids * n_tokens rows (same bound as ggml-cpu.c's matrix_rows)
+                    const int64_t cap  = op->src[2]->ne[0] * op->src[2]->ne[1];
                     size = 64 + GGML_PAD(ystride * (size_t) (src1->ne[1] * ne12), 64) +
-                           sizeof(int64_t) * n_as + sizeof(mmid_row_mapping) * n_as * ne12;
+                           sizeof(int64_t) * n_as + sizeof(mmid_row_mapping) * n_as * cap;
                     return true;
                 }
             default:
@@ -5207,8 +5210,9 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
 
         char *             ybuf   = align64(params->wdata);
         int64_t *          counts = (int64_t *) (ybuf + GGML_PAD(ystride * ncols, 64));  // [n_as]
-        mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][ne12]
-        GGML_ASSERT((char *) (rows + n_as * ne12) <= (char *) params->wdata + params->wsize);
+        const int64_t      cap    = (int64_t) n_ids * ids->ne[1];                        // rows per expert, incl. duplicate ids
+        mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][cap]
+        GGML_ASSERT((char *) (rows + n_as * cap) <= (char *) params->wdata + params->wsize);
 
         quantize_src1(params, src1, ybuf, ystride, ncols);
 
@@ -5225,7 +5229,7 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
                         memset((char *) dst->data + id * nb1 + iid1 * nb2, 0, ne0 * sizeof(float));
                         continue;
                     }
-                    rows[i02 * ne12 + counts[i02]] = { id, (int32_t) iid1 };
+                    rows[i02 * cap + counts[i02]] = { id, (int32_t) iid1 };
                     counts[i02] += 1;
                 }
             }
@@ -5245,7 +5249,7 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
             if (cne1 == 0) {
                 continue;
             }
-            const mmid_row_mapping * rm = rows + a * ne12;
+            const mmid_row_mapping * rm = rows + a * cap;
             for (int s = 0; s < w.n_seg; ++s) {
                 run(gemv, gemm, (int) ne00, ggml_cpu_mmid_expert_data(params, src0, w.node[s], a), 4 * nb01, w.u0[s], w.u1[s], cne1,
                     [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
@@ -5284,8 +5288,9 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         // same work buffer layout and size as forward_mul_mat_id of either matmul (the plan sized wdata for them)
         char *             ybuf   = align64(params->wdata);
         int64_t *          counts = (int64_t *) (ybuf + GGML_PAD(ystride * ncols, 64));  // [n_as]
-        mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][ne12]
-        GGML_ASSERT((char *) (rows + n_as * ne12) <= (char *) params->wdata + params->wsize);
+        const int64_t      cap    = (int64_t) n_ids * ids->ne[1];                        // rows per expert, incl. duplicate ids
+        mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][cap]
+        GGML_ASSERT((char *) (rows + n_as * cap) <= (char *) params->wdata + params->wsize);
 
         quantize_src1(params, src1, ybuf, ystride, ncols);
 
@@ -5307,7 +5312,7 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
                         memset((char *) glu->data + id * glu->nb[1] + iid1 * glu->nb[2], 0, glu->ne[0] * sizeof(float));
                         continue;
                     }
-                    rows[i02 * ne12 + counts[i02]] = { id, (int32_t) iid1 };
+                    rows[i02 * cap + counts[i02]] = { id, (int32_t) iid1 };
                     counts[i02] += 1;
                 }
             }
@@ -5338,7 +5343,7 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
             if (cne1 == 0) {
                 continue;
             }
-            const mmid_row_mapping * rm = rows + a * ne12;
+            const mmid_row_mapping * rm = rows + a * cap;
             const int64_t gt = cne1 <= 4 ? MMID_GLU_TILE : MAX(1, MIN((int64_t) MMID_GLU_TILE, 32768 / (int64_t) gstride));
             // same column chunking as run() (unfused MUL_MAT_ID): > 4 columns -> GEMM on column pairs of 8-column chunks
             // plus the GEMV for an odd trailing column, so fused and unfused stay bit-identical (task 030 / #21)

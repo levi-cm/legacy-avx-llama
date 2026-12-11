@@ -459,6 +459,21 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64|x86_64h|i[3-6]86)")
     endif()
 endif()
 
+# Q8_0 flash-attention decode kernels (heads as columns, task 026): scalar-reference test of the
+# inner kernels in ggml/src/ggml-cpu/fa-q8_0-hc.h. Needs AVX (and SSE4.1) for this target even when
+# the rest of the build is scalar/SSE; without AVX the kernels are compiled out and the test skips.
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64|x86_64h|i[3-6]86)")
+    llama_build_and_test(test-fa-q8_0-hc.cpp LABEL "main behavior" LINK ggml)
+    target_include_directories(test-fa-q8_0-hc PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu)
+    if (MSVC)
+        target_compile_options(test-fa-q8_0-hc PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-fa-q8_0-hc PRIVATE -mavx)
+    endif()
+endif()
+
 # libmtmd
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
