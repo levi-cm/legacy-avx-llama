@@ -4013,10 +4013,10 @@ struct ggml_cplan ggml_graph_plan(
                                 const int64_t hc_max    = ggml_fa_q8_0_hc_max_units(rk2, hc_groups, DV);
                                 const int64_t hc_rows   = ggml_fa_q8_0_hc_kv_chunk_rows(n_kv_cols, hc_max, n_tasks);
                                 const int64_t hc_chunks = ggml_fa_q8_0_hc_kv_chunks(n_kv_cols, hc_rows);
-                                // the partials sit behind the thread scratch and the column lists
-                                const int64_t hc_cols = n_kv_max > 0 ? sizeof(int32_t)*(n_kv_max + CACHE_LINE_SIZE_F32) : 0;
-                                hc = ggml_fa_q8_0_hc_scratch_size(DK/QK8_0, DV/QK8_0, n_q, h_blk, hc_units,
-                                        hc_chunks, n_tasks, hc_cols);
+                                const int32_t hc_cap = n_q == 1 ? ggml_fa_sparse_cols_cap(node, n_kv_cols) : 0;
+                                const int64_t mask_rows = hc_cap > 0 ? MIN(node->src[0]->ne[3], node->src[3]->ne[3]) : 0;
+                                hc = ggml_fa_q8_0_hc_scratch(DK/QK8_0, DV/QK8_0, n_q, h_blk, hc_units,
+                                        hc_chunks, n_tasks, mask_rows*hc_chunks, (int32_t) MIN(hc_cap, hc_rows)).size;
                             }
                         }
 
