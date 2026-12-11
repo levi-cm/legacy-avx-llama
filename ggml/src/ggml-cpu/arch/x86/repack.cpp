@@ -7174,6 +7174,156 @@ void ggml_gemv_q4_K_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, si
     }
 }
 
+// PP: reuse each decoded 32-weight sub-block across up to eight columns. An inlined
+// sub-block routine bounds register lifetimes: eight int16 dot accumulators plus a
+// decoded weight and a temporary, then the scale and staged int32 block sums.
+// All arithmetic, including the order of the two float contributions, matches GEMV.
+#if defined(_MSC_VER)
+#define Q4_K_PP_INLINE __forceinline
+#else
+#define Q4_K_PP_INLINE inline __attribute__((always_inline))
+#endif
+
+template <int NC, bool HIGH>
+Q4_K_PP_INLINE static void q4_K_r4_snb_pp_subblock(const uint8_t * GGML_RESTRICT w,
+        const void * const * GGML_RESTRICT vy, size_t yoff, __m128i sc, __m128i * GGML_RESTRICT isum) {
+    const __m128i m4 = _mm_set1_epi8(15);
+    const uint8_t * yp[NC];
+    Q4_K_R4_SNB_UNROLL8
+    for (int c = 0; c < NC; ++c) {
+        yp[c] = (const uint8_t *) vy[c] + yoff;
+        Q4_K_R4_SNB_OPAQUE(yp[c]);  // base+disp loads keep SNB memory operands micro-fused
+    }
+    __m128i sum[NC] = {};
+    Q4_K_R4_SNB_UNROLL8
+    for (int i = 0; i < 8; ++i) {
+        const __m128i q = _mm_load_si128((const __m128i *) (w + 16 * i));
+        const __m128i v = _mm_and_si128(HIGH ? _mm_srli_epi16(q, 4) : q, m4);
+        Q4_K_R4_SNB_UNROLL8
+        for (int c = 0; c < NC; ++c) {
+            const uint8_t * y = yp[c] + 32 * i;
+            sum[c] = _mm_add_epi16(sum[c], _mm_maddubs_epi16(v, _mm_load_si128((const __m128i *) y)));
+#if defined(__GNUC__)
+            // Prevent scheduling all maddubs ahead of their adds (16 XMM registers total).
+            __asm__("" : "+x"(sum[c]));
+#endif
+        }
+    }
+    Q4_K_R4_SNB_UNROLL8
+    for (int c = 0; c < NC; ++c) {
+        // 8 * 2 * 15 * 128 <= 30720: exact signed int16 accumulation.
+        isum[c] = _mm_add_epi32(isum[c], _mm_madd_epi16(sum[c], sc));
+    }
+}
+
+#undef Q4_K_PP_INLINE
+
+template <int NCP>
+static void gemm_q4_K_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x, size_t gstride,
+                             const void * const * vy, float * const * s) {
+    constexpr int NC = 2 * NCP;
+    const int nb = n / QK_K;
+    const __m128i m4 = _mm_set1_epi8(15);
+    const __m128i m30 = _mm_set1_epi8(0x30);
+    const __m128i m3f = _mm_set1_epi8(63);
+    for (int g = 0; g < ngroups; ++g) {
+        const uint8_t * w = x + (size_t) g * gstride;
+        __m256 acc[NCP] = {};
+        for (int b = 0; b < nb; ++b, w += GGML_Q4_K_R4_SNB_GROUP) {
+            const size_t yoff = (size_t) b * GGML_Q4_K_R4_SNB_ACT_BLOCK;
+            const __m128i A = _mm_load_si128((const __m128i *) (w + 512));
+            const __m128i B = _mm_load_si128((const __m128i *) (w + 528));
+            const __m128i C = _mm_load_si128((const __m128i *) (w + 544));
+            const __m128i scsrc[2] = {
+                _mm_and_si128(A, m3f),
+                _mm_or_si128(_mm_and_si128(_mm_srli_epi16(A, 2), m30), _mm_and_si128(C, m4)),
+            };
+            const __m128i misrc[2] = {
+                _mm_and_si128(B, m3f),
+                _mm_or_si128(_mm_and_si128(_mm_srli_epi16(B, 2), m30), _mm_and_si128(_mm_srli_epi16(C, 4), m4)),
+            };
+            __m128i isum[NC] = {};
+            Q4_K_R4_SNB_UNROLL
+            for (int p = 0; p < 4; ++p) {
+                const __m128i off = _mm_set1_epi8((char) (2 * (p & 1)));
+                const __m128i scmask = _mm_add_epi8(off, _mm_setr_epi8(
+                    0, 0, 4, 4, 8, 8, 12, 12, -128, -128, -128, -128, -128, -128, -128, -128));
+                // Separate low and high sub-blocks to bound the live register set. Each nibble
+                // vector is decoded just once for all NC columns, with no 256-bit integer SIMD.
+                const __m128i sc0 = _mm_cvtepu8_epi16(_mm_shuffle_epi8(scsrc[p / 2], scmask));
+                const __m128i sc1 = _mm_cvtepu8_epi16(_mm_shuffle_epi8(scsrc[p / 2], _mm_add_epi8(scmask, _mm_set1_epi8(1))));
+                q4_K_r4_snb_pp_subblock<NC, false>(w + 128 * p, vy, yoff + 256 * p, sc0, isum);
+#if defined(__GNUC__)
+                // Stage the eight int32 sums, freeing registers for the next sub-block.
+                __asm__("" : "+m"(isum));
+#endif
+                q4_K_r4_snb_pp_subblock<NC, true>(w + 128 * p, vy, yoff + 256 * p + 16, sc1, isum);
+#if defined(__GNUC__)
+                __asm__("" : "+m"(isum));
+#endif
+            }
+            // Min correction is independent of the dot products. Do it after the sub-block calls
+            // so no min accumulators compete for registers with their int16 chains.
+            __m128i mi[4];
+            Q4_K_R4_SNB_UNROLL
+            for (int p = 0; p < 4; ++p) {
+                const __m128i off = _mm_set1_epi8((char) (2 * (p & 1)));
+                const __m128i mask = _mm_add_epi8(off, _mm_setr_epi8(
+                    0, 1, 4, 5, 8, 9, 12, 13, -128, -128, -128, -128, -128, -128, -128, -128));
+                mi[p] = _mm_cvtepu8_epi16(_mm_shuffle_epi8(misrc[p / 2], mask));
+            }
+            __m128i imin[NC];
+            for (int c = 0; c < NC; ++c) {
+                const uint8_t * y = (const uint8_t *) vy[c] + yoff + 1040;
+                __m128i m = _mm_madd_epi16(mi[0], _mm_load_si128((const __m128i *) y));
+                Q4_K_R4_SNB_UNROLL
+                for (int p = 1; p < 4; ++p) {
+                    m = _mm_add_epi32(m, _mm_madd_epi16(mi[p], _mm_load_si128((const __m128i *) (y + 16 * p))));
+                }
+                imin[c] = m;
+            }
+            const __m256 dm = ggml_snb_f16_to_f32_x8(w + 560);
+            const __m128 dx = _mm256_castps256_ps128(dm);
+            const __m128 dn = _mm256_extractf128_ps(dm, 1);
+            const __m256 dxx = _mm256_insertf128_ps(_mm256_castps128_ps256(dx), dx, 1);
+            const __m256 dnn = _mm256_insertf128_ps(_mm256_castps128_ps256(dn), dn, 1);
+            for (int cp = 0; cp < NCP; ++cp) {
+                const uint8_t * ya = (const uint8_t *) vy[2 * cp] + yoff;
+                const uint8_t * yb = (const uint8_t *) vy[2 * cp + 1] + yoff;
+                const __m256 dy = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load1_ps((const float *) (ya + 1024))),
+                                                       _mm_load1_ps((const float *) (yb + 1024)), 1);
+                const __m256 si = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(isum[2 * cp]),
+                                                       isum[2 * cp + 1], 1));
+                const __m256 sm = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(imin[2 * cp]),
+                                                       imin[2 * cp + 1], 1));
+                acc[cp] = _mm256_add_ps(acc[cp], _mm256_mul_ps(si, _mm256_mul_ps(dxx, dy)));
+                acc[cp] = _mm256_sub_ps(acc[cp], _mm256_mul_ps(sm, _mm256_mul_ps(dnn, dy)));
+            }
+        }
+        for (int cp = 0; cp < NCP; ++cp) {
+            _mm_storeu_ps(s[2 * cp] + 4 * g, _mm256_castps256_ps128(acc[cp]));
+            _mm_storeu_ps(s[2 * cp + 1] + 4 * g, _mm256_extractf128_ps(acc[cp], 1));
+        }
+    }
+}
+
+void ggml_gemm_q4_K_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s) {
+    assert(n % QK_K == 0);
+    // Opt-in dispatch evidence for the repack tests (never used by the GEMV path).
+    static const bool trace = std::getenv("GGML_Q4_K_R4_SNB_TRACE") != nullptr;
+    if (trace) {
+        GGML_LOG_DEBUG("q4_K R4 PP GEMM: ncols=%d ngroups=%d\n", ncols, ngroups);
+    }
+    const uint8_t * x = (const uint8_t *) vx;
+    switch (ncols) {
+        case 2: gemm_q4_K_r4_snb<1>(n, ngroups, x, gstride, vy, s); break;
+        case 4: gemm_q4_K_r4_snb<2>(n, ngroups, x, gstride, vy, s); break;
+        case 6: gemm_q4_K_r4_snb<3>(n, ngroups, x, gstride, vy, s); break;
+        case 8: gemm_q4_K_r4_snb<4>(n, ngroups, x, gstride, vy, s); break;
+        default: GGML_ABORT("ggml_gemm_q4_K_r4_snb: ncols must be 2/4/6/8");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Q4_0 / IQ4_NL / IQ4_XS R4 SNB GEMV (task 035): Sandy Bridge, AVX1 256-bit float + SSSE3 128-bit integer only.
 // Same 4-row interleave and kernel structure as MXFP4 above. Layout: repack.h. Design, port budget and uiCA

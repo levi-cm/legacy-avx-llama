@@ -74,9 +74,7 @@ target_compile_features   (llama-numa-plan-core PRIVATE cxx_std_17)
 add_library(llama-tune-profile-core STATIC llama-tune-profile.cpp)
 target_include_directories(llama-tune-profile-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features   (llama-tune-profile-core PRIVATE cxx_std_17)
-# both cores are linked into the shared libllama / libcommon on Linux (BUILD_SHARED_LIBS): they need -fPIC
-# (lane 055 hit the link failure on the Athlon; MSVC ignores the property)
-set_target_properties(llama-numa-plan-core llama-tune-profile-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# (-fPIC for both cores: set below next to the llama link line, #53; needed for Linux shared builds)
 
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 

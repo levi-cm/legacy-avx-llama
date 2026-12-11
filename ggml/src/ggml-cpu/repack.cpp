@@ -5590,7 +5590,9 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         ggml_cpu_mmid_work w;
         ggml_cpu_mmid_work_init(params, src0, 4, &w);
         const gemv_fn gemv = select_gemv(params);
-        const gemm_fn gemm = select_gemm(params);
+        // The paired-column GEMM sums K blocks in a different order than GEMV.
+        // Keep speculative batches (including repeated expert ids) on the singleton path.
+        const gemm_fn gemm = ne12 > GGML_CPU_BATCH_INVARIANT_N ? select_gemm(params) : nullptr;
 
         for (int64_t a = 0; a < n_as; ++a) {
             const int64_t cne1 = counts[a];
@@ -5642,6 +5644,7 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
 
         quantize_src1(params, src1, ybuf, ystride, ncols);
 
+        int64_t skipped = 0;
         if (params->ith == 0) {
             static std::atomic<bool> logged{ false };
             if (!logged.exchange(true)) {
@@ -5656,8 +5659,10 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
                     GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
                     if (i02 == -1) {
-                        // the unfused matmuls write 0 to gate and up, and both GLU variants map (0, 0) to 0
-                        memset((char *) glu->data + id * glu->nb[1] + iid1 * glu->nb[2], 0, glu->ne[0] * sizeof(float));
+                        // GLU may reuse the dead input's storage. Remember skipped slots in the unused
+                        // tail of expert 0's map, not in the output while other threads still pack src1.
+                        // counts[0] + skipped <= cap, because each slot belongs to at most one expert.
+                        rows[cap - ++skipped] = { id, (int32_t) iid1 };
                         continue;
                     }
                     rows[i02 * cap + counts[i02]] = { id, (int32_t) iid1 };
@@ -5668,13 +5673,22 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
 
         ggml_barrier(params->threadpool);
 
+        // All workers have packed src1 and thread 0 has consumed the ids. No reads of either
+        // original tensor may race writes to the recycled GLU destination now.
+        if (params->ith == 0) {
+            for (int64_t i = cap - skipped; i < cap; ++i) {
+                const mmid_row_mapping & r = rows[i];
+                memset((char *) glu->data + r.i1 * glu->nb[1] + r.i2 * glu->nb[2], 0, glu->ne[0] * sizeof(float));
+            }
+        }
+
         // the same row split as forward_mul_mat_id (default or node-sharded, task 032), from the gate weight;
         // mmid_glu_supported made sure up is sharded the same way
         ggml_cpu_mmid_work w;
         ggml_cpu_mmid_work_init(params, wg, 4, &w);
         GGML_UNUSED(ne01);
         const gemv_fn gemv = select_gemv(params);
-        const gemm_fn gemm = select_gemm(params);
+        const gemm_fn gemm = ne12 > GGML_CPU_BATCH_INVARIANT_N ? select_gemm(params) : nullptr;
 
         const bool  clamp = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP;
         const float limit = clamp ? ggml_get_op_params_f32(glu, 3) : 0.0f;
@@ -5693,7 +5707,7 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
             }
             const mmid_row_mapping * rm = rows + a * cap;
             const int64_t gt = cne1 <= 4 ? MMID_GLU_TILE : MAX(1, MIN((int64_t) MMID_GLU_TILE, 32768 / (int64_t) gstride));
-            // same column chunking as run() (unfused MUL_MAT_ID): > 4 columns -> GEMM on column pairs of 8-column chunks
+            // same column chunking as unfused MUL_MAT_ID: in PP (> 16 tokens), > 4 columns -> paired GEMM
             // plus the GEMV for an odd trailing column, so fused and unfused stay bit-identical (task 030 / #21)
             const bool    use_gemm = gemm != nullptr && cne1 > 4;
             const int64_t cstep    = use_gemm ? GEMM_NCOLS : 4;
@@ -6154,7 +6168,9 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
         ggml_cpu_mmid_work w;
         ggml_cpu_mmid_work_init(params, src0, 4, &w);
         const q4_r4_snb_gemv_fn gemv    = select_gemv(params);
-        const q4_r4_snb_gemv_fn gemm    = select_gemm(params);
+        // Duplicate ids can make an expert's map longer than the token batch; still preserve
+        // the GEMV accumulation order for all speculative token batches.
+        const q4_r4_snb_gemv_fn gemm    = ne12 > GGML_CPU_BATCH_INVARIANT_N ? select_gemm(params) : nullptr;
 
         for (int64_t a = 0; a < n_as; ++a) {
             const int64_t cne1 = counts[a];
@@ -6386,30 +6402,6 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
         }
     }
 
-    // groups [g0, g1) of 4 rows times ncols columns; yptr(c) / sptr(c) give activation buffer / dst row of column c
-    template <typename YF, typename SF>
-    static void run(gemv_fn gemv, int n, const char * w, size_t gstride, int64_t g0, int64_t g1, int64_t ncols,
-                    const YF & yptr, const SF & sptr) {
-        if (g0 >= g1 || ncols <= 0) {
-            return;
-        }
-        // > 4 columns: row tiles of ~64 KiB of weights stay in L2 while the 4-column chunks pass over them
-        const int64_t gt = ncols <= 4 ? g1 - g0 : MAX(1, 65536 / (int64_t) gstride);
-        for (int64_t gb = g0; gb < g1; gb += gt) {
-            const int64_t ng = MIN(gt, g1 - gb);
-            for (int64_t c0 = 0; c0 < ncols; c0 += 4) {
-                const int    nc = (int) MIN(4, ncols - c0);
-                const void * y[4];
-                float *      s[4];
-                for (int j = 0; j < nc; ++j) {
-                    y[j] = yptr(c0 + j);
-                    s[j] = sptr(c0 + j) + 4 * gb;
-                }
-                gemv(n, (int) ng, w + gb * gstride, gstride, nc, y, s);
-            }
-        }
-    }
-
     void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
@@ -6436,7 +6428,8 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
         const int64_t g0      = ngroups * params->ith / params->nth;
         const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
 
-        run(select_gemv(params), (int) ne00, (const char *) ggml_cpu_src_data(params, src0), group_stride(ne00), g0, g1, ncols,
+        q4_r4_snb_run(select_gemv(params), params->use_ref ? nullptr : ggml_gemm_q4_K_r4_snb, 8, (int) ne00,
+            (const char *) ggml_cpu_src_data(params, src0), group_stride(ne00), g0, g1, ncols,
             [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
             [&](int64_t c) {
                 const int64_t i11 = c % ne11;
@@ -6507,8 +6500,11 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
             }
             const mmid_row_mapping * rm = rows + a * cap;
             for (int seg = 0; seg < w.n_seg; ++seg) {
-                run(gemv, (int) ne00, ggml_cpu_mmid_expert_data(params, src0, w.node[seg], a), gstride,
-                    w.u0[seg], w.u1[seg], cne1,
+                // GEMM only for token batches above the batch-invariance bound (task 075): per-expert columns can
+                // exceed 16 with duplicate ids even when the batch has <= 16 tokens
+                q4_r4_snb_run(gemv, (params->use_ref || ne12 <= GGML_CPU_BATCH_INVARIANT_N) ? nullptr : ggml_gemm_q4_K_r4_snb,
+                    8, (int) ne00,
+                    ggml_cpu_mmid_expert_data(params, src0, w.node[seg], a), gstride, w.u0[seg], w.u1[seg], cne1,
                     [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
                     [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
             }

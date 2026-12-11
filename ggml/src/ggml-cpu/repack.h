@@ -337,6 +337,7 @@ void ggml_q4_K_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RE
 void ggml_gemv_q4_K_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #if defined(__AVX__) && !defined(__AVX2__)
 void ggml_gemv_q4_K_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+void ggml_gemm_q4_K_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #endif
 
 // Q4_0 / IQ4_NL / IQ4_XS "R4 SNB" layouts for Sandy Bridge (task 035): the same 4-row interleave and
