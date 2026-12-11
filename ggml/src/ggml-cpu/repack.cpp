@@ -5314,6 +5314,11 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         return params->use_ref ? nullptr : ggml_gemm_mxfp4_r4_snb;
     }
 
+    bool norm_pack(const ggml_tensor * op, ggml_cpu_r4_pack & pack) const override {
+        pack = { ggml_mxfp4_r4_snb_act_stride(op->src[1]->ne[0]), QK_MXFP4, ggml_mxfp4_r4_snb_quantize_act };
+        return true;
+    }
+
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
         const ggml_tensor * src1    = op->src[1];
         const size_t        ystride = ggml_mxfp4_r4_snb_act_stride(src1->ne[0]);
@@ -5444,8 +5449,12 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         char *        ybuf    = align64(params->wdata);
         GGML_ASSERT(ybuf + ystride * ncols <= (char *) params->wdata + params->wsize);
 
-        quantize_src1(params, src1, ybuf, ystride, ncols);
-        ggml_barrier(params->threadpool);
+        if (void * packed = ggml_cpu_src1_pack_get_r4(params, src1, src0->type, ystride * ncols, true)) {
+            ybuf = (char *) packed;
+        } else {
+            quantize_src1(params, src1, ybuf, ystride, ncols);
+            ggml_barrier(params->threadpool);
+        }
 
         // static split of 4-row groups; each thread streams one contiguous weight range
         const int64_t ngroups = ne01 / 4;
@@ -5487,7 +5496,11 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][cap]
         GGML_ASSERT((char *) (rows + n_as * cap) <= (char *) params->wdata + params->wsize);
 
-        quantize_src1(params, src1, ybuf, ystride, ncols);
+        if (void * packed = ggml_cpu_src1_pack_get_r4(params, src1, src0->type, ystride * ncols, false)) {
+            ybuf = (char *) packed;
+        } else {
+            quantize_src1(params, src1, ybuf, ystride, ncols);
+        }
 
         if (params->ith == 0) {
             memset(counts, 0, n_as * sizeof(int64_t));
@@ -5565,7 +5578,11 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][cap]
         GGML_ASSERT((char *) (rows + n_as * cap) <= (char *) params->wdata + params->wsize);
 
-        quantize_src1(params, src1, ybuf, ystride, ncols);
+        if (void * packed = ggml_cpu_src1_pack_get_r4(const_cast<ggml_compute_params *>(params), src1, wg->type, ystride * ncols, false)) {
+            ybuf = (char *) packed;
+        } else {
+            quantize_src1(params, src1, ybuf, ystride, ncols);
+        }
 
         if (params->ith == 0) {
             static std::atomic<bool> logged{ false };
@@ -5927,6 +5944,11 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
         return params->use_ref ? nullptr : P::gemm();
     }
 
+    bool norm_pack(const ggml_tensor * op, ggml_cpu_r4_pack & pack) const override {
+        pack = { P::act_stride(op->src[1]->ne[0]), P::act_qk, P::quantize_act };
+        return true;
+    }
+
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
         const ggml_tensor * src1    = op->src[1];
         const size_t        ystride = P::act_stride(src1->ne[0]);
@@ -5983,8 +6005,12 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
         char *        ybuf    = q4_r4_snb_align64(params->wdata);
         GGML_ASSERT(ybuf + ystride * ncols <= (char *) params->wdata + params->wsize);
 
-        q4_r4_snb_quantize_src1<P>(params, src1, ybuf, ystride, ncols);
-        ggml_barrier(params->threadpool);
+        if (void * packed = ggml_cpu_src1_pack_get_r4(params, src1, src0->type, ystride * ncols, true)) {
+            ybuf = (char *) packed;
+        } else {
+            q4_r4_snb_quantize_src1<P>(params, src1, ybuf, ystride, ncols);
+            ggml_barrier(params->threadpool);
+        }
 
         // static split of 4-row groups; each thread streams one contiguous weight range
         const int64_t ngroups = ne01 / 4;
@@ -6026,7 +6052,11 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
         q4_r4_snb_row * rows     = (q4_r4_snb_row *) (counts + n_as);                   // [n_as][n_ids * ne12]
         GGML_ASSERT((char *) (rows + n_as * ne12_ids) <= (char *) params->wdata + params->wsize);
 
-        q4_r4_snb_quantize_src1<P>(params, src1, ybuf, ystride, ncols);
+        if (void * packed = ggml_cpu_src1_pack_get_r4(params, src1, src0->type, ystride * ncols, false)) {
+            ybuf = (char *) packed;
+        } else {
+            q4_r4_snb_quantize_src1<P>(params, src1, ybuf, ystride, ncols);
+        }
 
         if (params->ith == 0) {
             memset(counts, 0, n_as * sizeof(int64_t));
@@ -6183,6 +6213,11 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
         return (size_t) (n / QK_K) * GGML_Q4_K_R4_SNB_GROUP;
     }
 
+    bool norm_pack(const ggml_tensor * op, ggml_cpu_r4_pack & pack) const override {
+        pack = { ggml_q4_K_r4_snb_act_stride(op->src[1]->ne[0]), QK_K, ggml_q4_K_r4_snb_quantize_act };
+        return true;
+    }
+
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
         const ggml_tensor * src1    = op->src[1];
         const size_t        ystride = ggml_q4_K_r4_snb_act_stride(src1->ne[0]);
@@ -6300,8 +6335,12 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
         char *        ybuf    = align64(params->wdata);
         GGML_ASSERT(ybuf + ystride * ncols <= (char *) params->wdata + params->wsize);
 
-        quantize_src1(params, src1, ybuf, ystride, ncols);
-        ggml_barrier(params->threadpool);
+        if (void * packed = ggml_cpu_src1_pack_get_r4(params, src1, src0->type, ystride * ncols, true)) {
+            ybuf = (char *) packed;
+        } else {
+            quantize_src1(params, src1, ybuf, ystride, ncols);
+            ggml_barrier(params->threadpool);
+        }
 
         // static split of 4-row groups; each thread streams one contiguous weight range
         const int64_t ngroups = ne01 / 4;
@@ -6343,7 +6382,11 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
         mmid_row_mapping * rows   = (mmid_row_mapping *) (counts + n_as);                // [n_as][cap]
         GGML_ASSERT((char *) (rows + n_as * cap) <= (char *) params->wdata + params->wsize);
 
-        quantize_src1(params, src1, ybuf, ystride, ncols);
+        if (void * packed = ggml_cpu_src1_pack_get_r4(params, src1, src0->type, ystride * ncols, false)) {
+            ybuf = (char *) packed;
+        } else {
+            quantize_src1(params, src1, ybuf, ystride, ncols);
+        }
 
         if (params->ith == 0) {
             memset(counts, 0, n_as * sizeof(int64_t));

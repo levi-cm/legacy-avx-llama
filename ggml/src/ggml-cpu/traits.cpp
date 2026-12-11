@@ -56,3 +56,16 @@ bool ggml_cpu_extra_compute_forward_mmid_glu(const struct ggml_compute_params * 
     }
     return false;
 }
+
+bool ggml_cpu_extra_norm_pack(const struct ggml_tensor * op, struct ggml_cpu_r4_pack * pack) {
+    for (auto extra : ggml_backend_cpu_get_extra_buffer_types()) {
+        if (extra && extra->context) {
+            auto buf_extra = (ggml::cpu::extra_buffer_type *) extra->context;
+            auto traits = buf_extra->get_tensor_traits(op);
+            if (traits) {
+                return traits->norm_pack(op, *pack);
+            }
+        }
+    }
+    return false;
+}

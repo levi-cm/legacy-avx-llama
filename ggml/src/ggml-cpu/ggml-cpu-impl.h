@@ -30,9 +30,29 @@ struct ggml_cpu_src1_pack {
     size_t       pack_size;   // bytes written to the packed region
     enum ggml_type src1_type;
     enum ggml_type vec_dot_type;
+    bool r4; // separate namespace: SNB R4 activation layout, keyed by weight type
     int64_t      ne[4];
     size_t       nb[4];
 };
+
+struct ggml_cpu_r4_pack {
+    size_t stride;
+    int64_t block_size;
+    void (*quantize)(const float *, void *, int64_t, int64_t);
+};
+
+struct ggml_cpu_norm_pack {
+    void * data;
+    size_t stride;
+    struct ggml_cpu_r4_pack r4;
+    ggml_from_float_t from_float; // plain pack (NULL for R4)
+    size_t block_bytes;          // plain quantized block size in bytes
+};
+
+struct ggml_compute_params;
+// Returns a published norm pack, or NULL. Does not allocate on a miss.
+void * ggml_cpu_src1_pack_get_r4(struct ggml_compute_params * params, const struct ggml_tensor * src1,
+                                 enum ggml_type weight_type, size_t size, bool dense);
 
 struct ggml_compute_params {
     // ith = thread index, nth = number of threads

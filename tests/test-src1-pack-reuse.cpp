@@ -23,7 +23,10 @@
 
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "ggml-backend.h"
+#include "ggml-alloc.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -366,13 +369,164 @@ static void test_mul_mat_id_tiled(int n_threads) {
     ggml_free(ctx);
 }
 
+
+// Task 066: compare the actual bytes of the producer's first cache slot against
+// the disabled consumer's R4 scratch or an independent plain row quantization.
+static void set_norm_pack(bool enabled) {
+#ifdef _WIN32
+    _putenv_s("GGML_CPU_DISABLE_NORM_PACK_FUSION", enabled ? "0" : "1");
+#else
+    setenv("GGML_CPU_DISABLE_NORM_PACK_FUSION", enabled ? "0" : "1", 1);
+#endif
+}
+
+static ggml_backend_buffer_type_t find_repack_buft() {
+    ggml_backend_reg_t reg = ggml_backend_cpu_reg();
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
+    auto extra = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg,
+        "ggml_backend_dev_get_extra_bufts");
+    if (extra) {
+        for (auto b = extra(dev); b && *b; ++b) {
+            if (strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
+                return *b;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static const uint8_t * align64(const uint8_t * ptr) {
+    return (const uint8_t *) (((uintptr_t) ptr + 63) & ~(uintptr_t) 63);
+}
+
+static size_t norm_r4_stride(ggml_type type, int64_t k) {
+    switch (type) {
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_IQ4_NL: return (size_t) ((k/32 + 1)/2)*320;
+        case GGML_TYPE_Q4_K:   return ((size_t) (k/256)*1104 + 63) & ~(size_t) 63;
+        case GGML_TYPE_IQ4_XS: return (size_t) (k/256)*1088;
+        default: GGML_ABORT("unsupported R4 format");
+    }
+}
+
+static void test_norm_pack(int n_threads, int64_t rows, ggml_type type,
+        ggml_backend_buffer_type_t buft, bool r4, bool with_mul, bool shared, bool expert = false) {
+    const int64_t k = 512, n = 16;
+    std::mt19937 rng(66);
+    auto * ctx = new_ctx();
+    auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+    auto * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+    auto * quant = new_quant(ctx, type, k, n, rng);
+    fill_random((float *) x->data, k*rows, rng, 3.0f);
+    fill_random((float *) scale->data, k, rng, 1.0f);
+    // Place weights in the real extra buffer, if applicable.
+    struct ggml_context * wctx = nullptr;
+    ggml_backend_buffer_t wb = nullptr;
+    ggml_tensor * w = quant;
+    if (buft) {
+        wctx = ggml_init({ 4*ggml_tensor_overhead(), nullptr, true });
+        w = ggml_new_tensor_2d(wctx, type, k, n);
+        wb = ggml_backend_alloc_ctx_tensors_from_buft(wctx, buft);
+        GGML_ASSERT(wb);
+        ggml_backend_tensor_set(w, quant->data, 0, ggml_nbytes(quant));
+        if (r4 && !w->extra) {
+            printf("FAIL: %s did not repack\n", ggml_type_name(type));
+            ++g_failures;
+            ggml_backend_buffer_free(wb);
+            ggml_free(wctx);
+            ggml_free(ctx);
+            return;
+        }
+    }
+
+    auto * norm = ggml_rms_norm(ctx, x, 1e-5f);
+    auto * act = with_mul ? ggml_mul(ctx, norm, scale) : norm;
+    ggml_tensor * out;
+    if (expert) {
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, rows);
+        memset(ids->data, 0, ggml_nbytes(ids));
+        auto * act_expert = ggml_reshape_3d(ctx, act, k, 1, rows);
+        out = ggml_mul_mat_id(ctx, w, act_expert, ids);
+    } else {
+        out = ggml_mul_mat(ctx, w, act);
+    }
+    auto * graph = ggml_new_graph_custom(ctx, 32, false);
+    ggml_build_forward_expand(graph, out);
+    ggml_tensor * obs = nullptr;
+    if (shared) {
+        obs = ggml_scale(ctx, act, 0.75f);
+        ggml_build_forward_expand(graph, obs);
+    }
+
+    const ggml_type dot = ggml_get_type_traits_cpu(type)->vec_dot_type;
+    const size_t stride = r4 ? norm_r4_stride(type, k) : ggml_row_size(dot, k);
+    const size_t bytes = stride*rows;
+    std::vector<uint8_t> expected(bytes, 0x5A), expected_logits(ggml_nbytes(out));
+    std::vector<uint8_t> expected_act(ggml_nbytes(act)), expected_obs;
+    std::vector<uint8_t> work;
+    set_reuse(true);
+    for (bool enabled : {false, true}) {
+        set_norm_pack(enabled);
+        auto plan = ggml_graph_plan(graph, n_threads, nullptr);
+        work.assign(plan.work_size, 0x5A);
+        plan.work_data = work.data();
+        memset(act->data, 0x5A, ggml_nbytes(act));
+        GGML_ASSERT(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS);
+        if (!enabled) {
+            memcpy(expected_logits.data(), out->data, expected_logits.size());
+            memcpy(expected_act.data(), act->data, expected_act.size());
+            if (obs) {
+                expected_obs.resize(ggml_nbytes(obs));
+                memcpy(expected_obs.data(), obs->data, expected_obs.size());
+            }
+            if (r4) {
+                // Task 018 reserves four slots; the disabled R4 kernel's activation
+                // scratch follows them, aligned to 64 B (the real consumer quantizer).
+                memcpy(expected.data(), align64(work.data() + 4*plan.src1_pack_size), bytes);
+            } else {
+                auto from_float = ggml_get_type_traits_cpu(dot)->from_float;
+                for (int64_t row = 0; row < rows; ++row) {
+                    from_float((float *) act->data + row*k, expected.data() + row*stride, k);
+                }
+            }
+        } else {
+            const bool pack_ok = plan.src1_pack_size >= bytes + 64 &&
+                memcmp(align64(work.data()), expected.data(), bytes) == 0;
+            const bool output_ok = memcmp(out->data, expected_logits.data(), expected_logits.size()) == 0;
+            const bool kept = shared || expert || (!r4 && rows > 16);
+            const bool act_ok = kept ?
+                memcmp(act->data, expected_act.data(), expected_act.size()) == 0 :
+                std::all_of((const uint8_t *) act->data, (const uint8_t *) act->data + expected_act.size(),
+                    [](uint8_t v) { return v == 0x5A; });
+            const bool obs_ok = !obs || memcmp(obs->data, expected_obs.data(), expected_obs.size()) == 0;
+            printf("norm-pack %s %s rows=%lld t=%d mul=%d shared=%d expert=%d: bytes=%s logits=%s F32=%s\n",
+                ggml_type_name(type), r4 ? "R4" : "plain", (long long) rows, n_threads, with_mul, shared, expert,
+                pack_ok ? "ok" : "FAIL", output_ok ? "ok" : "FAIL", act_ok && obs_ok ? "ok" : "FAIL");
+            if (!pack_ok || !output_ok || !act_ok || !obs_ok) {
+                ++g_failures;
+            }
+        }
+    }
+    if (wb) {
+        ggml_backend_buffer_free(wb);
+        ggml_free(wctx);
+    }
+    ggml_free(ctx);
+    set_norm_pack(true);
+}
+
 int main(int argc, char ** argv) {
     int n_threads = 2;
+    bool numa = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--nthreads") == 0 && i + 1 < argc) {
             n_threads = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--numa") == 0 && i + 1 < argc && strcmp(argv[i + 1], "replicate") == 0) {
+            numa = true;
+            ++i;
         } else {
-            printf("usage: %s [--nthreads N]\n", argv[0]);
+            printf("usage: %s [--nthreads N] [--numa replicate]\n", argv[0]);
             return 2;
         }
     }
@@ -381,6 +535,16 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
+    if (numa) {
+        ggml_numa_init(GGML_NUMA_STRATEGY_REPLICATE);
+    }
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    const auto repack = find_repack_buft();
+    const auto replica = numa ? ggml_backend_cpu_numa_repl_buffer_type() : nullptr;
+    if (numa && !replica) {
+        printf("FAIL: NUMA replication unavailable\n");
+        return 1;
+    }
     printf("test-src1-pack-reuse: packed src1 reuse on, references with reuse off (main's path), max n_threads = %d\n",
            n_threads);
 
@@ -393,6 +557,26 @@ int main(int argc, char ** argv) {
         test_mul_mat_id_tiled(t);
     }
     test_shared_src1(n_threads, true);
+    for (int t = 1; t <= n_threads; ++t) {
+        for (int64_t rows : {1, 2, 7, 64}) {
+            for (bool mul : {false, true}) {
+                test_norm_pack(t, rows, GGML_TYPE_Q8_0, replica, false, mul, true);
+                test_norm_pack(t, rows, GGML_TYPE_Q4_K, replica, false, mul, false);
+                test_norm_pack(t, rows, GGML_TYPE_Q4_K, nullptr, false, mul, false, true);
+                if (repack) {
+                    for (auto type : { GGML_TYPE_MXFP4, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL,
+                                       GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS }) {
+                        test_norm_pack(t, rows, type, repack, true, mul, rows == 7);
+                        test_norm_pack(t, rows, type, repack, true, mul, false, true);
+                    }
+                }
+            }
+        }
+    }
+    ggml_backend_free(backend);
+    if (!repack) {
+        printf("R4 tests skipped (CPU_REPACK unavailable)\n");
+    }
 
     printf("result digest: %016llx\n", (unsigned long long) g_digest);
 

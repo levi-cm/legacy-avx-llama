@@ -4355,7 +4355,8 @@ template <ggml_rms_norm_fuse_op FUSE_OP>
 static void ggml_compute_forward_rms_norm_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst_rms_norm,
-        ggml_tensor * dst_fused = nullptr) {
+        ggml_tensor * dst_fused = nullptr,
+        const ggml_cpu_norm_pack * packs = nullptr, int n_packs = 0, bool keep_f32 = true) {
 
     const ggml_tensor * src0 = dst_rms_norm->src[0];
     const ggml_tensor * src1 = nullptr;
@@ -4379,10 +4380,30 @@ static void ggml_compute_forward_rms_norm_f32(
     memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
 
-    // TODO: optimize
+    // For TG, one row would otherwise serialize the entire quantizer on thread 0.
+    // A small team repeats the RMS reduction in the original order and divides
+    // the 256-element chunks. If F32 writes alias either input, keep the original
+    // row ownership: another worker must not read a row that we are modifying.
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const uintptr_t a0 = (uintptr_t) a->data, b0 = (uintptr_t) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    const bool can_split = n_packs > 0 &&
+        (!keep_f32 || (!overlaps(dst, src0) && (!src1 || !overlaps(dst, src1))));
+    const int teams = can_split ? (int) std::min<int64_t>(nth, ne01) : nth;
+    const int team = ith % teams;
+    const int rank = ith / teams;
+    const int workers = std::min(4, (nth - team + teams - 1) / teams);
+    const int64_t chunks = (ne00 + 255)/256;
+    const int64_t chunk0 = chunks*rank/workers;
+    const int64_t chunk1 = chunks*(rank + 1)/workers;
+    if (rank >= workers || (n_packs > 0 && chunk0 == chunk1)) {
+        return;
+    }
+
     for (int64_t i03 = 0; i03 < ne03; i03++) {
         for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
+            for (int64_t i01 = team; i01 < ne01; i01 += teams) {
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
                 const ggml_float sum = ggml_vec_sum_sq_f32(ne00, x);
@@ -4394,6 +4415,44 @@ static void ggml_compute_forward_rms_norm_f32(
                 assert(scale > 0.0f);
 
                 float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
+
+                if (n_packs > 0) {
+                    const float * w = nullptr;
+                    if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
+                        w = (const float *) ((const char *) src1->data +
+                            (i01 % ne11)*nb11 + (i02 % ne12)*nb12 + (i03 % ne13)*nb13);
+                    }
+                    // All supported activation formats use 32- or 256-element blocks.
+                    // A common 256-float chunk is enough for every quantizer, with no F32
+                    // tensor round-trip. Keep the exact (x * scale) * w association.
+                    const int64_t row = i01 + ne01*(i02 + ne02*i03);
+                    float tmp[256];
+                    for (int64_t i00 = chunk0*256; i00 < chunk1*256; i00 += 256) {
+                        const int64_t n = std::min<int64_t>(256, ne00 - i00);
+                        memcpy(tmp, x + i00, n*sizeof(float));
+                        ggml_vec_scale_f32(n, tmp, scale);
+                        if (w) {
+                            for (int64_t k = 0; k < n; ++k) {
+                                tmp[k] *= w[i00 + k];
+                            }
+                        }
+                        for (int p = 0; p < n_packs; ++p) {
+                            const ggml_cpu_norm_pack & pack = packs[p];
+                            char * packed_row = (char *) pack.data + row*pack.stride;
+                            const int64_t b0 = i00 / pack.r4.block_size;
+                            const int64_t b1 = b0 + n / pack.r4.block_size;
+                            if (pack.from_float) {
+                                pack.from_float(tmp, packed_row + b0*pack.block_bytes, n);
+                            } else {
+                                pack.r4.quantize(tmp, packed_row, b0, b1);
+                            }
+                        }
+                        if (keep_f32) {
+                            memcpy(y + i00, tmp, n*sizeof(float));
+                        }
+                    }
+                    continue;
+                }
 
                 if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
                     const int64_t i11 = i01 % ne11;
@@ -4487,6 +4546,15 @@ void ggml_compute_forward_rms_norm(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+void ggml_compute_forward_rms_norm_packed(const ggml_compute_params * params,
+        ggml_tensor * norm, ggml_tensor * mul, const ggml_cpu_norm_pack * packs, int n_packs, bool keep_f32) {
+    if (mul) {
+        ggml_compute_forward_rms_norm_f32<GGML_RMS_NORM_FUSE_OP_MUL>(params, norm, mul, packs, n_packs, keep_f32);
+    } else {
+        ggml_compute_forward_rms_norm_f32<GGML_RMS_NORM_FUSE_OP_NONE>(params, norm, nullptr, packs, n_packs, keep_f32);
     }
 }
 
