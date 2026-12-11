@@ -3743,11 +3743,7 @@ static void ggml_compute_forward_swiglu_clamp_f32(const ggml_compute_params * pa
             src1_p += swapped ? 0 : nc;
         }
 
-        for (int k = 0; k < nc; k++) {
-            const float gate = std::min(src0_p[k], limit);
-            const float up   = std::clamp(src1_p[k], -limit, limit);
-            dst_p[k]         = gate / (1.f + expf(-gate)) * up;
-        }
+        ggml_vec_swiglu_clamp_f32(nc, dst_p, src0_p, src1_p, limit);
 
 #ifndef NDEBUG
         for (int k = 0; k < nc; k++) {
