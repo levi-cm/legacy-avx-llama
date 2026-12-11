@@ -1930,7 +1930,8 @@ static std::vector<llama_numa_profile_node> numa_load_nodes(int n, const char * 
 }
 
 static uint64_t numa_load_verify(const llama_model_loader & ml, const llama_model_params & params,
-                                 const llama_hparams & hparams, llm_arch arch, int n) {
+                                 const llama_hparams & hparams, llm_arch arch, int n,
+                                 std::vector<uint64_t> & used, std::vector<uint64_t> & avail) {
     auto nodes = numa_load_nodes(n, params.numa_plan_profile, params.numa_plan_dry_run);
     std::vector<llama_numa_load_item> items;
     for (const auto & entry : ml.ctx_map) {
@@ -2037,6 +2038,11 @@ static uint64_t numa_load_verify(const llama_model_loader & ml, const llama_mode
         // Always show the actionable refusal alongside the synchronous plan summary.
         std::fprintf(stderr, "%s\n", error);
         throw std::runtime_error(error);
+    }
+    used = budget.used;
+    avail.clear();
+    for (const auto & node : nodes) {
+        avail.push_back(node.mem_bytes - (node.mem_bytes / 20 + (node.mem_bytes % 20 != 0))); // D20 5 % margin
     }
     return kv;
 }
@@ -2223,7 +2229,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     load_prec_policy(ml);
 
     if (plan_numa && (!ml.no_alloc || params.numa_plan_dry_run)) {
-        numa_plan_kv_reserve = numa_load_verify(ml, params, hparams, arch, numa_nodes);
+        numa_plan_kv_reserve = numa_load_verify(ml, params, hparams, arch, numa_nodes, numa_plan_used, numa_plan_avail);
         if (params.numa_plan_dry_run) {
             return true; // no mmap, no weight allocation, no tensor reads
         }

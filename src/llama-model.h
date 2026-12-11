@@ -842,7 +842,11 @@ struct llama_model {
     // hy_v4_flash Engram: n_modules*ngram_size hash multipliers, more than hparams.ple_layer_multipliers holds
     std::vector<uint64_t> engram_multipliers;
 
-    // task 076: KV bytes the NUMA load plan reserved on every node (one CPU_NUMA_KV replica each), 0 = no plan
+    // task 076: the NUMA load plan (empty = no plan): weight bytes planned on each node, each node's RAM after the
+    // 5 % margin, and the KV estimate reserved on every node at load. The context repeats the per-node check with
+    // its exact KV bytes (one CPU_NUMA_KV copy per node) before it allocates the caches.
+    std::vector<uint64_t> numa_plan_used;
+    std::vector<uint64_t> numa_plan_avail;
     uint64_t numa_plan_kv_reserve = 0;
 
     struct ggml_tensor * tok_embd   = nullptr;

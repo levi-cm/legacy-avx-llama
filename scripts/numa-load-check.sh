@@ -58,13 +58,9 @@ for arch in deepseek41 glm-dsa; do
             echo "$stem: no Engram table in the plan" >&2
             exit 1
         fi
-        # Task 076: KV caches replicated per node, actual per-node bytes within the plan's reserve.
+        # Task 076: KV caches replicated per node; the context re-checks the plan with its exact KV bytes.
         grep -q 'numa-trace: CPU_NUMA_KV' "$stem.new.log"
-        grep -q 'KV actual=[0-9]* bytes per node (CPU_NUMA_KV' "$stem.new.log"
-        if grep -q 'EXCEEDS the load plan' "$stem.new.log"; then
-            echo "$stem: KV larger than the plan's reserve" >&2
-            exit 1
-        fi
+        grep -q "KV actual=[0-9]* bytes per node (CPU_NUMA_KV, x$n).*: fits" "$stem.new.log"
         cmp "$stem.new.bin" "$OUT/$arch-off.bin"
         if [ "$n" != 1 ]; then
             GGML_NUMA_REPL_MAX_MIB=4096 bash scripts/oracle-run.sh --timeout 300 -- "$BIN" "${args[@]}" \
@@ -74,6 +70,44 @@ for arch in deepseek41 glm-dsa; do
         echo "$arch fake $n: dry/live placement, NUMA trace, Engram rows, KV replicas, logits exact vs NUMA off (2/4: vs legacy cap)"
     done
 done
+
+# Task 076: a fixture where the weights + the load-time KV estimate fit, but weights + the exact KV copy
+# per node do not, must be refused by the context before the KV caches are allocated.
+log="$OUT/deepseek41-n4.new.log"
+planned=$(grep -oE 'node [0-9]+: free=[0-9]+ budget=[0-9]+ planned=[0-9]+' "$log" | sed 's/.*planned=//' | sort -n | tail -1)
+kv_line=$(grep -oE 'KV actual=[0-9]+ bytes per node .*load-time estimate=[0-9]+' "$log" | head -1)
+kv_act=$(echo "$kv_line" | sed -E 's/KV actual=([0-9]+).*/\1/')
+kv_est=$(echo "$kv_line" | sed -E 's/.*load-time estimate=([0-9]+)/\1/')
+if [ -n "$planned" ] && [ -n "$kv_act" ] && [ -n "$kv_est" ] && [ "$kv_act" -gt "$kv_est" ]; then
+    python - "$FIX/target-4node-v1.json" "$OUT/kv-tight.json" "$planned" "$kv_est" "$kv_act" <<'PY'
+import json, sys
+src, dst, planned, est, act = sys.argv[1], sys.argv[2], *map(int, sys.argv[3:])
+with open(src, encoding="utf-8") as f:
+    p = json.load(f)
+avail = planned + (est + act) // 2          # weights + estimate fit, weights + exact KV do not
+mem = avail * 20 // 19 + 20                 # invert the 5 % margin (rounded up)
+for n in p["topology"]["nodes"]:
+    n["mem_bytes"] = mem
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(p, f)
+PY
+    export GGML_NUMA_FAKE_NODES=4 GGML_NUMA_TRACE=1
+    if bash scripts/oracle-run.sh --timeout 120 -- "$BIN" -m "$MODELS/tiny-deepseek41-f32-mxfp4-moe.gguf" \
+        --numa replicate --tune-profile "$OUT/kv-tight.json" -t 2 --threads-batch 2 --ctx-size 128 \
+        --batch-size 128 --ubatch-size 128 --fit off --no-warmup --log-verbosity 4 --no-log-prefix \
+        -f scripts/tiny-models/kld-text.txt --chunks 1 > "$OUT/kv-refusal.log" 2>&1; then
+        echo "expected the context to refuse the KV caches" >&2
+        exit 1
+    fi
+    grep -q "NUMA plan: the KV caches do not fit" "$OUT/kv-refusal.log"
+    if grep -q "numa-trace: CPU_NUMA_KV" "$OUT/kv-refusal.log"; then
+        echo "KV refusal happened after the caches were allocated" >&2
+        exit 1
+    fi
+    echo "KV-tight fixture: load plan fits (estimate $kv_est), context refused exact KV $kv_act before allocating it"
+else
+    echo "KV-tight fixture skipped: exact KV ($kv_act) <= load-time estimate ($kv_est)"
+fi
 
 # A deliberately constrained fixture must refuse before any data mapping/allocation.
 python - "$FIX/target-4node-v1.json" "$OUT/too-small.json" <<'PY'
