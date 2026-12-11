@@ -18,36 +18,68 @@ python tools/costmodel.py --selftest          # asserts against docs/research + 
 python tools/costmodel.py --scenarios         # the task-021 item-4 grid + recommendation
 ```
 
-### Feeding a real measurement back in: `calibrate.py` (task 038)
+### Calibrating from the field kit (task 088)
 
-`docs/research/op-profile.md` describes the opt-in per-op profile the field kit captures on the
-real box. `tools/costmodel/calibrate.py` (stdlib only) is the bridge from that profile back into
-this model:
+Unpack the owner's redacted `report.tar.gz` into a directory. Pass that directory to the
+stdlib-only calibration tool and use the new target file for subsequent projections.
 
+```bash
+mkdir -p field-report
+tar -xzf report.tar.gz -C field-report
+python tools/costmodel/calibrate.py field-report --output owner-target.json
+python tools/costmodel.py --target owner-target.json --m1-budget
 ```
+
+`--json` emits the comparison as JSON. `--target` on the calibrator selects the prior.
+`--output` requires a new file, so the input report and shipped target can be reused.
+The output includes the kit commit, GGUF basename, prior and fitted values, and run-scoped rates
+under `calibration`. The model reads the fitted hardware constants directly from their usual
+locations in the target JSON.
+
+| Target constant | Measurement in `profile.json` |
+|---|---|
+| Local bandwidth per socket and total | Mean and sum of the four eight-thread local reads. The total assumes balanced, concurrent local streaming. The bandwidth matrix diagonal is a fallback. |
+| Single-core local bandwidth | Mean of the four one-thread local reads |
+| One- and two-hop remote read bandwidth | Mean of the eight-thread cross-socket matrix cells by hop. The NUMA distance matrix must identify two near peers and one far peer for each socket. |
+| Hierarchical barrier | Mean time per round for the four-node, 32-thread, one-thread-per-core tune point, converted from ns to µs |
+
+Missing or unusable samples retain the prior. Pairwise remote reads give no measurement of
+raw or payload QPI link capacity or of simultaneous readers served by one node. The model
+continues to use the priors for those quantities and uses its hierarchical barrier setting
+as a shared approximation for 32- and 64-thread projections.
+
+Each batch-1 `op-profile/*.json` gets its own comparison by ggml op class. The read estimate is
+`1000 × logical GB/token / (nodes × local GB/s/node)` in ms per decode graph. The signed span
+residual is measured span minus that estimate. It can reflect compute, remote placement,
+cache reuse or imbalance. For profiles with the matching 32-thread hierarchical configuration,
+the barrier budget is `nodes_per_token × barrier_us / 1000`. The gap residual compares that
+budget to the observed thread-0 barrier/idle gap. Gaps can overlap spans, so the two residuals
+cannot be added to get graph wall time.
+
+The output records effective logical GB/s and mean span µs per graph node for each eligible
+`real-*` run. These are measurements of the specific model, threads, and NUMA/barrier mode.
+The cost model keeps its static compute rates because the spans mix compute, cache and memory.
+The kit's short decode trace and the unprofiled TG/PP bench matrix answer different questions.
+Use the bench and NUMA self-check files alongside the comparison when interpreting residuals.
+The profiler fields and timing caveats are documented in [op-profile.md](../../docs/research/op-profile.md).
+
+Emulated, dev and unverified-topology reports can be inspected for structure. They cannot write
+a calibrated target. A standalone `REPORT.md` can identify its listed runs. The raw JSON is
+required for numeric calibration.
+
+The single-profile diagnostic from task 038 still supports the model inventory cross-check.
+
+```bash
 python tools/costmodel/calibrate.py report/op-profile/real-distribute-hier.json
 python tools/costmodel/calibrate.py report/op-profile/real-replicate-hier.json \
     --model dsv41 --profile-key d26 --ctx 131072
-python tools/costmodel/calibrate.py --selftest      # checks its own arithmetic (12 checks)
+python tools/costmodel/calibrate.py --selftest
+python -B tools/costmodel/test_calibration.py
 ```
 
-It prints, per token:
-
-1. **measured vs modelled per op** — `weight GB / (nodes x bw_local_per_socket_gbps)` plus one
-   `sync.barrier_us` per node, next to the measured ms and the measured effective GB/s per node;
-2. **the effective per-node read bandwidth** the run achieved (measured GB over the memory part of
-   the token) as a percentage of the model's 30 GB/s, and the **mean barrier/idle gap per node**
-   next to `sync.barrier_us` — i.e. exactly the two constants a first real report should replace;
-3. with `--model`, **measured weight bytes per layer role** (`attn`, `experts`, `shared`, `head`,
-   `indexer`, `engram`, `mhc`, `router`, `ffn`) next to the model's components by class
-   (`attn`+`compressor`, `experts`, `shared`, `head`+`embed`, `indexer`, `engram*`, `mhc`, `gate`,
-   `misc`). The model's attention class also contains the KV/indexer *scan* reads, which are not
-   weight reads, so a difference there is expected and labelled.
-
-`--json` emits the same data for scripting; `--nodes`, `--bw-gbs` and `--barrier-us` override the
-constants (defaults come from `target.json` and from the profile's own NUMA node count). A profile
-of a tiny dev model is explicitly flagged as a format check: the byte columns are only a
-calibration when the profile came from the model the config describes.
+`--nodes`, `--bw-gbs` and `--barrier-us` override the single-profile comparison defaults. For the
+role inventory comparison, choose the matching GGUF quantization and effective context. The
+model's attention and indexer reads include traffic beyond the weight bytes counted by the profiler.
 
 ### Expert prefetch after top-k: `expert_prefetch.py` (task 051)
 
