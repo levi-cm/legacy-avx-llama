@@ -34,7 +34,7 @@ nothing.
 | # | stage | what happens | rough time |
 |---|---|---|---|
 | 1 | probe | CPU flags, NUMA topology and distances, DIMM speed, BIOS/board, kernel knobs (numa_balancing, THP, governor, C-states), RAM/disk. Flags known-bad settings with the BIOS/kernel fix. | < 1 min |
-| 2 | deps | `apt-get install build-essential cmake git python3 numactl` (skipped without `--yes`, or with `--skip-apt`) | 1–5 min |
+| 2 | deps | `apt-get install build-essential cmake git python3 python3-numpy numactl` (skipped without `--yes`, or with `--skip-apt`) | 1–5 min |
 | 3 | build | cmake Release, `-march=sandybridge`, `GGML_NATIVE=OFF`, AVX2/FMA/F16C/BMI2/AVX-512 off, into `build-kit/` | 5–20 min |
 | 4 | scan | `docs/toolchain/snb_scan.py` over every built binary: rejects AVX2/FMA/F16C/BMI/LZCNT/AVX-512 | < 1 min |
 | 5 | tests | `test-quantize-fns` + `scripts/tbo.sh --native-subset` (CPU backend vs its own reference implementation) + `scripts/gate.sh --quick` as a cross-check | 5–15 min |
