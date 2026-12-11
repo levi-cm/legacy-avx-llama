@@ -587,6 +587,11 @@ extern int ggml_cpu_numa_repl_n;
 void         ggml_cpu_numa_repl_init(int n_real_nodes);
 bool         ggml_cpu_numa_repl_is_fake(void);
 const void * ggml_cpu_numa_repl_data(const struct ggml_tensor * t, int ith);
+// task 056: sysfs id of engine node k (ggml-cpu.c; nodes outside the process affinity are dropped, so
+// k == id only on an unrestricted box), and the placement self-check (numa-repl.cpp): samples the pages of
+// every region mbind-ed since the last call and prints one "NUMA-CHECK" line; no-op when nothing is new
+int  ggml_cpu_numa_node_id(int k);
+void ggml_cpu_numa_placement_check(void);
 
 // data pointer a compute thread should read a weight (src0) from: its node's replica when the
 // tensor lives in a CPU_NUMA_REPL buffer (or a CPU_NUMA_KV buffer, task 055), else t->data. Replicas are

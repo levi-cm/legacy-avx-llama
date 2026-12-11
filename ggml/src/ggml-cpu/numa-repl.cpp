@@ -61,7 +61,10 @@
 #include "traits.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -183,23 +186,114 @@ static inline char * numa_repl_ptr(const numa_repl_buffer_context * ctx, const g
 #    ifndef MPOL_BIND
 #        define MPOL_BIND 2
 #    endif
-// bind [p, p + sz) (page-aligned start) to `node`; false + warning if the kernel refuses
-static bool numa_mbind_range(void * p, size_t sz, int node) {
+
+// --- placement self-check (task 056) ---------------------------------------------------------------
+// Every region numa_mbind_range binds (or fails to bind) is recorded with the node it is meant for;
+// ggml_cpu_numa_placement_check (called after a graph, see ggml_numa_selfcheck in ggml-cpu.c) samples
+// up to 8 pages of each new region with move_pages(2) in query mode and reports where they really are.
+// That catches every silent fallback (mbind refused, cgroup mems, first touch on the loader's node).
+struct numa_bound_region {
+    char * p;
+    size_t len;     // bytes that hold data (the mbind range may be longer: 2 MiB rounding)
+    int    node;    // sysfs node it is meant for
+    char   kind;    // 'r' replica, 's' expert part
+    bool   bound;   // mbind succeeded
+    bool   checked;
+};
+static std::mutex                     g_bound_mtx;
+static std::vector<numa_bound_region> g_bound;
+static std::atomic<bool>              g_bound_new{false}; // set under g_bound_mtx, read as a cheap hint
+static int                            g_mbind_failed = 0;
+
+static void numa_bound_add(void * p, size_t len, int node, char kind, bool bound) {
+    std::lock_guard<std::mutex> lock(g_bound_mtx);
+    g_bound.push_back({ (char *) p, len, node, kind, bound, false });
+    g_bound_new = true;
+    g_mbind_failed += bound ? 0 : 1;
+}
+
+static void numa_bound_remove(void * p, size_t len) {
+    std::lock_guard<std::mutex> lock(g_bound_mtx);
+    const char * lo = (const char *) p;
+    g_bound.erase(std::remove_if(g_bound.begin(), g_bound.end(),
+                                 [&](const numa_bound_region & r) { return r.p >= lo && r.p < lo + len; }),
+                  g_bound.end());
+}
+
+// bytes node `sys_node` can still give without swapping: MemFree + file pages (clean page cache, e.g. the GGUF
+// mmap, is reclaimed for a bound allocation); -1 = unknown
+static double numa_node_avail_bytes(int sys_node) {
+    char path[96];
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", sys_node);
+    FILE * f = fopen(path, "r");
+    if (f == nullptr) {
+        return -1.0;
+    }
+    char   line[256];
+    double kb = 0;
+    bool   any = false;
+    while (fgets(line, sizeof(line), f)) {
+        int    id = 0;
+        char   key[64];
+        double v = 0;
+        if (sscanf(line, "Node %d %63[^:]: %lf", &id, key, &v) == 3 &&
+            (strcmp(key, "MemFree") == 0 || strcmp(key, "Active(file)") == 0 || strcmp(key, "Inactive(file)") == 0)) {
+            kb += v;
+            any = true;
+        }
+    }
+    fclose(f);
+    return any ? kb * 1024.0 : -1.0;
+}
+
+// bind [p, p + sz) (page-aligned start) to engine node `node` (sysfs node ggml_cpu_numa_node_id(node));
+// `used` bytes from p hold data (self-check range). false + warning (first few) if the kernel refuses.
+static bool numa_mbind_range(void * p, size_t sz, int node, size_t used, char kind) {
+    const int sys_node = ggml_cpu_numa_node_id(node);
+    {
+        // task 056: MPOL_BIND never spills to another node: when the node runs out, the kernel OOM-kills the
+        // process (no error from mbind, no message from us). Warn once per node before that can happen.
+        // The sum bound to the node is compared with what the node had at its first binding (regions are bound
+        // before the loader writes them, so the current free memory would not count the earlier ones).
+        static bool   warned[128] = {};
+        static double avail0[128] = {};
+        static double sum[128]    = {};
+        if (sys_node >= 0 && sys_node < 128) {
+            if (avail0[sys_node] == 0) {
+                const double a = numa_node_avail_bytes(sys_node);
+                avail0[sys_node] = a > 0 ? a : -1.0;
+            }
+            sum[sys_node] += (double) used;
+            if (avail0[sys_node] > 0 && sum[sys_node] > avail0[sys_node] && !warned[sys_node]) {
+                warned[sys_node] = true;
+                fprintf(stderr, "NUMA-CHECK WARN memory: %.2f GiB bound to node %d, which had %.2f GiB free + page "
+                        "cache: MPOL_BIND does not spill to other nodes - the kernel OOM-kills the process when the "
+                        "node is full (fewer replicas: GGML_NUMA_REPL_MAX_MIB, or free memory on that node)\n",
+                        sum[sys_node] / 1073741824.0, sys_node, avail0[sys_node] / 1073741824.0);
+            }
+        }
+    }
 #    if defined(SYS_mbind)
     unsigned long mask[2] = { 0, 0 };
-    mask[node / (8 * sizeof(unsigned long))] |= 1UL << (node % (8 * sizeof(unsigned long)));
+    GGML_ASSERT(sys_node >= 0 && sys_node < (int) (8 * sizeof(mask)));
+    mask[sys_node / (8 * sizeof(unsigned long))] |= 1UL << (sys_node % (8 * sizeof(unsigned long)));
     // maxnode is the number of bits the kernel reads (+1 like libnuma)
     const long rc = syscall(SYS_mbind, p, sz, MPOL_BIND, mask, (unsigned long) (8 * sizeof(mask) + 1), 0UL);
+    const int err = errno;
+    numa_bound_add(p, used, sys_node, kind, rc == 0);
     if (rc != 0) {
-        GGML_LOG_WARN("%s: mbind(node %d, %zu bytes) failed: %s\n",
-            __func__, node, sz, strerror(errno));
+        static int n_warned = 0;
+        if (n_warned++ < 4) {
+            GGML_LOG_WARN("%s: mbind(node %d, %zu bytes) failed: %s%s\n",
+                __func__, sys_node, sz, strerror(err), n_warned == 4 ? " (further failures: see NUMA-CHECK placement)" : "");
+        }
         return false;
     }
     return true;
 #    else
-    GGML_UNUSED(p);
     GGML_UNUSED(sz);
-    GGML_LOG_WARN("%s: SYS_mbind not available for node %d\n", __func__, node);
+    numa_bound_add(p, used, sys_node, kind, false);
+    GGML_LOG_WARN("%s: SYS_mbind not available for node %d\n", __func__, sys_node);
     return false;
 #    endif
 }
@@ -216,8 +310,9 @@ static void * numa_repl_alloc_bound(size_t size, int node, size_t * map_size) {
 #    ifdef MADV_HUGEPAGE
     madvise(p, sz, MADV_HUGEPAGE);
 #    endif
-    if (node >= 0 && !numa_mbind_range(p, sz, node) && ggml_cpu_numa_repl_n > 1) {
+    if (node >= 0 && !numa_mbind_range(p, sz, node, size, 'r') && ggml_cpu_numa_repl_n > 1) {
         // The load planner's per-node budget only holds with the requested binding.
+        numa_bound_remove(p, sz);
         munmap(p, sz);
         return nullptr;
     }
@@ -243,6 +338,7 @@ static void numa_repl_free_one(void * p, size_t size, size_t map_size) {
     }
 #if defined(__linux__)
     if (map_size != 0) {
+        numa_bound_remove(p, map_size);
         munmap(p, map_size);
         return;
     }
@@ -905,7 +1001,7 @@ static enum ggml_status numa_shard_buffer_init_tensor(ggml_backend_buffer_t buff
         for (int k = 0; k < n; ++k) {
             const size_t o0 = ggml_cpu_numa_shard_part_offset(tensor, n, k);
             const size_t o1 = ggml_cpu_numa_shard_part_offset(tensor, n, k + 1);
-            if (o1 > o0 && !numa_mbind_range((char *) tensor->data + o0, o1 - o0, k) &&
+            if (o1 > o0 && !numa_mbind_range((char *) tensor->data + o0, o1 - o0, k, o1 - o0, 's') &&
                     ggml_cpu_numa_shard_n > 1) {
                 return GGML_STATUS_ALLOC_FAILED;
             }
@@ -1138,6 +1234,109 @@ static void numa_kernel_trace_print(void) {
     }
 }
 
+// --- placement self-check (task 056) ---------------------------------------------------------------
+
+void ggml_cpu_numa_placement_check(void) {
+#if defined(__linux__) && defined(SYS_move_pages)
+    static bool first = true;
+    if (first && g_repl_mbind && ggml_cpu_numa_repl_n > 1) {
+        first = false;
+        std::lock_guard<std::mutex> lock(g_bound_mtx);
+        if (g_bound.empty()) {
+            // --numa replicate on a real multi-node box, yet the first graph ran without any weight in a NUMA buffer
+            fprintf(stderr, "NUMA-CHECK WARN placement: --numa replicate is on (%d nodes) but no weight was placed in "
+                    "CPU_NUMA_REPL / CPU_NUMA_SHARD (all weights x1: model not loaded yet, or every weight was taken by "
+                    "another buffer type)\n", ggml_cpu_numa_repl_n);
+        }
+    }
+    if (!g_bound_new) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_bound_mtx);
+    g_bound_new = false;
+
+    constexpr int    k_samples = 8;
+    constexpr size_t k_page    = 4096;
+    std::vector<void *>  pages;
+    std::vector<int>     want;
+    size_t n_regions = 0, n_repl = 0, n_part = 0;
+    double bytes_repl = 0, bytes_part = 0;
+    for (numa_bound_region & r : g_bound) {
+        if (r.checked || r.len == 0) {
+            continue;
+        }
+        r.checked = true;
+        n_regions++;
+        (r.kind == 'r' ? n_repl : n_part)++;
+        (r.kind == 'r' ? bytes_repl : bytes_part) += (double) r.len;
+        const size_t n_pages = (r.len + k_page - 1) / k_page;
+        const size_t n_s     = std::min<size_t>(k_samples, n_pages);
+        for (size_t i = 0; i < n_s; ++i) {
+            const size_t pg = n_s > 1 ? i * (n_pages - 1) / (n_s - 1) : 0;
+            pages.push_back(r.p + pg * k_page);
+            want.push_back(r.node);
+        }
+    }
+    if (pages.empty()) {
+        return;
+    }
+    std::vector<int> status(pages.size(), INT32_MIN);
+    const long rc = syscall(SYS_move_pages, 0, (unsigned long) pages.size(), pages.data(), nullptr, status.data(), 0);
+    if (rc != 0) {
+        fprintf(stderr, "NUMA-CHECK WARN placement: move_pages query failed (%s): placement of %zu bound region(s) "
+                "not verified, mbind failures %d\n", strerror(errno), n_regions, g_mbind_failed);
+        return;
+    }
+    // where the sampled pages of each wanted node really are
+    int    n_ok = 0, n_wrong = 0, n_absent = 0, n_err = 0;
+    int    wrong_from[GGML_NUMA_REPL_MAX_NODES * 16] = {};
+    int    wrong_to[GGML_NUMA_REPL_MAX_NODES * 16]   = {};
+    size_t n_pairs = 0;
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const int got = status[i];
+        if (got == want[i]) {
+            n_ok++;
+        } else if (got == -ENOENT) {
+            n_absent++; // never touched (no data written there yet)
+        } else if (got < 0) {
+            n_err++;
+        } else {
+            n_wrong++;
+            size_t j = 0;
+            while (j < n_pairs && !(wrong_from[j] == want[i] && wrong_to[j] == got)) {
+                j++;
+            }
+            if (j == n_pairs && n_pairs < sizeof(wrong_from) / sizeof(wrong_from[0])) {
+                wrong_from[n_pairs] = want[i];
+                wrong_to[n_pairs]   = got;
+                n_pairs++;
+            }
+        }
+    }
+    char where[256] = "";
+    for (size_t j = 0; j < n_pairs; ++j) {
+        snprintf(where + strlen(where), sizeof(where) - strlen(where), "%snode %d -> node %d", j ? ", " : " (", wrong_from[j], wrong_to[j]);
+    }
+    if (n_pairs > 0) {
+        snprintf(where + strlen(where), sizeof(where) - strlen(where), ")");
+    }
+    const char * level = (n_wrong > 0 || g_mbind_failed > 0) ? "FAIL" : (n_ok == 0 ? "WARN" : "OK");
+    // a model load binds once; programs that allocate weights repeatedly (tests, adapters) would print a clean
+    // result per allocation: after two OK lines only problems are printed
+    static int n_ok_printed = 0;
+    if (strcmp(level, "OK") == 0 && n_ok_printed++ >= 2) {
+        return;
+    }
+    fprintf(stderr, "NUMA-CHECK %s placement: %zu region(s) checked (%zu replica(s), %.2f GiB; %zu expert part(s), %.2f GiB), "
+            "mbind failed %d; sampled %zu page(s): %d on their node, %d on another node%s, %d not resident, %d error(s)%s\n",
+            level, n_regions, n_repl, bytes_repl / (1u << 30), n_part, bytes_part / (1u << 30), g_mbind_failed,
+            pages.size(), n_ok, n_wrong, where, n_absent, n_err,
+            n_wrong > 0 ? " - those weights are read across sockets (correct but slow)" : "");
+#else
+    // no mbind outside Linux: nothing was bound, nothing to verify
+#endif
+}
+
 // --- C entry points ---------------------------------------------------------------------------------
 
 static int numa_repl_env_int(const char * name, int def) {
@@ -1161,6 +1360,11 @@ void ggml_cpu_numa_repl_init(int n_real_nodes) {
         n            = std::min(n_fake, GGML_NUMA_REPL_MAX_NODES);
         g_repl_fake  = true;
         g_repl_mbind = false;
+        if (n_real_nodes > 1) {
+            // task 056: a test switch left on the real box would silently disable pinning and mbind
+            fprintf(stderr, "NUMA-CHECK WARN replicas: GGML_NUMA_FAKE_NODES=%d on a machine with %d NUMA nodes: "
+                    "no pinning, no mbind (test mode) - unset it for real runs\n", n_fake, n_real_nodes);
+        }
     } else {
         n            = std::min(std::max(n_real_nodes, 1), GGML_NUMA_REPL_MAX_NODES);
         g_repl_fake  = false;
@@ -1251,6 +1455,10 @@ size_t ggml_backend_cpu_numa_shard_alloc_size(const struct ggml_tensor * tensor,
     GGML_ASSERT(node >= 0 && node < n);
     return ggml_cpu_numa_shard_part_offset(tensor, n, node + 1) -
            ggml_cpu_numa_shard_part_offset(tensor, n, node);
+}
+
+int ggml_backend_cpu_numa_node_id(int k) {
+    return g_repl_fake ? k : ggml_cpu_numa_node_id(k);
 }
 
 bool ggml_backend_cpu_numa_is_fake(void) {

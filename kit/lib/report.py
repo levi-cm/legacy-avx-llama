@@ -320,6 +320,53 @@ def profile_section(out):
     return lines
 
 
+NUMA_CHECK_RE = re.compile(r"NUMA-CHECK (OK|WARN|FAIL) ([a-z ]+?):\s*(.*)")
+
+
+def numa_check_lines(out):
+    """task 056: the engine's / llama-snb-tune's 'NUMA-CHECK <level> <topic>: ...' self-check lines from
+    every log under report/, deduplicated (number fields folded so repeated runs collapse)."""
+    seen = {}
+    for path in walk_files(out):
+        if not path.endswith((".log", ".md", ".txt")):
+            continue
+        rel = os.path.relpath(path, out).replace(os.sep, "/")
+        for line in (read_text(path) or "").splitlines():
+            m = NUMA_CHECK_RE.search(line)
+            if not m:
+                continue
+            level, topic, msg = m.group(1), m.group(2).strip(), m.group(3).strip()
+            key = (level, topic, re.sub(r"\d+(\.\d+)?", "#", msg))
+            if key not in seen:
+                seen[key] = {"level": level, "topic": topic, "msg": msg, "files": []}
+            if rel not in seen[key]["files"]:
+                seen[key]["files"].append(rel)
+    order = {"FAIL": 0, "WARN": 1, "OK": 2}
+    return sorted(seen.values(), key=lambda e: (order.get(e["level"], 3), e["topic"]))
+
+
+def numa_check_section(out):
+    entries = numa_check_lines(out)
+    if not entries:
+        return ["No `NUMA-CHECK` lines in the logs (single-node box, or no NUMA run happened: "
+                "see `report/numa-check.log`)."]
+    counts = {}
+    for e in entries:
+        counts[e["level"]] = counts.get(e["level"], 0) + 1
+    lines = ["Engine self-checks (pinning, thread->node split, mbind placement verified with "
+             "`move_pages`): %s." % ", ".join("%d %s" % (counts[k], k) for k in ("FAIL", "WARN", "OK")
+                                             if counts.get(k)), ""]
+    rows = []
+    for e in entries[:40]:
+        files = ", ".join("`%s`" % f for f in e["files"][:3]) + (" ..." if len(e["files"]) > 3 else "")
+        rows.append(("**%s**" % e["level"] if e["level"] != "OK" else "OK", e["topic"], e["msg"][:400], files))
+    lines += md_table(["level", "check", "message", "seen in"], rows)
+    if len(entries) > 40:
+        lines.append("")
+        lines.append("(%d more, see the logs)" % (len(entries) - 40))
+    return lines
+
+
 def human_bytes(n):
     n = float(n or 0)
     if n >= 1e9:
@@ -468,6 +515,10 @@ def build_report(args):
 
     L += ["## 5. Autotune profile", ""]
     L += profile_section(out)
+    L.append("")
+
+    L += ["### NUMA self-checks", ""]
+    L += numa_check_section(out)
     L.append("")
 
     L += ["## 6. Benchmarks", ""]

@@ -1894,7 +1894,8 @@ static std::vector<llama_numa_profile_node> numa_load_nodes(int n, const char * 
         uint64_t avail = host_free / n;
 #if defined(__linux__)
         if (!fake) {
-            std::ifstream meminfo("/sys/devices/system/node/node" + std::to_string(i) + "/meminfo");
+            // task 056: executor node i is sysfs node ggml_backend_cpu_numa_node_id(i)
+            std::ifstream meminfo("/sys/devices/system/node/node" + std::to_string(ggml_backend_cpu_numa_node_id(i)) + "/meminfo");
             std::string line;
             bool found = false;
             while (std::getline(meminfo, line)) {
@@ -1916,7 +1917,7 @@ static std::vector<llama_numa_profile_node> numa_load_nodes(int n, const char * 
 #endif
         if (profile.ok) {
             const auto it = std::find_if(profile.nodes.begin(), profile.nodes.end(),
-                    [i](const llama_tune_profile_node & node) { return node.id == i; });
+                    [i](const llama_tune_profile_node & node) { return node.id == ggml_backend_cpu_numa_node_id(i); });
             if (it == profile.nodes.end()) {
                 throw std::runtime_error("NUMA plan: tune profile has incompatible node IDs");
             }

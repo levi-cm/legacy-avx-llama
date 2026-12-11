@@ -846,6 +846,11 @@ std::string common_tune_default_profile_path();
 // Empty when neither is set. A value on the command line always wins over both.
 std::string common_tune_env_profile_path();
 
+// task 056: logical CPUs this process may run on (sched_getaffinity on Linux: taskset / numactl / cgroup
+// restrictions count; std::thread::hardware_concurrency elsewhere). The profile's thread count is clamped
+// to it, so a profile never oversubscribes a restricted run (spinning barriers + oversubscription stall).
+int32_t common_tune_logical_cpus();
+
 // Portable setenv (the profile's env settings: GGML_BARRIER, GGML_MXFP4_SNB_PREFETCH).
 bool common_setenv(const char * name, const char * value);
 
