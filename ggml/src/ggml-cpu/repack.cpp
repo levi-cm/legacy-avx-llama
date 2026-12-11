@@ -5950,6 +5950,11 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
     }
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+        // A NUMA buffer can expose layout traits for a VIEW node as well as its consumer.
+        // Only the two matmul ops have an activation at src[1].
+        if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
+            return false;
+        }
         const ggml_tensor * src1    = op->src[1];
         const size_t        ystride = P::act_stride(src1->ne[0]);
         switch (op->op) {
@@ -6227,6 +6232,11 @@ class tensor_traits_q4_K_r4_snb : public tensor_traits_base {
     }
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+        // A NUMA buffer can expose layout traits for a VIEW node as well as its consumer.
+        // Only the two matmul ops have an activation at src[1].
+        if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
+            return false;
+        }
         const ggml_tensor * src1    = op->src[1];
         const size_t        ystride = ggml_q4_K_r4_snb_act_stride(src1->ne[0]);
         switch (op->op) {
