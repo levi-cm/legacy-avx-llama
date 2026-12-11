@@ -439,7 +439,7 @@ for t in "${TESTS[@]}"; do
 done
 
 if [ "$ATHLON" = 1 ]; then
-    for t in "${MODEL_TESTS[@]}" graph-ref-check numa-spec-invariance server-lan-check; do
+    for t in "${MODEL_TESTS[@]}" graph-ref-check numa-spec-invariance server-lan-check test:serving-determinism; do
         record "$t" SKIP 0 "model-backed suite omitted on Athlon"
     done
     for t in "${SMOKE[@]}"; do run_test "$t" --version; done
