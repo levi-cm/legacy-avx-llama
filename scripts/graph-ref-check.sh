@@ -61,7 +61,7 @@ run_variant() {
     "$PY" "$CHK" patch "$TINY/$base" "$model" "$@" > "$OUT/$name.patch.log" || { echo "$name: patch failed"; FAILS=$((FAILS+1)); return; }
     rm -rf "$dump"; mkdir -p "$dump"
     # shellcheck disable=SC2086
-    LLAMA_DEBUG_DUMP_DIR="$dump" timeout -k 15 900 $ORACLE "$EXE" -m "$model" -p "$PROMPT" -c 256 -t 1 -tb 1 $kvargs \
+    LLAMA_DEBUG_DUMP_DIR="$dump" timeout -k 15 900 $ORACLE "$EXE" -m "$model" -p "${VPROMPT:-$PROMPT}" -c 256 -t 1 -tb 1 $kvargs \
         > "$OUT/$name.run.log" 2>&1
     local rc=$?
     if [ $rc -ne 0 ]; then
@@ -124,7 +124,14 @@ run_variant glm-q8      tiny-glm-dsa-f32-q8_0.gguf         ""       "$QTOL" "${G
 same_ub ds41-stress 8 "$F32KV" 1e-3 base   # DSV4.1 sparse gather path (<= 32 queries), state restore, Engram history
 same_ub glm         8 "$F32KV" 1e-3 base
 same_ub ds41-d26    4 "$F32KV" 1e-3        # MXFP4 / Q8_0 decode kernels (GEMV, repack) vs the prefill GEMM path
-same_ub glm-q8      4 "$F32KV" 1e-3
+# Quantized weights switch kernels at GGML_CPU_BATCH_INVARIANT_N = 16 (#27): ubatches <= 16 use the per-column
+# kernels, > 16 the prefill GEMMs. Check the <= 16 side against the reference directly (13-token prompt, one
+# ubatch) instead of path vs path: GLM Q8_0 -ub 4 vs -ub 512 differ by ~1e-2 at the logits on the tiny random
+# model (first difference 3e-4 in layer 1's attention, amplified by q8 activations / routing), while each
+# side matches the reference within quantization noise.
+SHORT="The quick brown fox jumps over"
+VPROMPT=$SHORT run_variant ds41-d26-n13 tiny-deepseek41-f32-mxfp4-moe.gguf "$F32KV" "$QTOL" "${DS[@]}"
+VPROMPT=$SHORT run_variant glm-q8-n13   tiny-glm-dsa-f32-q8_0.gguf         "$F32KV" "$QTOL" "${GLM[@]}"
 
 if [ "$CONTROLS" != 0 ]; then
     # (sinkhorn_rows_first is no control: after 20 iterations row-first and column-first Sinkhorn agree closely
