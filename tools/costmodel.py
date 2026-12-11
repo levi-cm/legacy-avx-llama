@@ -340,6 +340,7 @@ class Model:
     notes: list[str] = field(default_factory=list)
     topk: int = 0                 # routed experts used per token
     n_experts: int = 0            # routed experts in the model
+    moe_inter: int = 0            # routed expert intermediate size (SwiGLU width; task 032 cross-node term)
     attn_macs_per_position: float = 0.0   # QK + PV MACs per attended position, per layer
     extra: dict = field(default_factory=dict)
 
@@ -471,8 +472,19 @@ def ds_v41_from_config(cfg: dict, source: str, key: str = "dsv41") -> Model:
                  nl, nl, 0, h, vocab, comps, kv, native,
                  engram_table_rows=float(sum(engram_rows)),
                  engram_table_row_elems=float(engram_hd), notes=notes,
-                 topk=topk, n_experts=n_routed,
-                 attn_macs_per_position=float(heads * (kv_lat + kv_lat)))
+                 topk=topk, n_experts=n_routed, moe_inter=moe_i,
+                 attn_macs_per_position=float(heads * (kv_lat + kv_lat)),
+                 extra={"spec": {
+                     # DSpark drafter (task 031): num_nextn stages = full DSV4 blocks with their own small MoE
+                     "method": "dspark",
+                     "stages": int(tc.get("num_nextn_predict_layers", 0) or 0),
+                     "n_experts": int(tc.get("dspark_n_routed_experts", 0) or 0),
+                     "topk": int(tc.get("dspark_num_experts_per_tok", 0) or 0),
+                     "moe_inter": moe_i,
+                     "markov_rank": int(tc.get("dspark_markov_rank", 0) or 0),
+                     "block_size": int(tc.get("dspark_block_size", 0) or 0),
+                     "n_target_layers": len(tc.get("dspark_target_layer_ids", []) or []),
+                 }})
 
 
 def glm53_from_config(cfg: dict, source: str, key: str = "glm53") -> Model:
@@ -545,8 +557,13 @@ def glm53_from_config(cfg: dict, source: str, key: str = "glm53") -> Model:
     ]
     return Model(key, "GLM-5.3", cfg.get("model_type", "glm_moe_dsa"), source, nl,
                  moe_layers, dense_layers, h, vocab, comps, kv, native, notes=notes,
-                 topk=topk, n_experts=n_routed,
-                 attn_macs_per_position=float(heads * (kv_lora + rope + kv_lora)))
+                 topk=topk, n_experts=n_routed, moe_inter=moe_i,
+                 attn_macs_per_position=float(heads * (kv_lora + rope + kv_lora)),
+                 extra={"spec": {
+                     # MTP (task 031): num_nextn_predict_layers full MoE decoder blocks + eh_proj, shared head
+                     "method": "mtp",
+                     "layers": int(cfg.get("num_nextn_predict_layers", 0) or 0),
+                 }})
 
 
 def generic_hf_from_config(cfg: dict, source: str, key: str = "generic") -> Model:
@@ -593,7 +610,7 @@ def generic_hf_from_config(cfg: dict, source: str, key: str = "generic") -> Mode
     notes = [f"generic HF arch {cfg.get('model_type')!r}: GQA attention, dense KV, no sparse index"]
     return Model(key, cfg.get("model_type", "generic"), cfg.get("model_type", "generic"), source,
                  nl, moe_layers, dense_layers, h, vocab, comps, kv, native, notes=notes,
-                 topk=topk, n_experts=n_routed,
+                 topk=topk, n_experts=n_routed, moe_inter=moe_i,
                  attn_macs_per_position=float(heads * (head_dim + head_dim)))
 
 
@@ -771,6 +788,7 @@ def gguf_from_header(path: Path, key: str = "gguf") -> Model:
 
     m = Model(key, arch, arch, f"gguf:{path.name}", n_layers, moe_layers, dense_layers, h,
               vocab, comps, kv, native, notes=notes, topk=n_used, n_experts=n_expert,
+              moe_inter=int(meta("expert_feed_forward_length", 0) or 0),
               attn_macs_per_position=float(n_heads * (k_dim + v_dim)))
     m.extra = {"n_expert": n_expert, "n_used": n_used, "n_heads": n_heads,
                "n_kv_heads": n_kv_heads, "head_dim": k_dim, "tensors": len(reader.tensors)}
@@ -1485,6 +1503,22 @@ def max_load_per_layer(n_experts: int, topk: int, nodes: int, replicas: int,
     return mc_max_load(n_experts, topk, nodes, r, policy, prior, zipf, samples, seed)
 
 
+def swiglu_act_bytes(cost: Cost) -> float:
+    """fp32 SwiGLU activation per token over all MoE layers: what `down` reads per layer (top-k x moe_inter x 4 B).
+
+    Task 032 (`expert_rows`): node k computes rows R_k of gate/up, so it produces 1/N of each SwiGLU vector;
+    `down` (split by its output rows) reads the whole vector on every node -> (N-1)/N of it crosses QPI per node.
+    """
+    m = cost.model
+    inter = m.moe_inter
+    if not inter and m.topk and m.hidden:
+        c = m.comp("experts")
+        layers = m.n_moe_layers or m.n_layers
+        if c is not None and layers:
+            inter = int(c.params / (layers * m.topk * 3 * m.hidden))
+    return float((m.n_moe_layers or m.n_layers) * (m.topk or 0) * inter * 4)
+
+
 def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]:
     nodes = int(target["machine"]["nodes"])
     bw_node = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9
@@ -1505,7 +1539,8 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
 
     out = []
     for pl in placements:
-        syncs_per_layer = {"ideal": 0, "replicate": 2, "shard": 3, "naive": 2, "repl_dense": 2}[pl]
+        syncs_per_layer = {"ideal": 0, "replicate": 2, "shard": 3, "naive": 2, "repl_dense": 2,
+                           "expert_rows": 2}[pl]
         barrier = syncs_per_layer * L * barrier_us * 1e-6      # seconds
         qpi_bytes = 0.0
         if pl == "ideal":
@@ -1549,6 +1584,23 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
                       f"{(nodes - 1)}/{nodes} of {E / 1e9:.2f} GB expert bytes remote; "
                       f"overlap model (local DRAM vs remote serving, max); no-overlap bound "
                       f"{1.0 / (t_serial + barrier):.2f} t/s")
+        elif pl == "expert_rows":
+            # task 032: dense replicated (as repl_dense) + routed experts x1 row-sharded by node: node k holds
+            # rows R_k of every expert and its threads compute exactly those -> every weight byte is read from
+            # local DRAM and the split is balanced by construction (same bytes/node as `replicate`, x1 RAM).
+            # Cross-node: the activation broadcasts of `replicate` plus the SwiGLU vector `down` reads on every
+            # node ((N-1)/N of it remote). The nodes read in parallel over their own links, so the QPI time is
+            # the per-node share; the serialized total is in the detail line.
+            per_node = tot / nodes
+            t_mem = per_node / bw_node
+            act = swiglu_act_bytes(cost)
+            base_qpi = syncs_per_layer * L * 2 * hidden * 4
+            qpi_bytes = base_qpi + act * (nodes - 1)
+            t_qpi_rows = (base_qpi + act * (nodes - 1) / nodes) / qpi_bw
+            detail = (f"dense replicated x{nodes} + experts x1 row-sharded by node (node k: rows R_k of every "
+                      f"expert), all reads local, balanced; SwiGLU {act / 1e6:.2f} MB/token, "
+                      f"{act * (nodes - 1) / 1e6:.2f} MB/token cross-socket (serialized QPI bound "
+                      f"{1.0 / (t_mem + barrier + qpi_bytes / qpi_bw):.2f} t/s)")
         elif pl == "naive":
             # pages interleaved over all nodes: 1/nodes local, rest remote
             remote_total = tot * (nodes - 1) / nodes
@@ -1563,7 +1615,9 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
         else:
             raise SystemExit(f"unknown placement {pl!r}")
         t_qpi = qpi_bytes / qpi_bw if qpi_bytes else 0.0
-        t_total = t_mem + barrier + (t_qpi if pl in ("replicate", "shard") else 0.0)
+        if pl == "expert_rows":
+            t_qpi = t_qpi_rows
+        t_total = t_mem + barrier + (t_qpi if pl in ("replicate", "shard", "expert_rows") else 0.0)
         tps = 1.0 / t_total if t_total else float("inf")
         out.append({
             "placement": pl,
@@ -1599,6 +1653,22 @@ def load_sync() -> dict:
 
 def load_compute() -> dict:
     return json.loads(COMPUTE_JSON.read_text(encoding="utf-8"))
+
+
+def parse_streams(spec: str) -> tuple[int, ...]:
+    """`--streams`: '' -> (), 'all' -> (1, 2, 3), '1,2,3' -> (1, 2, 3). D1: 1-3 parallel streams."""
+    spec = (spec or "").strip().lower()
+    if not spec:
+        return ()
+    if spec == "all":
+        return (1, 2, 3)
+    out: list[int] = []
+    for part in spec.replace(" ", "").split(","):
+        n = int(part)
+        if n < 1:
+            raise SystemExit("--streams values must be >= 1")
+        out.append(n)
+    return tuple(sorted(set(out)))
 
 
 def load_scenarios() -> dict:
@@ -1805,10 +1875,24 @@ def compute_profile(cost: Cost, target: dict, compute: dict, scales: str = "lut"
 # v2 placement: replicate-dense + routed experts x r, policy, sync, compute (item 4)
 # --------------------------------------------------------------------------------------
 
+def expert_union(n_experts: int, topk: int, streams: int) -> float:
+    """Expected number of *distinct* routed experts one layer activates for `streams` tokens.
+
+    Every token draws `topk` distinct experts uniformly from `n_experts`. The decode step reads the
+    weights of an expert once for all of its token columns (SNB GEMV, n <= 4 columns:
+    kernel-mxfp4-tg.md §3), so this - not `streams x topk` - is the routed-expert weight traffic.
+    streams = 1 gives exactly `topk`; monotone in `streams`, saturating at `n_experts`.
+    """
+    if n_experts <= 0 or topk <= 0 or streams <= 0:
+        return float(topk)
+    p_miss = (n_experts - min(topk, n_experts)) / n_experts
+    return n_experts * (1.0 - p_miss ** streams)
+
+
 def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dict | None,
                     replicas: int = 1, policy: str = "owner", prior: str = "uniform",
                     zipf: float = 1.0, samples: int = 100_000, seed: int = 1,
-                    ram_budget_bytes: float | None = None) -> dict:
+                    ram_budget_bytes: float | None = None, streams: int = 1) -> dict:
     """TG for 'every node holds the dense weights (row-split) + each expert on `replicas`
     nodes', with the routing policy, the per-token sync budget and the per-type compute cost.
 
@@ -1816,6 +1900,13 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
     barrier is a hard serialization point (task 021 spec: 'no overlap across a barrier'), so the
     sync term is ADDED, not max()'d. Compute is compared against that total, not against memory
     alone, so a row can be sync-bound, memory-bound or compute-bound.
+
+    `streams` = tokens of different sequences decoded in ONE ubatch (task 036, D1: 1-3 parallel
+    streams). Such a step reads the dense weights once, the KV/indexer/random bytes once per
+    stream, and the routed experts once per *distinct* active expert (expert_union). FLOPs scale
+    with `streams` (every token column runs its own dot products), so the aggregate compute
+    ceiling stays put while the aggregate memory time improves. streams = 1 reproduces the
+    per-token numbers bit for bit.
     """
     nodes = int(target["machine"]["nodes"])
     bw_node = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9
@@ -1824,24 +1915,56 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
     L = cost.model.n_layers
     B = cost.totals["weight_bytes"] + cost.totals["random_bytes"]
     K = cost.totals["kv_bytes"]
+    R = cost.totals["random_bytes"]
     E = cost.totals["expert_bytes"]
     D = B - E
     topk = cost.model.topk or 1
     per_expert = E / topk
-    est = max_load_per_layer(cost.model.n_experts or topk, topk, nodes, replicas, policy,
-                             prior, zipf, samples, seed)
-    per_node = (D + K) / nodes + est.mean * per_expert
-    qpi_bytes = (2 * L * 2 * hidden * 4) + L * nodes * hidden * 4
+    if policy == "rows":
+        # task 032: experts x1 row-sharded by node - every node computes 1/N of the rows of every active
+        # expert from local DRAM: E[max] = topk / N exactly, no routing, no imbalance
+        if replicas != 1:
+            raise SystemExit("routing 'rows' (experts row-sharded by node) is an x1 placement: replicas must be 1")
+        est = LoadEstimate(topk / nodes, method="divisible")
+    else:
+        est = max_load_per_layer(cost.model.n_experts or topk, topk, nodes, replicas, policy,
+                                 prior, zipf, samples, seed)
+    # task 036: with `streams` tokens in one decode step only the *distinct* active experts are read.
+    # streams = 1 keeps E[max] exactly as computed; for streams > 1 the per-node count is the union
+    # spread evenly with the one-token imbalance factor held constant, i.e. it deliberately does NOT
+    # claim the better balance that more draws per step would give. Row-sharded experts (032) have no
+    # imbalance: every node reads 1/N of the rows of each distinct active expert.
+    n_uniq = expert_union(cost.model.n_experts or topk, topk, streams) if topk else 0.0
+    if streams == 1:
+        e_load = est.mean
+    elif policy == "rows":
+        e_load = n_uniq / nodes
+    else:
+        e_load = n_uniq / nodes * (est.mean * nodes / topk)
+    per_node = (D + streams * K) / nodes + e_load * per_expert
+    qpi_bytes = streams * ((2 * L * 2 * hidden * 4) + L * nodes * hidden * 4)
     t_mem = per_node / bw_node
     t_qpi = qpi_bytes / qpi_bw
+    if policy == "rows":
+        # no expert all-reduce (each node's rows are complete outputs); instead `down` reads the SwiGLU vector
+        # on every node, (N-1)/N of it remote, in parallel over the nodes' links (see swiglu_act_bytes)
+        act = swiglu_act_bytes(cost)
+        qpi_bytes = streams * ((2 * L * 2 * hidden * 4) + act * (nodes - 1))
+        t_qpi = streams * ((2 * L * 2 * hidden * 4) + act * (nodes - 1) / nodes) / qpi_bw
     t_sync = (sync.ms / 1e3) if (sync is not None and sync.modelled) else 0.0
     t_total = t_mem + t_qpi + t_sync
+    # FLOPs grow with the number of token columns, so the *step* compute time grows and the
+    # aggregate compute ceiling is the one-token one (a step of `streams` tokens does the work of
+    # `streams` tokens; only the bytes are amortized).
     compute_tps = comp["compute_tps"] if comp else None
-    tps = 1.0 / t_total if t_total else float("inf")
+    tps_step = 1.0 / t_total if t_total else float("inf")
+    tps_agg = streams * tps_step
     if compute_tps:
-        tps = min(tps, compute_tps)
+        tps_step = min(tps_step, compute_tps / streams)
+        tps_agg = min(tps_agg, compute_tps)
+    tps = tps_agg
     bound = "memory"
-    if compute_tps and compute_tps < 1.0 / t_total:
+    if compute_tps and compute_tps / streams < 1.0 / t_total:
         bound = "compute"
     elif t_sync > t_mem:
         bound = "sync"
@@ -1857,16 +1980,18 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
     ram_per_node = (dense_store + replicas * expert_store / nodes + table / nodes
                     + kv_store / nodes)
     return {
-        "placement": "repl-dense",
+        "placement": "expert-rows" if policy == "rows" else "repl-dense",
+        "streams": streams,
         "expert_replicas": replicas,
         "routing": policy,
         "prior": prior if prior == "uniform" else f"zipf s={zipf:g}",
         "e_max_per_layer": est.mean,
+        "experts_per_layer": n_uniq,
         "e_max_ci": est.ci95,
         "e_max_method": est.describe(),
         "bytes_per_node": per_node,
-        "bytes_dense_per_node": (D + K) / nodes,
-        "bytes_experts_per_node": est.mean * per_expert,
+        "bytes_dense_per_node": (D + streams * K) / nodes,
+        "bytes_experts_per_node": e_load * per_expert,
         "qpi_bytes_per_token": qpi_bytes,
         "sync_ms": t_sync * 1e3,
         "sync_modelled": bool(sync is not None and sync.modelled),
@@ -1875,6 +2000,8 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
         "total_ms": t_total * 1e3,
         "compute_tps": compute_tps,
         "tg_tps": tps,
+        "tps_step": tps_step,
+        "tps_per_stream": tps_agg / streams if streams else None,
         "bound": bound,
         "ram_per_node_bytes": ram_per_node,
         "ram_total_bytes": ram_per_node * nodes,
@@ -1917,6 +2044,8 @@ def scenario_table(spec: dict, target: dict, sync: dict, comp: dict, *,
             cost.profile_name = preset
             for r in replicas:
                 for pol in routing:
+                    if pol == "rows" and r != 1:
+                        continue  # row-sharded experts are an x1 placement
                     base = None
                     for bar in barriers:
                         for sc in scales:
@@ -1957,7 +2086,8 @@ def render_scenarios(rows: list[dict], target: dict) -> str:
     w = out.append
     w("## Scenario table (task 021 item 4)")
     w("")
-    w("TG t/s for {replicate dense + routed experts x r} x {owner, least-loaded} x "
+    w("TG t/s for {replicate dense + routed experts x r} x {owner, least-loaded, rows (x1 row-sharded "
+      "by node, task 032)} x "
       "{flat barrier, hierarchical barrier} x {fp16-scale LUT, fp32 repacked scales}. "
       "`bound` is from the hier+fp32 column (best kernel); `sync` is the flat-barrier share "
       "of the token. `*` = fastest configuration whose RAM/node fits (see scenarios.json for "
@@ -1981,7 +2111,7 @@ def render_scenarios(rows: list[dict], target: dict) -> str:
             seen[(row["expert_replicas"], row["routing"], row["barrier"], row["scales"])] = row
         lookup = seen
         rvals = sorted({r["expert_replicas"] for r in group})
-        pols = [p for p in ("owner", "least-loaded") if any(r["routing"] == p for r in group)]
+        pols = [p for p in ("owner", "least-loaded", "rows") if any(r["routing"] == p for r in group)]
         for r in rvals:
             for pol in pols:
                 ref = lookup.get((r, pol, "hier", "fp32")) or lookup.get((r, pol, "flat", "lut"))
@@ -2021,11 +2151,393 @@ def render_scenarios(rows: list[dict], target: dict) -> str:
             w(f"- {n}")
         for row in group:
             if row.get("recommended"):
-                w(f"- **RECOMMENDED**: experts x{row['expert_replicas']}, {row['routing']}, "
+                w(f"- **RECOMMENDED**: experts x{row['expert_replicas']}, "
+                  f"{'row-sharded by node' if row['routing'] == 'rows' else row['routing']}, "
                   f"{row['barrier']} barrier, {row['scales']} scales -> "
                   f"**{row['tg_tps']:.2f} TG t/s**, {row['total_ms']:.1f} ms/token, "
                   f"{row['ram_per_node_bytes'] / GB:,.0f} GB RAM/node, bound {row['bound']}")
         w("")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------------------
+# Speculative decoding (task 031): verification batch + drafter -> t/s
+# --------------------------------------------------------------------------------------
+
+SPEC_METHODS = ("auto", "dspark", "mtp", "ngram")
+
+
+def expected_union(n_experts: int, topk: int, n_tokens: float) -> float:
+    """E[# distinct experts] of one layer when n_tokens tokens each pick topk distinct experts,
+    uniformly and independently of each other (an upper bound: adjacent tokens of real text share
+    experts more often than chance, which only makes the verify batch cheaper)."""
+    if n_tokens <= 0 or n_experts <= 0:
+        return 0.0
+    return n_experts * (1.0 - (1.0 - topk / n_experts) ** n_tokens)
+
+
+def union_max_load(n_experts: int, topk: int, n_tokens: float, nodes: int, replicas: int,
+                   policy: str, samples: int, seed: int, reuse: float = 0.0) -> tuple[float, float]:
+    """(E[distinct experts], E[max node load]) for the expert union of a verification batch.
+
+    `reuse` in [0, 1] blends independent routing (0) with fully shared experts (1):
+    union = reuse * topk + (1 - reuse) * expected_union(...) - a sensitivity knob for the
+    token-to-token expert locality of real text, which is not known for these models (measure it
+    with the field kit). The union size is random; this is the mean-field version: E[max] at the
+    two integer union sizes around E[union], linearly interpolated (n_tokens = 1 -> exactly the
+    batch-1 value)."""
+    u = reuse * topk + (1.0 - reuse) * expected_union(n_experts, topk, n_tokens)
+    lo = max(1, min(n_experts, int(math.floor(u + 1e-9))))
+    frac = u - lo
+    e_lo = max_load_per_layer(n_experts, lo, nodes, replicas, policy, "uniform", 1.0,
+                              samples, seed).mean
+    if frac <= 1e-9 or lo >= n_experts:
+        return u, e_lo
+    e_hi = max_load_per_layer(n_experts, lo + 1, nodes, replicas, policy, "uniform", 1.0,
+                              samples, seed).mean
+    return u, e_lo * (1.0 - frac) + e_hi * frac
+
+
+def expected_tokens_per_step(n_draft: int, alpha: float) -> float:
+    """E[tokens emitted per verify step] with draft length n_draft and per-position acceptance
+    alpha (i.i.d.; the first rejected draft ends the step, the target's own token always counts):
+    1 + a + a^2 + ... + a^d."""
+    if n_draft <= 0:
+        return 1.0
+    if alpha >= 1.0:
+        return float(n_draft + 1)
+    return (1.0 - alpha ** (n_draft + 1)) / (1.0 - alpha)
+
+
+def _per_layer(model: Model, key: str, layers: int) -> float:
+    c = model.comp(key)
+    return (c.params / layers) if (c is not None and layers) else 0.0
+
+
+def spec_verify_step(cost: Cost, target: dict, sync: SyncBudget | None, comp: dict | None,
+                     n: int, replicas: int, policy: str, samples: int, seed: int,
+                     reuse: float = 0.0) -> dict:
+    """One target forward over a verification batch of n = 1 + n_draft tokens.
+
+    Same per-node accounting as tg_placement_v2 (dense row-split over the nodes, routed experts
+    on `replicas` nodes with `policy`), with the batch terms:
+      * dense weights + head: read ONCE per step - the SNB GEMV paths read a weight once for all
+        n columns (MXFP4 R4: 1 call for n <= 4, 4-column chunks over L2 row tiles above; Q8_0 /
+        K-quant vec_dot: 16x16 row/column tiles from L1/L2 - and since task 031 no small batch
+        leaves those paths, GGML_CPU_BATCH_INVARIANT_N);
+      * routed experts: the union of the n tokens' top-k per layer (expected_union), placed with
+        the same E[max node load] machinery;
+      * KV / indexer-scan bytes: once per step. Both kernels split the KV rows of a layer over
+        the threads and loop the n queries over the same per-thread slice (FA; the fused
+        lightning indexer, ops.cpp), and a slice (GLM-5.3 at 128K: 16 MB index K per full layer
+        / 32 threads = 0.5 MB; selected latents 2048 x 576 B = 1.2 MB per layer) stays in the
+        2.5 MB/core L3 share between the queries. Engram rows (random, per token): n x;
+      * cross-socket activation exchange: n x;
+      * barriers: once per step (one graph, the barrier count does not depend on n);
+      * compute: n x the per-token cycles (compute_profile), overlapped with memory as in v2.
+    """
+    nodes = int(target["machine"]["nodes"])
+    bw_node = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9
+    qpi_bw = float(target["remote"]["bw_8thread_one_hop_gbps"]) * 1e9
+    model = cost.model
+    L = model.n_layers
+    R = cost.totals["random_bytes"]
+    E = cost.totals["expert_bytes"]
+    D = cost.totals["weight_bytes"] - E
+    K = cost.totals["kv_bytes"]
+    topk = model.topk or 1
+    per_expert = E / topk
+    u, emax = union_max_load(model.n_experts or topk, topk, n, nodes, replicas, policy,
+                             samples, seed, reuse)
+    per_node = (D + K + n * R) / nodes + emax * per_expert
+    qpi_bytes = n * ((2 * L * 2 * model.hidden * 4) + L * nodes * model.hidden * 4)
+    t_mem = per_node / bw_node
+    t_qpi = qpi_bytes / qpi_bw
+    t_sync = (sync.ms / 1e3) if (sync is not None and sync.modelled) else 0.0
+    t_comp = n / comp["compute_tps"] if (comp and comp.get("compute_tps")) else 0.0
+    t = max(t_mem + t_qpi + t_sync, t_comp)
+    return {"n": n, "union_experts": u, "e_max": emax, "bytes_per_node": per_node,
+            "bytes_total": D + K + n * R + u * per_expert,
+            "t_mem": t_mem, "t_qpi": t_qpi, "t_sync": t_sync, "t_comp": t_comp, "t": t,
+            "bound": "compute" if t_comp > t_mem + t_qpi + t_sync else "memory+sync"}
+
+
+def spec_draft_step(cost: Cost, target: dict, sync: SyncBudget | None, comp: dict | None,
+                    method: str, n_draft: int, accepted: float, replicas: int, policy: str,
+                    samples: int, seed: int, reuse: float = 0.0) -> dict:
+    """Drafter work per verify step (bytes, time). Weights at the target profile's types.
+
+    dspark (DSV4.1): one forward over a block of n_draft + 1 positions through `stages` full DSV4
+      blocks (attention + shared expert + top-3 of 128 MXFP4 experts each + router + mHC), the
+      target's LM head on every block position (shared tensor, read once), the Markov head
+      (markov_w2 [rank x vocab], one GEMV per chained block position, 33 MB at Q8_0 - re-read per
+      position, it does not fit L3), plus the fc injection of the accepted target features. The
+      drafter is small (7.98 GB at Q8_0 + MXFP4), so it is modelled fully replicated (x4) and
+      row-split like the dense target weights.
+    mtp (GLM-5.3): n_draft sequential passes through the NextN block (a full MoE decoder layer +
+      eh_proj) and the shared LM head; the first pass also catches up the accepted tokens
+      (1 + accepted columns, weights read once). NextN experts live with the target experts
+      (`replicas`, `policy`).
+    ngram: no model work (CPU hash lookups).
+    """
+    zero = {"bytes_total": 0.0, "bytes_per_node": 0.0, "t": 0.0, "t_mem": 0.0, "t_sync": 0.0,
+            "t_qpi": 0.0, "t_comp": 0.0, "passes": 0}
+    if method == "ngram" or n_draft <= 0:
+        return zero
+    nodes = int(target["machine"]["nodes"])
+    bw_node = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9
+    qpi_bw = float(target["remote"]["bw_8thread_one_hop_gbps"]) * 1e9
+    model = cost.model
+    sp = model.extra.get("spec", {})
+    h, vocab, L = model.hidden, model.vocab, model.n_layers
+    bits = cost.bits
+    head = model.vocab * h * bits("head") / 8
+    t_sync_layer = ((sync.ms / 1e3) / L) if (sync is not None and sync.modelled) else 0.0
+    per_tok_macs = cost.totals["macs"] or 1.0
+    tps_comp = comp["compute_tps"] if (comp and comp.get("compute_tps")) else None
+    qpi_layer_col = (2 * 2 * h * 4) + nodes * h * 4
+
+    def pass_time(dense_bytes: float, expert_bytes_node: float, layers: float, cols: float,
+                  macs: float) -> tuple[float, float, float, float, float]:
+        per_node = dense_bytes / nodes + expert_bytes_node
+        t_mem = per_node / bw_node
+        t_qpi = cols * layers * qpi_layer_col / qpi_bw
+        t_sync = layers * t_sync_layer
+        t_comp = (macs / per_tok_macs) / tps_comp if tps_comp else 0.0
+        return per_node, t_mem, t_qpi, t_sync, max(t_mem + t_qpi + t_sync, t_comp)
+
+    if method == "dspark":
+        st = int(sp.get("stages") or 3)
+        de, dk = int(sp.get("n_experts") or 128), int(sp.get("topk") or 3)
+        expert = 3 * int(sp.get("moe_inter") or 2304) * h
+        rank = int(sp.get("markov_rank") or 256)
+        ntl = int(sp.get("n_target_layers") or 3)
+        cols = n_draft + 1
+        attn_l = _per_layer(model, "attn", L)
+        shared_l = _per_layer(model, "shared", L)
+        mhc_l = _per_layer(model, "mhc", L)
+        dense = (st * (attn_l * bits("attn") + shared_l * bits("shared") + de * h * bits("gate")
+                       + mhc_l * bits("mhc"))
+                 + ntl * h * h * bits("attn")            # fc over the injected target features
+                 + cols * rank * vocab * bits("attn")) / 8 + head  # markov_w2 per position + head
+        u = reuse * dk + (1.0 - reuse) * expected_union(de, dk, cols)
+        ex_total = st * u * expert * bits("experts") / 8
+        ex_node = ex_total / nodes                      # x4 replicated: least-loaded splits evenly
+        macs = cols * (st * (attn_l + shared_l + dk * expert + de * h) + vocab * h + rank * vocab)
+        per_node, t_mem, t_qpi, t_sync, t = pass_time(dense, ex_node, st + 1, cols, macs)
+        return {"bytes_total": dense + ex_total, "bytes_per_node": per_node, "t": t,
+                "t_mem": t_mem, "t_qpi": t_qpi, "t_sync": t_sync, "passes": 1,
+                "t_comp": (macs / per_tok_macs) / tps_comp if tps_comp else 0.0}
+    if method == "mtp":
+        topk = model.topk or 1
+        moe_l = model.n_moe_layers or L
+        attn_l = _per_layer(model, "attn", L)
+        shared_l = _per_layer(model, "shared", moe_l)
+        gate_l = _per_layer(model, "gate", moe_l)
+        expert = (cost.totals["expert_bytes"] / topk) / moe_l          # bytes of one expert
+        dense_layer = (attn_l * bits("attn") + shared_l * bits("shared") + gate_l * bits("gate")
+                       + 2 * h * h * bits("attn")) / 8                  # + eh_proj [2h, h]
+        tot = dict(zero)
+        for i in range(n_draft):
+            cols = (1.0 + accepted) if i == 0 else 1.0
+            u, emax = union_max_load(model.n_experts or topk, topk, cols, nodes, replicas,
+                                     policy, samples, seed, reuse)
+            dense = dense_layer + head
+            macs = cols * (attn_l + shared_l + topk * expert / max(bits("experts") / 8, 1e-9)
+                           + 2 * h * h) + vocab * h
+            per_node, t_mem, t_qpi, t_sync, t = pass_time(dense, emax * expert, 2, cols, macs)
+            tot["bytes_total"] += dense + u * expert
+            tot["bytes_per_node"] += per_node
+            for k_, v_ in (("t", t), ("t_mem", t_mem), ("t_qpi", t_qpi), ("t_sync", t_sync)):
+                tot[k_] += v_
+            tot["passes"] += 1
+        return tot
+    raise SystemExit(f"unknown spec method {method!r}; try {SPEC_METHODS}")
+
+
+def spec_tg(cost: Cost, target: dict, sync: SyncBudget | None, comp: dict | None,
+            method: str, n_draft: int, alpha: float, replicas: int = 2,
+            policy: str = "least-loaded", samples: int = 20_000, seed: int = 1,
+            reuse: float = 0.0) -> dict:
+    """t/s of speculative decoding = E[tokens/step] / (verify(1 + n_draft) + draft)."""
+    if method == "auto":
+        method = cost.model.extra.get("spec", {}).get("method", "ngram")
+    acc_tokens = expected_tokens_per_step(n_draft, alpha)
+    ver = spec_verify_step(cost, target, sync, comp, 1 + n_draft, replicas, policy, samples, seed,
+                           reuse)
+    dra = spec_draft_step(cost, target, sync, comp, method, n_draft, acc_tokens - 1.0,
+                          replicas, policy, samples, seed, reuse)
+    base = spec_verify_step(cost, target, sync, comp, 1, replicas, policy, samples, seed)
+    t_step = ver["t"] + dra["t"]
+    tps = acc_tokens / t_step
+    return {"method": method, "n_draft": n_draft, "alpha": alpha, "expert_reuse": reuse,
+            "tokens_per_step": acc_tokens, "verify": ver, "draft": dra,
+            "t_step_ms": t_step * 1e3, "tps": tps, "base_tps": 1.0 / base["t"],
+            "speedup": tps * base["t"],
+            "bytes_per_token": (ver["bytes_total"] + dra["bytes_total"]) / acc_tokens,
+            "base_bytes_per_token": base["bytes_total"]}
+
+
+def spec_break_even(cost: Cost, target: dict, sync, comp, method: str, n_draft: int,
+                    replicas: int, policy: str, samples: int, seed: int,
+                    reuse: float = 0.0) -> float | None:
+    """Smallest per-position acceptance at which speculation is not slower than batch-1."""
+    lo, hi = 0.0, 1.0
+    f = lambda a: spec_tg(cost, target, sync, comp, method, n_draft, a, replicas, policy,  # noqa: E731
+                          samples, seed, reuse)["speedup"] - 1.0
+    if f(hi) < 0:
+        return None
+    if f(lo) >= 0:
+        return 0.0
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if f(mid) >= 0:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def _recommended_setup(model_key: str, preset: str, ctx: int, target: dict):
+    """The task-021 target configuration: dense x4, experts x2 least-loaded, hier barrier, fp32."""
+    model = load_model(model_key, None, None)
+    profile = build_profile(model, preset, {}, None, None)
+    kv_path = "sparse" if model.kv.kind != "dense" else "dense"
+    cost = compute_cost(model, profile, ctx, kv_path)
+    cost.profile_name = preset
+    sync = sync_budget(load_sync(), target, model, mode="hier")
+    comp = compute_profile(cost, target, load_compute(), "fp32")
+    return cost, sync, comp
+
+
+SPEC_GRID = (
+    # (model, profile, method, n_draft list, acceptance list)
+    ("dsv41", "d26", "dspark", (1, 2, 3, 4, 5), (0.5, 0.7, 0.85)),
+    ("glm53", "q4k", "mtp", (1, 2, 3, 4), (0.5, 0.7, 0.85, 0.98)),
+    ("dsv41", "d26", "ngram", (2, 4, 8), (0.3, 0.5, 0.7)),
+)
+
+
+def spec_op_ratios(compute: dict, target: dict, scales: str = "lut", n_max: int = 5) -> list[dict]:
+    """Per-op cost(n)/cost(1) on one SNB core for the verification batch, n = 1..n_max.
+
+    Weight-streaming ops: time(n) = max(memory, n x compute) per 32 weights, memory = the
+    per-core DRAM share (30 GB/s/socket / 8 cores), compute = compute.json cycles/32 w per column
+    (MXFP4 R4: the uiCA per-call numbers of kernel-mxfp4-tg.md §4, 4-column calls + remainder).
+    """
+    clock = float(compute["machine"]["clock_ghz"]) * 1e9
+    bpc = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9 / \
+        int(compute["machine"]["cores_per_socket"]) / clock          # bytes/cycle/core
+    # MXFP4 R4 SNB kernel, uiCA cycles per 256 weights for a call with 1..4 columns (§4 table)
+    mx = {1: 33.20, 2: 54.00, 3: 78.25, 4: 103.00}
+
+    def mx_cycles(n: int) -> float:
+        c, left = 0.0, n
+        while left > 0:
+            k = min(4, left)
+            c += mx[k]
+            left -= k
+        return c / 8.0                                             # per 32 weights
+
+    rows = []
+
+    def add(op: str, typ: str, ncols_fn, note: str, cyc_fn=None) -> None:
+        bits = type_bits(typ)
+        mem = 32 * bits / 8 / bpc
+        tc = type_cycles(compute, typ, scales)
+        c1 = tc["cycles_per_32w"] + tc["lut_cycles_per_32w"]
+        r = {"op": op, "type": typ, "mem_cyc_32w": mem, "note": note, "ratios": []}
+        base = max(mem, cyc_fn(1) if cyc_fn else c1)
+        for n in range(1, n_max + 1):
+            cols = ncols_fn(n)
+            comp_c = cyc_fn(cols) if cyc_fn else cols * c1
+            r["ratios"].append(max(mem, comp_c) / base)
+        rows.append(r)
+
+    ident = lambda n: n  # noqa: E731
+    add("dense GEMV (attn, shared expert, head, indexer wq_b) - vec_dot", "q8_0", ident,
+        "weights once from DRAM (16x16 tiles), n x vec_dot compute")
+    add("routed experts, 1 column per expert (typical)", "mxfp4", lambda n: 1,
+        "tokens rarely share an expert: bytes scale with the expert union, see the MoE row",
+        cyc_fn=lambda c: mx_cycles(c))
+    add("MXFP4 R4 GEMV, all n columns on one weight (shared expert as MXFP4, worst case)",
+        "mxfp4", ident, "n <= 4: one call; n = 5: 4 + 1 columns, 2nd pass from L2",
+        cyc_fn=lambda c: mx_cycles(c))
+    add("dense GEMV - vec_dot", "q4_k", ident, "GLM q4k; compute-bound from n = 3 until task 025")
+    add("LM head GEMV - vec_dot", "q6_k", ident, "GLM q4k head")
+    add("router / gate GEMV - vec_dot", "bf16", ident, "")
+    add("mHC hc_*_fn GEMV - vec_dot", "f32", ident, "DSV4.1")
+    return rows
+
+
+def render_spec(target: dict, samples: int, seed: int, ctxs: tuple[int, ...] = (8192, 131072),
+                grid=SPEC_GRID, reuses: tuple[float, ...] = (0.0, 0.5)) -> str:
+    out: list[str] = []
+    w = out.append
+    comp = load_compute()
+    w("## Speculative decoding (task 031)")
+    w("")
+    w("Target configuration of task 021: dense x4 row-split, routed experts x2 `least-loaded`, "
+      "hierarchical barrier, fp32 scales (D4 repack). Acceptance `a` = per-position probability "
+      "that a draft token is accepted (i.i.d.), E[tokens/step] = 1 + a + ... + a^d. Verify step "
+      "= one target forward over n = 1 + d tokens (spec_verify_step), drafter per step = "
+      "spec_draft_step. Expert union per layer = uniform independent routing (upper bound).")
+    w("")
+    for model_key, preset, method, drafts, alphas in grid:
+        for ctx in ctxs:
+            cost, sync, cp = _recommended_setup(model_key, preset, ctx, target)
+            base = spec_tg(cost, target, sync, cp, method, 0, 0.0, samples=samples, seed=seed)
+            for reuse in reuses:
+                w(f"### {model_key} `{preset}` + {method}, ctx {ctx:,}, expert reuse {reuse:g}: "
+                  f"batch-1 {base['base_tps']:.2f} t/s ({base['base_bytes_per_token'] / GB:.2f} "
+                  f"GB/token)")
+                w("")
+                w("| d | n | experts/layer | verify ms | draft ms | " +
+                  " | ".join(f"a={a:g}: t/s (x)" for a in alphas) + " | break-even a |")
+                w("|---:|---:|---:|---:|---:|" + "---:|" * len(alphas) + "---:|")
+                for d in drafts:
+                    cells = []
+                    r0 = None
+                    for a in alphas:
+                        r = spec_tg(cost, target, sync, cp, method, d, a, samples=samples,
+                                    seed=seed, reuse=reuse)
+                        r0 = r0 or r
+                        cells.append(f"{r['tps']:.2f} ({r['speedup']:.2f}x)")
+                    be = spec_break_even(cost, target, sync, cp, method, d, 2, "least-loaded",
+                                         samples, seed, reuse)
+                    w(f"| {d} | {d + 1} | {r0['verify']['union_experts']:.1f} | "
+                      f"{r0['verify']['t'] * 1e3:.1f} | {r0['draft']['t'] * 1e3:.1f} | "
+                      + " | ".join(cells) + f" | {'-' if be is None else f'{be:.2f}'} |")
+                w("")
+    w("### Per-op cost(n)/cost(1) on one SNB core (time per weight, memory vs compute)")
+    w("")
+    for scales in ("lut", "fp32"):
+        rows = spec_op_ratios(comp, target, scales)
+        w(f"`--scales {scales}` ({'today' if scales == 'lut' else 'after the D4 repack'}):")
+        w("")
+        w("| op | type | DRAM cyc/32 w | n=1 | n=2 | n=3 | n=4 | n=5 | note |")
+        w("|---|---|---:|---:|---:|---:|---:|---:|---|")
+        for r in rows:
+            w(f"| {r['op']} | {r['type']} | {r['mem_cyc_32w']:.1f} | " +
+              " | ".join(f"{x:.2f}" for x in r["ratios"]) + f" | {r['note']} |")
+        w("")
+    nodes = int(target["machine"]["nodes"])
+    w("Routed-expert bytes of the slowest node per MoE layer, E[max node load](n) / E[max](1) "
+      "(experts x2, least-loaded; union of the n tokens' top-k):")
+    w("")
+    w("| model | experts, top-k | expert reuse | n=1 | n=2 | n=3 | n=4 | n=5 | n=6 |")
+    w("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    for name, ne, k in (("dsv41", 384, 6), ("glm53", 256, 8), ("dsv41 DSpark stage", 128, 3)):
+        for reuse in reuses:
+            reps = nodes if "DSpark" in name else 2
+            e1 = union_max_load(ne, k, 1, nodes, reps, "least-loaded", samples, seed, reuse)[1]
+            cells = [union_max_load(ne, k, n, nodes, reps, "least-loaded", samples, seed,
+                                    reuse)[1] / e1 for n in range(1, 7)]
+            w(f"| {name} | {ne}, {k} | {reuse:g} | " + " | ".join(f"{c:.2f}" for c in cells) + " |")
+    w("")
+    w("Not weight-bound, per verify step: FA decode and the fused lightning indexer read each "
+      "KV / index-K slice once and loop the n queries over it (compute x n, bytes x 1); barriers "
+      "x 1 (one graph); activation exchange, element-wise ops, Engram rows x n.")
     return "\n".join(out)
 
 
@@ -2207,7 +2719,8 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
               barrier: str = "hier", threads: int = 32, scales: str = "lut",
               zipf_values: tuple[float, ...] = (0.5, 1.0), samples: int = 100_000,
               seed: int = 1, pack_reuse: bool = False, tiny_fusion: bool = False,
-              fusion_divisor: int | None = None, counts: tuple[int, int] | None = None) -> list[str]:
+              fusion_divisor: int | None = None, counts: tuple[int, int] | None = None,
+              streams: tuple[int, ...] = (), info: dict | None = None) -> list[str]:
     """Sections 6-8: expert placement/routing, sync budget, per-type compute (task 021)."""
     m = cost.model
     nodes = int(target["machine"]["nodes"])
@@ -2222,6 +2735,8 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
     cp = compute_profile(cost, target, comp, scales)
     topk = m.topk or 1
     rows: dict[tuple, dict] = {}
+    # task 036 section 9: the streams table uses the same configuration section 6 recommends
+    rec = (replicas[-1], "least-loaded")
 
     # ---- 6. expert placement + routing ------------------------------------------
     w("### 6. Expert placement and routing (v2)")
@@ -2238,17 +2753,23 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
         w("| r | routing | E[max] node load/layer | method | experts B/node | mem t/s | "
           f"+hier | +flat({threads} thr) | bound | RAM/node | fits |")
         w("|---:|---|---:|---|---:|---:|---:|---:|---|---:|:--:|")
+        # task 032: `rows` = experts x1 row-sharded by node (every node computes R_k of every expert)
+        def pols_for(r: int) -> list[str]:
+            return list(routing) + (["rows"] if r == 1 else [])
+
         for r in replicas:
-            for pol in routing:
+            for pol in pols_for(r):
                 for mode in ("none", "hier", "flat"):
                     rows[(r, pol, mode)] = tg_placement_v2(
                         cost, target, sb[mode], cp, replicas=r, policy=pol, samples=samples,
                         seed=seed, ram_budget_bytes=budget_node)
-        best = min((rows[(r, p, barrier)] for r in replicas for p in routing
+        best = min((rows[(r, p, barrier)] for r in replicas for p in pols_for(r)
                     if rows[(r, p, barrier)]["ram_fits"]), key=lambda x: -x["tg_tps"],
                    default=None)
+        if best is not None:
+            rec = (best["expert_replicas"], best["routing"])
         for r in replicas:
-            for pol in routing:
+            for pol in pols_for(r):
                 a = rows[(r, pol, "hier")]
                 mark = "*" if best is not None and a is best else ""
                 w(f"| {r}{mark} | {pol} | {a['e_max_per_layer']:.2f} | {a['e_max_method']} | "
@@ -2260,7 +2781,9 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
         w(f"E[max] is the expectation of the busiest node's *expert count* per layer; bytes/node = "
           f"(dense + KV)/{nodes} + E[max] x (top-{topk} expert bytes). `owner` = every expert on its "
           f"primary node (replication unused), `least-loaded` = least-loaded holder, greedy; "
-          f"`local-first` = the token's home node takes the experts it holds. `*` = best feasible "
+          f"`local-first` = the token's home node takes the experts it holds; `rows` (task 032) = "
+          f"experts x1, node k holds and computes rows R_k of every expert (E[max] = top-k/{nodes} by "
+          f"construction, `down` reads the SwiGLU vector across nodes). `*` = best feasible "
           f"(hier barrier, `{scales}` scales); RAM budget {budget_node / GB:,.0f} GB/node.")
         w("")
         if best is not None:
@@ -2374,6 +2897,53 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
       "fp16-audit §6.3 where they exist; rows tagged (assumed) are my arithmetic, not a measurement. "
       "No dev-hardware timing is used anywhere (D30).")
     w("")
+
+    # ---- 9. 1..n parallel streams (task 036, D1) -------------------------------
+    if len(streams) > 1:
+        w("### 9. Parallel streams in one decode step (task 036, D1)")
+        w("")
+        rec_reps, rec_policy = rec
+        if info is not None:
+            info["streams_config"] = {"expert_replicas": rec_reps, "routing": rec_policy}
+        rows_s = [tg_placement_v2(cost, target, sb[barrier], cp, replicas=rec_reps,
+                                  policy=rec_policy, samples=samples, seed=seed,
+                                  streams=s) for s in streams]
+        base = rows_s[0]["tg_tps"] or float("inf")
+        w(f"`llama-server -np N` batches one token of every active slot into a single ubatch, so a"
+          f" decode step of `s` streams reads the dense weights once, the KV/indexer/Engram bytes"
+          f" `s` times and the routed experts once per *distinct* active expert")
+        w(f"(`{cost.model.n_experts or 0}` experts, top-`{topk}`: "
+          + ", ".join(f"s={s}: {expert_union(cost.model.n_experts or topk, topk, s):.2f}" for s in streams)
+          + f" of at most {topk * max(streams)}). FLOPs are per token column and do not amortize, so the"
+          f" aggregate compute ceiling is unchanged.")
+        w("")
+        w("| streams | experts/layer | bytes/node/step | mem t/s (step) | sync share | "
+          "aggregate t/s | per-stream t/s | vs 1 stream | bound |")
+        w("|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        for s, a in zip(streams, rows_s):
+            w(f"| {s} | {a['experts_per_layer']:.2f} | {a['bytes_per_node'] / GB:,.2f} GB | "
+              f"{a['memory_tps']:.2f} | {a['sync_ms'] / (a['total_ms'] or 1) * 100:.0f} % | "
+              f"**{a['tg_tps']:.2f}** | {a['tps_per_stream']:.2f} | {a['tg_tps'] / base:.2f}x | "
+              f"{a['bound']} |")
+        w("")
+        w(f"Experts x{rec_reps} + `{rec_policy}`, {barrier} barrier, {scales} scales, ctx "
+          f"{cost.ctx:,} - the configuration section 6 recommends. `bytes/node/step` is the slowest"
+          f" node's DRAM read for one step of `s` tokens, `mem t/s (step)` is `1/`memory time (i.e."
+          f" `s x` the per-stream rate), `aggregate t/s` adds the QPI and barrier time and is the"
+          f" number to compare with the sum of `s` single-stream requests.")
+        w("")
+        w(f"- The per-node expert count for `s > 1` spreads the `s`-token union evenly and holds the"
+          f" one-token imbalance factor (`{rows_s[0]['e_max_per_layer']:.2f}` of "
+          f"`{topk}/{nodes}`) constant, i.e. it does **not** claim the better balance more draws would"
+          f" bring - a conservative choice, stated rather than modelled.")
+        w("- Modelled as one ubatch: the SNB GEMV kernels read each weight once for up to 4 columns"
+          " (kernel-mxfp4-tg.md §3), which is what makes the dense part amortize; quant types without"
+          " such a kernel (Q8_0, Q4_K, ... - tasks 020/025/034/035) still re-read per column, so the"
+          " real gain for those types is smaller than this table (they are the non-expert bytes).")
+        w("- Assumes the server really batches the slots (continuous batching, `-np N`, equal decode"
+          " rate) and that attention/KV reads for `s` streams are `s x` - true per token, and the"
+          " reason the aggregate saturates below `s x`.")
+        w("")
 
     return out
 
@@ -2590,6 +3160,44 @@ def selftest_v2(target: dict, structural: list[tuple[str, bool]]) -> int:
         rows.append((f"{key}: hier + tiny-node fusion ms/token", fu.ms, want_fused, 0.02,
                      "op-inventory §7 row '(/3 nodes)'"))
     table(rows, "v2 item 2: sync budget vs docs/research/op-inventory.md §7")
+    # --- item 4 (task 036): parallel streams in one decode step ------------------
+    rows = [
+        ("dsv41: distinct experts/layer, 2 streams", expert_union(384, 6, 2), 11.90625, 1e-4,
+         "384 x (1 - (378/384)^2)"),
+        ("dsv41: distinct experts/layer, 3 streams", expert_union(384, 6, 3), 17.72065, 1e-3,
+         "384 x (1 - (378/384)^3)"),
+        ("glm53: distinct experts/layer, 3 streams", expert_union(256, 8, 3), 23.24631, 1e-3,
+         "256 x (1 - (248/256)^3)"),
+    ]
+    for key, profile in (("dsv41", "d26"), ("glm53", "q4k")):
+        cost = _case(key, profile, ctx=131072)
+        sb_none = sync_budget(sync, target, cost.model, mode="none")
+        cp_lut = compute_profile(cost, target, comp, "lut")
+        one = tg_placement_v2(cost, target, sb_none, cp_lut, replicas=2, policy="least-loaded")
+        one_s = tg_placement_v2(cost, target, sb_none, cp_lut, replicas=2, policy="least-loaded",
+                                streams=1)
+        rows.append((f"{key}: streams=1 == the per-token placement (bytes/node)",
+                     one_s["bytes_per_node"], one["bytes_per_node"], 1e-9,
+                     "tg_placement_v2 default"))
+        rows.append((f"{key}: streams=1 == the per-token placement (TG)",
+                     one_s["tg_tps"], one["tg_tps"], 1e-9, "tg_placement_v2 default"))
+        s2 = tg_placement_v2(cost, target, sb_none, cp_lut, replicas=2, policy="least-loaded",
+                             streams=2)
+        s3 = tg_placement_v2(cost, target, sb_none, cp_lut, replicas=2, policy="least-loaded",
+                             streams=3)
+        structural.append((f"{key}: aggregate TG rises with the number of streams",
+                           one["tg_tps"] < s2["tg_tps"] < s3["tg_tps"]))
+        structural.append((f"{key}: aggregate TG grows less than linearly (< 3x at 3 streams)",
+                           s3["tg_tps"] < 3.0 * one["tg_tps"]))
+        structural.append((f"{key}: per-stream TG drops with the number of streams",
+                           s3["tps_per_stream"] < s2["tps_per_stream"] < one["tg_tps"]))
+        structural.append((f"{key}: only the KV/random term scales with streams",
+                           abs((s3["bytes_dense_per_node"] - s2["bytes_dense_per_node"])
+                               - (s2["bytes_dense_per_node"] - one["bytes_dense_per_node"])) < 1e-6))
+        structural.append((f"{key}: 3-stream expert bytes < 3x one token",
+                           s3["bytes_experts_per_node"] < 3.0 * one["bytes_experts_per_node"]))
+    table(rows, "task 036: parallel decode streams (distinct experts, streams=1 identity)")
+
     pr = sync_budget(sync, target, load_model("dsv41", None, None), mode="hier", pack_reuse=True)
     structural.append(("src1 pack reuse removes exactly the pack barriers",
                        pr.total_barriers == 4004 - 588 + 200))
@@ -2637,6 +3245,19 @@ def selftest_v2(target: dict, structural: list[tuple[str, bool]]) -> int:
                            cps["compute_tps"] >= cpl["compute_tps"]))
         structural.append((f"{key}: compute is not the bind at this profile",
                            cps["compute_tps"] > 2 * rr[1]["tg_tps"]))
+        # task 032: experts x1 row-sharded by node = r=4 least-loaded bytes/node at r=1 RAM, beats x2 least-loaded
+        rows_pl = tg_placement_v2(cost, target, sb_none, cps, replicas=1, policy="rows")
+        own1 = tg_placement_v2(cost, target, sb_none, cps, replicas=1, policy="owner")
+        structural.append((f"{key}: rows bytes/node == r=4 least-loaded (all local, balanced)",
+                           abs(rows_pl["bytes_per_node"] - rr[2]["bytes_per_node"]) < 1e-6 * rr[2]["bytes_per_node"]))
+        structural.append((f"{key}: rows RAM/node == r=1 (x1 experts)",
+                           abs(rows_pl["ram_per_node_bytes"] - own1["ram_per_node_bytes"]) < 1.0))
+        structural.append((f"{key}: rows TG > r=2 least-loaded TG", rows_pl["tg_tps"] > rr[1]["tg_tps"]))
+        v1r = {p["placement"]: p for p in tg_placements(cost, target, ["replicate", "expert_rows"])}
+        structural.append((f"{key}: v1 expert_rows bytes/node == v1 replicate",
+                           abs(v1r["expert_rows"]["bytes_per_node"] - v1r["replicate"]["bytes_per_node"]) < 1.0))
+        structural.append((f"{key}: SwiGLU activation 1-5 MB/token (top-k x moe_inter x 4 B x MoE layers)",
+                           1e6 <= swiglu_act_bytes(cost) <= 5e6))
     return fails
 
 
@@ -2783,6 +3404,28 @@ def selftest(args) -> int:
                        all(r["bytes"] >= 0 and r["macs"] >= 0 for r in noz.rows)))
 
     fails += selftest_v2(target, structural)
+
+    # --- speculative decoding (task 031) -------------------------------------------
+    for key, preset, method in (("dsv41", "d26", "dspark"), ("glm53", "q4k", "mtp")):
+        cost, sb, cp = _recommended_setup(key, preset, 8192, target)
+        v2 = tg_placement_v2(cost, target, sb, cp, replicas=2, policy="least-loaded")
+        s0 = spec_tg(cost, target, sb, cp, method, 0, 0.0, samples=2000)
+        structural.append((f"{key}: spec d=0 == v2 recommended TG ({s0['tps']:.3f} vs {v2['tg_tps']:.3f})",
+                           abs(s0["tps"] - v2["tg_tps"]) < 1e-9))
+        s1 = spec_tg(cost, target, sb, cp, method, 2, 1.0, samples=2000)
+        structural.append((f"{key}: spec a=1 d=2 emits 3 tokens/step and beats batch-1",
+                           abs(s1["tokens_per_step"] - 3.0) < 1e-12 and s1["speedup"] > 1.0))
+        s2 = spec_tg(cost, target, sb, cp, method, 2, 0.0, samples=2000)
+        structural.append((f"{key}: spec a=0 is slower than batch-1 (verify + draft cost)",
+                           s2["speedup"] < 1.0))
+        s3 = spec_tg(cost, target, sb, cp, method, 2, 0.7, samples=2000, reuse=1.0)
+        structural.append((f"{key}: expert reuse 1 -> union = top-k",
+                           abs(s3["verify"]["union_experts"] - cost.model.topk) < 1e-9))
+    structural.append(("expected_union(384, 6, 1) == 6 and grows with n",
+                       abs(expected_union(384, 6, 1) - 6) < 1e-9
+                       and expected_union(384, 6, 4) > expected_union(384, 6, 2) > 6))
+    structural.append(("E[tokens/step](d=3, a=0.5) = 1.875",
+                       abs(expected_tokens_per_step(3, 0.5) - 1.875) < 1e-12))
     print()
     for label, ok in structural:
         print(f"{'structural':44s} {'':>14s} {'':>14s} {'':>8s}  "
@@ -2910,7 +3553,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expert-replicas", default="all",
                     help="copies of every routed expert, on r distinct nodes (1, 2, 4, or 'all' "
                          "to show every r; default all)")
-    ap.add_argument("--routing", default="owner", choices=list(ROUTING_POLICIES),
+    ap.add_argument("--routing", default="owner", choices=list(ROUTING_POLICIES) + ["rows"],
                     help="which holder computes an active expert (default owner)")
     ap.add_argument("--prior", default="uniform", choices=["uniform", "zipf"],
                     help="routing prior for E[max] (default uniform)")
@@ -2927,11 +3570,26 @@ def main(argv: list[str] | None = None) -> int:
                     metavar="K", help="divide the per-token barrier count by K (default 3)")
     ap.add_argument("--sync-counts", metavar="NODE,PACK",
                     help="barrier counts for a model with no inventory in sync.json")
+    ap.add_argument("--streams", default="",
+                    help="parallel decode streams to model as ONE ubatch (task 036): "
+                         "e.g. 1,2,3 or all. Default: no streams section")
     ap.add_argument("--mc-samples", type=int, default=100_000,
                     help="Monte-Carlo samples for E[max] (default 100000)")
     ap.add_argument("--seed", type=int, default=1, help="RNG seed for Monte-Carlo (default 1)")
     ap.add_argument("--scenarios", action="store_true",
                     help="print the task-021 item-4 scenario grid (scenarios.json) and exit")
+    ap.add_argument("--spec", metavar="D,A",
+                    help="speculative decoding (task 031): draft length D, per-position acceptance A "
+                         "-> verify + drafter bytes/token and t/s at the task-021 target config "
+                         "(experts x2 least-loaded, hier barrier, fp32 scales)")
+    ap.add_argument("--spec-method", default="auto", choices=list(SPEC_METHODS),
+                    help="drafter for --spec: dspark (DSV4.1), mtp (GLM-5.3), ngram; auto = per model")
+    ap.add_argument("--spec-expert-reuse", type=float, default=0.0, metavar="R",
+                    help="--spec/--spec-grid: token-to-token expert reuse in [0,1] (0 = independent "
+                         "routing, the upper bound on the verify batch's expert union)")
+    ap.add_argument("--spec-grid", action="store_true",
+                    help="print the task-031 tables: DSpark / MTP / n-gram t/s vs draft length x "
+                         "acceptance, break-even acceptance, per-op cost(n)/cost(1)")
     ap.add_argument("--fetch-gguf-header", metavar="USER/REPO/FILE.gguf",
                     help="download only a public GGUF's header into tmp/ and exit "
                          "(stop as soon as the tensor-info table is parsed, <= 64 MB)")
@@ -2952,6 +3610,36 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(rows, indent=2, default=float))
         else:
             print(render_scenarios(rows, target))
+        return 0
+    if args.spec_grid:
+        print(render_spec(load_target(), samples=min(args.mc_samples, 20_000), seed=args.seed,
+                          reuses=(0.0, args.spec_expert_reuse) if args.spec_expert_reuse else (0.0, 0.5)))
+        return 0
+    if args.spec:
+        target = load_target()
+        try:
+            d_s, a_s = args.spec.split(",")
+            n_draft, alpha = int(d_s), float(a_s)
+        except ValueError:
+            raise SystemExit("--spec needs D,A (e.g. 3,0.7)")
+        key = args.model or "dsv41"
+        preset = args.profile or ("d26" if key == "dsv41" else "q4k")
+        ctx = args.ctx if args.ctx is not None else int(target["defaults"]["ctx"])
+        cost, sync, cp = _recommended_setup(key, preset, ctx, target)
+        r = spec_tg(cost, target, sync, cp, args.spec_method, n_draft, alpha,
+                    samples=min(args.mc_samples, 20_000), seed=args.seed,
+                    reuse=args.spec_expert_reuse)
+        if args.json:
+            print(json.dumps(r, indent=2, default=float))
+        else:
+            v, dr = r["verify"], r["draft"]
+            print(f"{key} {preset} ctx {ctx:,} {r['method']} d={n_draft} a={alpha:g}: "
+                  f"{r['tokens_per_step']:.2f} tokens/step, verify n={v['n']} {v['t'] * 1e3:.1f} ms "
+                  f"(experts/layer {v['union_experts']:.1f}, E[max] {v['e_max']:.2f}, "
+                  f"{v['bytes_per_node'] / GB:.2f} GB/node, sync {v['t_sync'] * 1e3:.1f} ms), "
+                  f"draft {dr['t'] * 1e3:.1f} ms ({dr['bytes_total'] / GB:.2f} GB) -> "
+                  f"{r['tps']:.2f} t/s vs {r['base_tps']:.2f} batch-1 ({r['speedup']:.2f}x), "
+                  f"{r['bytes_per_token'] / GB:.2f} GB/token vs {r['base_bytes_per_token'] / GB:.2f}")
         return 0
     if args.fetch_gguf_header:
         out = REPO_ROOT / "tmp" / (args.fetch_gguf_header.rsplit("/", 1)[-1] + ".header.gguf")
@@ -3012,11 +3700,14 @@ def main(argv: list[str] | None = None) -> int:
             reps = (int(reps_arg),)
         else:
             raise SystemExit("--expert-replicas takes 1, 2, 4 or all")
+        streams = parse_streams(args.streams)
+        v2_info: dict = {}
         v2_lines = render_v2(cost, target, sync, comp, replicas=reps, barrier=args.barrier,
                              threads=threads, scales=args.scales, samples=args.mc_samples,
                              seed=args.seed, pack_reuse=args.src1_pack_reuse,
                              tiny_fusion=args.tiny_node_fusion is not None,
-                             fusion_divisor=args.tiny_node_fusion, counts=counts)
+                             fusion_divisor=args.tiny_node_fusion, counts=counts,
+                             streams=streams, info=v2_info)
         sb = sync_budget(sync, target, model, mode=args.barrier, threads=threads,
                          pack_reuse=args.src1_pack_reuse,
                          tiny_fusion=args.tiny_node_fusion is not None,
@@ -3033,6 +3724,13 @@ def main(argv: list[str] | None = None) -> int:
             "compute": {k: v for k, v in cp.items() if k != "types"},
             "compute_types": cp["types"],
             "expert_replicas": list(reps),
+            "streams": ([tg_placement_v2(cost, target, sb, cp,
+                                         replicas=(v2_info["streams_config"]["expert_replicas"]),
+                                         policy=v2_info["streams_config"]["routing"],
+                                         prior=args.prior, zipf=args.zipf_s,
+                                         samples=args.mc_samples, seed=args.seed, streams=n)
+                         for n in streams] if len(streams) > 1 else []),
+            "streams_config": v2_info.get("streams_config", {}),
         }
 
     if args.json:

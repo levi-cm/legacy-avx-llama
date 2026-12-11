@@ -10,6 +10,13 @@
 
 ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void);
 
+// Task 032: the repacked layout + kernel CPU_REPACK would give tensor t (nullptr = none, or repack disabled in
+// this build), and the repack into t->data. The CPU_NUMA_SHARD buffer (numa-repl.cpp) uses them to hold
+// repacked routed experts, so experts keep the repack kernels when they are row-sharded by NUMA node.
+ggml::cpu::tensor_traits * ggml_cpu_repack_traits(const struct ggml_tensor * t);
+int                        ggml_cpu_repack_tensor(ggml::cpu::tensor_traits * traits, struct ggml_tensor * t,
+                                                  const void * data, size_t size);
+
 template <int K> constexpr int QK_0() {
     if constexpr (K == 1) {
         return QK1_0;
@@ -309,6 +316,51 @@ void ggml_q4_K_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RE
 void ggml_gemv_q4_K_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #if defined(__AVX__) && !defined(__AVX2__)
 void ggml_gemv_q4_K_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+#endif
+
+// Q4_0 / IQ4_NL / IQ4_XS "R4 SNB" layouts for Sandy Bridge (task 035): the same 4-row interleave and
+// kernel structure as MXFP4 above, with the format's own codebook and scale handling.
+// Design and cost model: docs/research/kernel-iq4-q4_0-tg.md.
+//
+// Q4_0 and IQ4_NL, per group of 4 rows (4 * nb01 bytes, the same size as the plain rows), nb = n / 32:
+//   d16[nb][4] : row r, block b: the block scale d, fp16 as in the GGUF (72 B per 128 weights = 4.5 bpw)
+//   qs[nb][64] : byte 16*L + 4*r + c = row r, plain qs[4*L + c] (L, c = 0..3);
+//                low nibble -> k = 4*L + c, high nibble -> 16 + 4*L + c
+//   -> 8 + 4*16 = 72 B per 128 weights = 4.5 bpw, exactly the plain Q4_0 / IQ4_NL size. The fp16 scale
+//   is kept (fp32 would cost 5.0 bpw, +11 % DRAM traffic in a memory-bound kernel) and converted in the
+//   kernel with the same formula as ggml_compute_fp16_to_fp32 (bit-exact, no 256 KB table).
+//
+// IQ4_XS, per group of 4 rows and 256-element super-block (4 * 136 bytes = 544 B, 4.25 bpw):
+//   d16[4]    : row r: the fp16 super-block scale d
+//   ls[8][3]  : 6-bit sub-block scales, sub-block i, row r in bits 6*r..6*r+5 of the little-endian
+//               24-bit word i (the stored value is the GGUF `ls` field as is; the kernel subtracts 32)
+//   qs[8][64] : sub-block i, the 64-byte pattern above (8 x 32 weights)
+//   -> 8 + 24 + 512 = 544 B per 4 rows x 256 weights = 4.25 bpw, exactly the plain IQ4_XS size, so no
+//   layout padding and no change to nb[] (the sub-block scales stay 6-bit packed for that reason).
+//
+// Activations:
+//   Q4_0 / IQ4_NL: the q8_0 activation pairs of MXFP4 (GGML_Q4_R4_SNB_ACT_PAIR bytes: pre-broadcast k-quads
+//   at +0, dy at +256, the unsigned-offset correction off*sum(q8) at +288 with off = 8 for Q4_0's (q - 8)
+//   and off = 0 for IQ4_NL's signed codebook). Integer dots are bit-identical to ggml_vec_dot_q4_0_q8_0 /
+//   ggml_vec_dot_iq4_nl_q8_0.
+//   IQ4_XS: per 256-element super-block, GGML_IQ4_XS_R4_SNB_ACT_BLOCK bytes: yq[64][16] (the q8_K k-quads,
+//   pre-broadcast as above) at +0 and d[4] (the fp32 q8_K block scale, 4 copies) at +1024. The q8_K
+//   quantizer is the one of the plain path, so the int32 sums are bit-identical to
+//   ggml_vec_dot_iq4_xs_q8_K.
+#define GGML_Q4_R4_SNB_ACT_PAIR 320
+#define GGML_IQ4_XS_R4_SNB_ACT_BLOCK 1088
+size_t ggml_q4_r4_snb_act_stride(int64_t n);
+void ggml_q4_0_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t b0, int64_t b1);
+void ggml_iq4_nl_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t b0, int64_t b1);
+size_t ggml_iq4_xs_r4_snb_act_stride(int64_t n);
+void ggml_iq4_xs_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t b0, int64_t b1);
+void ggml_gemv_q4_0_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+void ggml_gemv_iq4_nl_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+void ggml_gemv_iq4_xs_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+#if defined(__AVX__) && !defined(__AVX2__)
+void ggml_gemv_q4_0_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+void ggml_gemv_iq4_nl_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+void ggml_gemv_iq4_xs_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #endif
 
 #if defined(__cplusplus)
