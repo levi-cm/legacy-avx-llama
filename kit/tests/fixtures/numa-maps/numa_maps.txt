@@ -1,0 +1,5 @@
+00200000 bind:0 file=/huge/kv huge dirty=1 N0=1 kernelpagesize_kB=2048
+00400000 default heap anon=4 dirty=4 N0=2 N2=2 kernelpagesize_kB=4
+00500000 bind:2 anon=2 dirty=2 N2=2 kernelpagesize_kB=4
+00600000 bind:0 anon=1 dirty=1 N0=1 kernelpagesize_kB=4
+01000000 bind:2 anon=3 dirty=3 N2=3 kernelpagesize_kB=4
