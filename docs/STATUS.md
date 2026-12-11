@@ -268,6 +268,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 046 fa-prefill-residual | – | – | starting |
 | 048 indexer-prefill-gemm | – | – | starting |
 | 049 prefix-cache | – | – | starting |
+| 050 dsv41-drift (Opus) | – | – | starting |
+| 051 expert-prefetch (Opus) | – | – | starting |
+| 055 kv-placement (Opus) | – | – | starting |
+| 056 numa-review (Opus) | – | – | starting |
+| 058 upstream-scan (Opus) | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution

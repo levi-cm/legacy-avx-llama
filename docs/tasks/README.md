@@ -136,6 +136,11 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 046 | fa-prefill-residual | invest. | (039) | open |
 | 048 | indexer-prefill-gemm | M3 | (016, 039) | open |
 | 049 | prefix-cache | B | (039) | open |
+| 050 | dsv41-drift | M1 check | — Opus | open |
+| 051 | expert-prefetch | M2 | (029) — Opus | open |
+| 055 | kv-placement | M2 | (018, 029, 041) — Opus | open |
+| 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | open |
+| 058 | upstream-scan | B | — Opus | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
