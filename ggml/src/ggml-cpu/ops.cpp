@@ -1499,6 +1499,115 @@ void ggml_compute_forward_cumsum(
     }
 }
 
+// ---------------------------------------------------------------------------
+// AVX1 row accumulators of the small reduction ops (SUM_ROWS, NORM, RMS_NORM)
+//
+// 256-bit float ops into ggml_float (= double) accumulators: the same accumulator precision as the
+// scalar loops, so only the summation order changes. GGML_CPU_DISABLE_SNB_VEC=1 keeps the scalar order
+// (that is the reference these are checked against).
+
+#if defined(__AVX__)
+// add the 8 floats of v to the double accumulators a0/a1 (4 doubles each)
+static inline void ggml_acc_pd8_avx1(__m256d * a0, __m256d * a1, const __m256 v) {
+    *a0 = _mm256_add_pd(*a0, _mm256_cvtps_pd(_mm256_castps256_ps128(v)));
+    *a1 = _mm256_add_pd(*a1, _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
+}
+
+static inline ggml_float ggml_acc_pd_reduce_avx1(const __m256d a[4]) {
+    const __m256d s = _mm256_add_pd(_mm256_add_pd(a[0], a[1]), _mm256_add_pd(a[2], a[3]));
+    __m128d h = _mm_add_pd(_mm256_castpd256_pd128(s), _mm256_extractf128_pd(s, 1));
+    h = _mm_hadd_pd(h, h);
+    return (ggml_float) _mm_cvtsd_f64(h);
+}
+#endif
+
+// sum(x) for SQUARE == false, sum(x*x) for SQUARE == true
+// (the sum of squares is what rms_norm needs, the plain sum what SUM_ROWS and NORM need)
+template <bool SQUARE>
+static inline ggml_float ggml_acc_f32_ggf(const int64_t n, const float * x) {
+    ggml_float sum = 0.0;
+    int64_t i = 0;
+
+#if defined(__AVX__)
+    if (!ggml_cpu_snb_vec_disabled()) {
+        __m256d a0 = _mm256_setzero_pd();
+        __m256d a1 = _mm256_setzero_pd();
+        __m256d a2 = _mm256_setzero_pd();
+        __m256d a3 = _mm256_setzero_pd();
+
+        for (; i + 15 < n; i += 16) {
+            __m256 v0 = _mm256_loadu_ps(x + i);
+            __m256 v1 = _mm256_loadu_ps(x + i + 8);
+            if constexpr (SQUARE) {
+                v0 = _mm256_mul_ps(v0, v0);
+                v1 = _mm256_mul_ps(v1, v1);
+            }
+            ggml_acc_pd8_avx1(&a0, &a1, v0);
+            ggml_acc_pd8_avx1(&a2, &a3, v1);
+        }
+        for (; i + 7 < n; i += 8) {
+            __m256 v = _mm256_loadu_ps(x + i);
+            if constexpr (SQUARE) {
+                v = _mm256_mul_ps(v, v);
+            }
+            ggml_acc_pd8_avx1(&a0, &a1, v);
+        }
+
+        const __m256d acc[4] = { a0, a1, a2, a3 };
+        sum = ggml_acc_pd_reduce_avx1(acc);
+    }
+#endif
+
+    for (; i < n; i++) {
+        sum += (ggml_float)(SQUARE ? x[i] * x[i] : x[i]);
+    }
+
+    return sum;
+}
+
+// y = x - mean and mean((x - mean)^2), same accumulator as ggml_vec_cvar_f32 (ggml_float), vectorized
+// centering and squaring (NORM = LayerNorm)
+static inline ggml_float ggml_vec_cvar_f32_snb(const int64_t n, float * y, const float * x, const float mean) {
+    ggml_float sum = 0.0;
+    int64_t i = 0;
+
+#if defined(__AVX__)
+    if (!ggml_cpu_snb_vec_disabled()) {
+        const __m256 vmean = _mm256_set1_ps(mean);
+
+        __m256d a0 = _mm256_setzero_pd();
+        __m256d a1 = _mm256_setzero_pd();
+        __m256d a2 = _mm256_setzero_pd();
+        __m256d a3 = _mm256_setzero_pd();
+
+        for (; i + 15 < n; i += 16) {
+            const __m256 v0 = _mm256_sub_ps(_mm256_loadu_ps(x + i),     vmean);
+            const __m256 v1 = _mm256_sub_ps(_mm256_loadu_ps(x + i + 8), vmean);
+            _mm256_storeu_ps(y + i,     v0);
+            _mm256_storeu_ps(y + i + 8, v1);
+            ggml_acc_pd8_avx1(&a0, &a1, _mm256_mul_ps(v0, v0));
+            ggml_acc_pd8_avx1(&a2, &a3, _mm256_mul_ps(v1, v1));
+        }
+        for (; i + 7 < n; i += 8) {
+            const __m256 v = _mm256_sub_ps(_mm256_loadu_ps(x + i), vmean);
+            _mm256_storeu_ps(y + i, v);
+            ggml_acc_pd8_avx1(&a0, &a1, _mm256_mul_ps(v, v));
+        }
+
+        const __m256d acc[4] = { a0, a1, a2, a3 };
+        sum = ggml_acc_pd_reduce_avx1(acc);
+    }
+#endif
+
+    for (; i < n; i++) {
+        const float v = x[i] - mean;
+        y[i] = v;
+        sum += (ggml_float)(v * v);
+    }
+
+    return sum/n;
+}
+
 // ggml_compute_forward_sum_rows
 
 static void ggml_compute_forward_sum_rows_f32(
@@ -1526,9 +1635,7 @@ static void ggml_compute_forward_sum_rows_f32(
             for (int64_t i1 = 0; i1 < ne01; i1++) {
                 float * src_row = (float *) ((char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03);
                 float * dst_row = (float *) ((char *) dst->data  + i1*nb1  + i2*nb2  + i3*nb3);
-                float row_sum = 0;
-                ggml_vec_sum_f32(ne00, &row_sum, src_row);
-                dst_row[0] = row_sum;
+                dst_row[0] = (float) ggml_acc_f32_ggf<false>(ne00, src_row);
             }
         }
     }
@@ -4167,8 +4274,7 @@ static void ggml_compute_forward_norm_f32(
                 if (nb00 == sizeof(float) && nb0 == sizeof(float)) {
                     const float * xf = (const float *) x;
 
-                    float sum = 0.0;
-                    ggml_vec_sum_f32(ne00, &sum, xf);
+                    const float sum  = (float) ggml_acc_f32_ggf<false>(ne00, xf);
                     float mean = sum/ne00;
 
                     float * yf = (float *) y;
@@ -4179,7 +4285,7 @@ static void ggml_compute_forward_norm_f32(
                     vDSP_vsadd(xf, 1, &mean, yf, 1, ne00);
                     vDSP_measqv(yf, 1, &variance, ne00);
 #else
-                    variance = ggml_vec_cvar_f32(ne00, yf, xf, mean);
+                    variance = ggml_vec_cvar_f32_snb(ne00, yf, xf, mean);
 #endif //GGML_USE_ACCELERATE
 
                     const float scale = 1.0f/sqrtf(variance + eps);
@@ -4236,43 +4342,9 @@ enum ggml_rms_norm_fuse_op {
     GGML_RMS_NORM_FUSE_OP_MUL,
 };
 
-// sum of squares for rms_norm: AVX1 float multiplies, ggml_float (= double) accumulators, i.e. the same
-// accumulator precision as the scalar loop. Only the summation order changes.
+// sum of squares for rms_norm (see ggml_acc_f32_ggf above for the AVX1 loop)
 static inline ggml_float ggml_vec_sum_sq_f32(const int64_t n, const float * x) {
-    ggml_float sum = 0.0;
-    int64_t i = 0;
-
-#if defined(__AVX__)
-    if (!ggml_cpu_snb_vec_disabled()) {
-        __m256d a0 = _mm256_setzero_pd();
-        __m256d a1 = _mm256_setzero_pd();
-        __m256d a2 = _mm256_setzero_pd();
-        __m256d a3 = _mm256_setzero_pd();
-        for (; i + 15 < n; i += 16) {
-            const __m256 v0 = _mm256_mul_ps(_mm256_loadu_ps(x + i    ), _mm256_loadu_ps(x + i    ));
-            const __m256 v1 = _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(x + i + 8));
-            a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm256_castps256_ps128(v0)));
-            a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm256_extractf128_ps(v0, 1)));
-            a2 = _mm256_add_pd(a2, _mm256_cvtps_pd(_mm256_castps256_ps128(v1)));
-            a3 = _mm256_add_pd(a3, _mm256_cvtps_pd(_mm256_extractf128_ps(v1, 1)));
-        }
-        for (; i + 7 < n; i += 8) {
-            const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(x + i));
-            a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm256_castps256_ps128(v)));
-            a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
-        }
-        const __m256d s = _mm256_add_pd(_mm256_add_pd(a0, a1), _mm256_add_pd(a2, a3));
-        __m128d h = _mm_add_pd(_mm256_castpd256_pd128(s), _mm256_extractf128_pd(s, 1));
-        h = _mm_hadd_pd(h, h);
-        sum = (ggml_float) _mm_cvtsd_f64(h);
-    }
-#endif
-
-    for (; i < n; i++) {
-        sum += (ggml_float)(x[i] * x[i]);
-    }
-
-    return sum;
+    return ggml_acc_f32_ggf<true>(n, x);
 }
 
 template <ggml_rms_norm_fuse_op FUSE_OP>
@@ -6392,17 +6464,22 @@ static void rope_yarn(
     *sin_theta = sinf(theta) * mscale;
 }
 
+// The rope cache of one position holds the cos values of the n_rot/2 pairs in [0, n_rot/2) and the sin
+// values in [n_rot/2, n_rot): split, because rotate_pairs() then reads 8 (f32 AVX1) or 4 consecutive pairs
+// per iteration and does not have to de-interleave cache[i0 + 0] / cache[i0 + 1] again.
+// n_rot is the number of elements that rotate_pairs() rotates (n_dims, or ne0 for GGML_ROPE_TYPE_VISION),
+// i.e. the pairs past n_rot/2 are never read and are not computed.
 static void ggml_rope_cache_init(
-     float theta_base, float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
-     float * cache, float sin_sign, float theta_scale) {
+     float theta_base, float freq_scale, const float * freq_factors, float corr_dims[2], int64_t n_rot, float ext_factor, float mscale,
+     float * cos_cache, float * sin_cache, float sin_sign, float theta_scale) {
     // ref: https://github.com/jquesnelle/yarn/blob/master/scaled_rope/LlamaYaRNScaledRotaryEmbedding.py
     float theta = theta_base;
-    for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
+    for (int64_t i0 = 0; i0 < n_rot; i0 += 2) {
         const float ff = freq_factors ? freq_factors[i0/2] : 1.0f;
         rope_yarn(
-            theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1]
+            theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cos_cache[i0/2], &sin_cache[i0/2]
         );
-        cache[i0 + 1] *= sin_sign;
+        sin_cache[i0/2] *= sin_sign;
 
         theta *= theta_scale;
     }
@@ -6410,8 +6487,8 @@ static void ggml_rope_cache_init(
 
 static void ggml_mrope_cache_init(
      float theta_base_t, float theta_base_h, float theta_base_w, float theta_base_e, int sections[4], bool is_imrope, bool indep_sects,
-     float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
-     float * cache, float sin_sign, float theta_scale) {
+     float freq_scale, const float * freq_factors, float corr_dims[2], int64_t n_rot, float ext_factor, float mscale,
+     float * cos_cache, float * sin_cache, float sin_sign, float theta_scale) {
     // ref: https://github.com/jquesnelle/yarn/blob/master/scaled_rope/LlamaYaRNScaledRotaryEmbedding.py
     float theta_t = theta_base_t;
     float theta_h = theta_base_h;
@@ -6420,9 +6497,9 @@ static void ggml_mrope_cache_init(
     int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
     int sec_w = sections[1] + sections[0];
     int sec_e = sections[2] + sec_w;
-    GGML_ASSERT(sect_dims <= ne0);
+    GGML_ASSERT(sect_dims <= n_rot);
 
-    for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
+    for (int64_t i0 = 0; i0 < n_rot; i0 += 2) {
         const float ff = freq_factors ? freq_factors[i0/2] : 1.0f;
 
         int sector = (i0 / 2) % sect_dims;
@@ -6467,9 +6544,9 @@ static void ggml_mrope_cache_init(
         }
 
         rope_yarn(
-            theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1]
+            theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cos_cache[i0/2], &sin_cache[i0/2]
         );
-        cache[i0 + 1] *= sin_sign;
+        sin_cache[i0/2] *= sin_sign;
 
         theta_t *= theta_scale;
         theta_w *= theta_scale;
@@ -6477,15 +6554,99 @@ static void ggml_mrope_cache_init(
         theta_e *= theta_scale;
     }
 }
+#if defined(__AVX__)
+// f32 AVX1 rotate_pairs() loops. Every element keeps the scalar expression and its evaluation order
+// (x0*cos - x1*sin and x0*sin + x1*cos, four multiplies and one add/sub each), so the result is
+// bit-identical to the scalar loop below; only 8 pairs (or 2 pairs for the adjacent layout) are done at
+// a time and the (cos, sin) cache is already split into two flat arrays.
 
+// NEOX / MROPE / VISION layout: pair ip is (src[ip], src[ip + n_offset]) with n_offset == n/2, so the two
+// halves of the rotated window are contiguous and can be loaded as vectors.
+static void rotate_pairs_f32_avx1_offset(const int64_t n_pairs, const int64_t n_offset,
+        const float * cos_cache, const float * sin_cache, const float * src, float * dst) {
+    int64_t ip = 0;
+    for (; ip + 7 < n_pairs; ip += 8) {
+        const __m256 c  = _mm256_loadu_ps(cos_cache + ip);
+        const __m256 s  = _mm256_loadu_ps(sin_cache + ip);
+        const __m256 x0 = _mm256_loadu_ps(src + ip);
+        const __m256 x1 = _mm256_loadu_ps(src + n_offset + ip);
+
+        _mm256_storeu_ps(dst + ip,            _mm256_sub_ps(_mm256_mul_ps(x0, c), _mm256_mul_ps(x1, s)));
+        _mm256_storeu_ps(dst + n_offset + ip, _mm256_add_ps(_mm256_mul_ps(x0, s), _mm256_mul_ps(x1, c)));
+    }
+    for (; ip < n_pairs; ip++) {
+        const float c  = cos_cache[ip];
+        const float s  = sin_cache[ip];
+        const float x0 = src[ip];
+        const float x1 = src[ip + n_offset];
+
+        dst[ip]            = x0*c - x1*s;
+        dst[ip + n_offset] = x0*s + x1*c;
+    }
+}
+
+// rotate 2 adjacent pairs (4 floats) of one 128-bit vector: {re0, im0, re1, im1} with the (cos, sin) values
+// of each pair duplicated to its two lanes
+static inline __m128 rotate_pairs_f32_avx1_2pairs(const __m128 x, const __m128 cos2, const __m128 sin2) {
+    const __m128 t1 = _mm_mul_ps(x, cos2);                              // re0*c0, im0*c0, re1*c1, im1*c1
+    const __m128 t2 = _mm_mul_ps(x, sin2);                              // re0*s0, im0*s0, re1*s1, im1*s1
+    const __m128 ts = _mm_shuffle_ps(t2, t2, _MM_SHUFFLE(2, 3, 0, 1));  // swap the two lanes of each pair
+
+    // even lanes: t1 - ts, odd lanes: t1 + ts
+    return _mm_addsub_ps(t1, ts);
+}
+
+// GGML_ROPE_TYPE_NORMAL layout: pair ip is (src[2*ip], src[2*ip + 1]), i.e. the two elements of a pair are
+// adjacent. The 4 elements of 2 pairs form one 128-bit vector, so the rotation is a complex multiply.
+static void rotate_pairs_f32_avx1_adjacent(const int64_t n_pairs,
+        const float * cos_cache, const float * sin_cache, const float * src, float * dst) {
+    int64_t ip = 0;
+    for (; ip + 3 < n_pairs; ip += 4) {
+        const __m128 c = _mm_loadu_ps(cos_cache + ip);
+        const __m128 s = _mm_loadu_ps(sin_cache + ip);
+
+        _mm_storeu_ps(dst + 2*ip,     rotate_pairs_f32_avx1_2pairs(_mm_loadu_ps(src + 2*ip    ),
+                            _mm_unpacklo_ps(c, c),                    _mm_unpacklo_ps(s, s)));
+        _mm_storeu_ps(dst + 2*ip + 4, rotate_pairs_f32_avx1_2pairs(_mm_loadu_ps(src + 2*ip + 4),
+                            _mm_unpackhi_ps(c, c),                    _mm_unpackhi_ps(s, s)));
+    }
+    for (; ip < n_pairs; ip++) {
+        const float c  = cos_cache[ip];
+        const float s  = sin_cache[ip];
+        const float x0 = src[2*ip];
+        const float x1 = src[2*ip + 1];
+
+        dst[2*ip]     = x0*c - x1*s;
+        dst[2*ip + 1] = x0*s + x1*c;
+    }
+}
+#endif
 
 template<typename T>
-static void rotate_pairs(const int64_t n, const int64_t n_offset, const float * cache, const T * src_data, T * dst_data, const int scale = 2) {
+static void rotate_pairs(const int64_t n, const int64_t n_offset, const float * cos_cache, const float * sin_cache,
+                         const T * src_data, T * dst_data, const int scale = 2) {
+  if constexpr (std::is_same_v<T, float>) {
+#if defined(__AVX__)
+      if (!ggml_cpu_snb_vec_disabled()) {
+          // n_offset == 1 is the GGML_ROPE_TYPE_NORMAL layout, n_offset == n/2 the NEOX/MROPE/VISION one;
+          // anything else (and every other type) keeps the scalar loop below.
+          if (n_offset == 1) {
+              rotate_pairs_f32_avx1_adjacent(n/2, cos_cache, sin_cache, src_data, dst_data);
+              return;
+          }
+          if (n_offset == n/2) {
+              rotate_pairs_f32_avx1_offset(n/2, n_offset, cos_cache, sin_cache, src_data, dst_data);
+              return;
+          }
+      }
+#endif
+  }
   for (int64_t i0 = 0; i0 < n; i0 += 2) {
     const int64_t ic = i0/scale; // hack for GGML_ROPE_TYPE_NORMAL, where we need ic = i0; for all other cases, ic = i0/2
+    const int64_t ip = i0/2;     // index of this pair's (cos, sin) in the split rope cache
 
-    const float cos_theta = cache[i0 + 0];
-    const float sin_theta = cache[i0 + 1];
+    const float cos_theta = cos_cache[ip];
+    const float sin_theta = sin_cache[ip];
 
     const T * const src = src_data + ic;
     T * dst             = dst_data + ic;
@@ -6592,6 +6753,9 @@ static void ggml_compute_forward_rope_flt(
 
     const int32_t * pos = (const int32_t *) src1->data;
 
+    // number of elements rotate_pairs() rotates, i.e. the part the rope cache has to cover
+    const int64_t n_rot = is_vision ? ne0 : n_dims;
+
     int64_t last_i2 = -1;
 
     for (int64_t i3 = 0; i3 < ne3; i3++) { // batch
@@ -6600,11 +6764,14 @@ static void ggml_compute_forward_rope_flt(
                 if (ir++ < ir0) continue; // skip rows mapped to other threads
                 if (ir   > ir1) break;
 
-                float * cache = (float *) params->wdata + (ne0 + CACHE_LINE_SIZE_F32)*ith;
+                // per-thread rope cache of this position: the cos values of the n_rot/2 pairs, then the
+                // sin values (see ggml_rope_cache_init)
+                float * const cos_cache = (float *) params->wdata + (ne0 + CACHE_LINE_SIZE_F32)*ith;
+                float * const sin_cache = cos_cache + n_rot/2;
                 if (last_i2 != i2) {
                     if (!mrope_used) {
                         const int64_t p = pos[i2];
-                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, n_rot, ext_factor, attn_factor, cos_cache, sin_cache, sin_sign, theta_scale);
                     }
                     else {
                         const int64_t p_t = pos[i2];
@@ -6613,7 +6780,7 @@ static void ggml_compute_forward_rope_flt(
                         const int64_t p_e = pos[i2 + ne2 * 3];
                         ggml_mrope_cache_init(
                             p_t, p_h, p_w, p_e, sections, is_imrope, is_vision,
-                            freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                            freq_scale, freq_factors, corr_dims, n_rot, ext_factor, attn_factor, cos_cache, sin_cache, sin_sign, theta_scale);
                     }
 
                     last_i2 = i2;
@@ -6624,32 +6791,29 @@ static void ggml_compute_forward_rope_flt(
 
                 switch (mode) {
                     case GGML_ROPE_TYPE_NORMAL:
-                        rotate_pairs<T>(n_dims, 1, cache, src + n_offs, dst_data + n_offs, 1);
+                        rotate_pairs<T>(n_dims, 1, cos_cache, sin_cache, src + n_offs, dst_data + n_offs, 1);
                         break;
                     case GGML_ROPE_TYPE_NEOX:
                     case GGML_ROPE_TYPE_MROPE:
                     case GGML_ROPE_TYPE_IMROPE:
-                        rotate_pairs<T>(n_dims, n_dims/2, cache, src + n_offs, dst_data + n_offs);
+                        rotate_pairs<T>(n_dims, n_dims/2, cos_cache, sin_cache, src + n_offs, dst_data + n_offs);
                         break;
                     case GGML_ROPE_TYPE_VISION:
-                        rotate_pairs<T>(ne0, n_dims, cache, src, dst_data);
+                        rotate_pairs<T>(ne0, n_dims, cos_cache, sin_cache, src, dst_data);
                         break;
                     default:
                         GGML_ABORT("rope type not supported");
                 }
 
                 if (!is_vision) {
-                    // fill the remain channels with data from src tensor
-                    for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
-                        if (i0 == n_offs) {
-                            i0 += n_dims - 2; // skip the rotated channels
-                            continue;
-                        }
-                        const T * const src = (T *)((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
-                        T * dst_data  = (T *)((char *)  dst->data + i3*nb3  + i2*nb2  + i1*nb1  + i0*nb0);
-
-                        dst_data[0] = src[0];
-                        dst_data[1] = src[1];
+                    // the channels outside [n_offs, n_offs + n_dims) are copied unchanged; nb00 == nb0 ==
+                    // sizeof(T) is asserted above, so this is a flat copy (memmove: the op may be in-place)
+                    if (n_offs > 0) {
+                        memmove((char *) dst_data, (const char *) src, n_offs*nb00);
+                    }
+                    const int64_t i0_rest = n_offs + n_dims;
+                    if (i0_rest < ne0) {
+                        memmove((char *) dst_data + i0_rest*nb0, (const char *) src + i0_rest*nb00, (ne0 - i0_rest)*nb00);
                     }
                 }
             } //attn-heads
@@ -8928,23 +9092,27 @@ static void ggml_compute_forward_argsort_f32(
 
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
 
+    // per-thread (key, index) scratch from the graph work buffer instead of one std::vector per row
+    // (see the ARGSORT work size in ggml-cpu.c)
+    GGML_ASSERT(params->wsize >= (size_t) (ne0*sizeof(ggml_argsort_kv) + CACHE_LINE_SIZE)*nth);
+    ggml_argsort_kv * kv = (ggml_argsort_kv *) ((char *) params->wdata + (ne0*sizeof(ggml_argsort_kv) + CACHE_LINE_SIZE)*ith);
+
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
-        std::vector<ggml_argsort_kv> kv(ne0);
         for (int64_t j = 0; j < ne0; j++) {
             kv[j] = { src_data[j], (int32_t) j };
         }
 
         switch (order) {
             case GGML_SORT_ORDER_ASC:
-                std::sort(kv.begin(), kv.end(), cmp_argsort_kv<GGML_SORT_ORDER_ASC>{});
+                std::sort(kv, kv + ne0, cmp_argsort_kv<GGML_SORT_ORDER_ASC>{});
                 break;
 
             case GGML_SORT_ORDER_DESC:
-                std::sort(kv.begin(), kv.end(), cmp_argsort_kv<GGML_SORT_ORDER_DESC>{});
+                std::sort(kv, kv + ne0, cmp_argsort_kv<GGML_SORT_ORDER_DESC>{});
                 break;
 
             default:
@@ -11630,8 +11798,44 @@ void ggml_compute_forward_gated_delta_net(
 
 // ggml_compute_forward_dsv4_hc_comb
 
+#if defined(__AVX__)
+// Normalize the 4x4 comb matrix so that every group of 4 consecutive floats sums to eps + its sum.
+// (128-bit float SIMD; guarded by __AVX__ because GGML_CPU_DISABLE_SNB_VEC is the SNB-profile switch.)
+//
+// The scalar versions below add the 4 terms in a fixed order, so a horizontal SIMD sum would change the
+// result. Instead each lane carries one group and the four terms are added with the same order and the
+// same rounding, which makes this bit-identical to the scalar loops:
+//   lane d of comb[d + hc*0..3] is column d      -> column normalization needs no transpose,
+//   row normalization transposes first (rows become lanes).
+static void ggml_dsv4_hc_comb_norm_lanes(float * comb, float eps) {
+    constexpr int64_t hc = 4;
+
+    __m128 r[hc];
+    for (int64_t i = 0; i < hc; ++i) {
+        r[i] = _mm_loadu_ps(comb + hc*i);
+    }
+
+    __m128 sum = _mm_set1_ps(eps);
+    for (int64_t i = 0; i < hc; ++i) {
+        sum = _mm_add_ps(sum, r[i]);
+    }
+
+    const __m128 inv_sum = _mm_div_ps(_mm_set1_ps(1.0f), sum);
+    for (int64_t i = 0; i < hc; ++i) {
+        _mm_storeu_ps(comb + hc*i, _mm_mul_ps(r[i], inv_sum));
+    }
+}
+#endif
+
 static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
     constexpr int64_t hc = 4;
+
+#if defined(__AVX__)
+    if (!ggml_cpu_snb_vec_disabled()) {
+        ggml_dsv4_hc_comb_norm_lanes(comb, eps);
+        return;
+    }
+#endif
 
     for (int64_t idst = 0; idst < hc; ++idst) {
         float sum = eps;
@@ -11648,6 +11852,34 @@ static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
 
 static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
     constexpr int64_t hc = 4;
+
+#if defined(__AVX__)
+    if (!ggml_cpu_snb_vec_disabled()) {
+        // transpose in, normalize lane-wise, transpose out: row isrc becomes lane isrc
+        __m128 r0 = _mm_loadu_ps(comb +  0);
+        __m128 r1 = _mm_loadu_ps(comb +  4);
+        __m128 r2 = _mm_loadu_ps(comb +  8);
+        __m128 r3 = _mm_loadu_ps(comb + 12);
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+        _mm_storeu_ps(comb +  0, r0);
+        _mm_storeu_ps(comb +  4, r1);
+        _mm_storeu_ps(comb +  8, r2);
+        _mm_storeu_ps(comb + 12, r3);
+
+        ggml_dsv4_hc_comb_norm_lanes(comb, eps);
+
+        r0 = _mm_loadu_ps(comb +  0);
+        r1 = _mm_loadu_ps(comb +  4);
+        r2 = _mm_loadu_ps(comb +  8);
+        r3 = _mm_loadu_ps(comb + 12);
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+        _mm_storeu_ps(comb +  0, r0);
+        _mm_storeu_ps(comb +  4, r1);
+        _mm_storeu_ps(comb +  8, r2);
+        _mm_storeu_ps(comb + 12, r3);
+        return;
+    }
+#endif
 
     for (int64_t isrc = 0; isrc < hc; ++isrc) {
         float sum = eps;
@@ -12066,11 +12298,30 @@ void ggml_compute_forward_top_k_mask(
 
         if (dst->type == GGML_TYPE_F16) {
             const ggml_fp16_t ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
-            for (int64_t c = 0; c < n_kv; ++c) {
+            int64_t c = 0;
+#if defined(__SSE2__)
+            // 128-bit integer stores only (Sandy Bridge has no AVX2, and F16C is forbidden): 8 cells per store
+            const __m128i vninf = _mm_set1_epi16((int16_t) ninf);
+            if (!ggml_cpu_snb_vec_disabled()) {
+                for (; c + 7 < n_kv; c += 8) {
+                    _mm_storeu_si128((__m128i *) (dst_row + c*ts), vninf);
+                }
+            }
+#endif
+            for (; c < n_kv; ++c) {
                 ((ggml_fp16_t *) dst_row)[c] = ninf;
             }
         } else {
-            for (int64_t c = 0; c < n_kv; ++c) {
+            int64_t c = 0;
+#if defined(__AVX__)
+            const __m256 vninf = _mm256_set1_ps(-INFINITY);
+            if (!ggml_cpu_snb_vec_disabled()) {
+                for (; c + 7 < n_kv; c += 8) {
+                    _mm256_storeu_ps((float *) (dst_row + c*ts), vninf);
+                }
+            }
+#endif
+            for (; c < n_kv; ++c) {
                 ((float *) dst_row)[c] = -INFINITY;
             }
         }
