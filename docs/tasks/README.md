@@ -96,7 +96,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 023 | backend-ops-repack-mode | B | (008) | merged #24 |
 | 024 | numa-planner-v2 | B | (010, 021) | merged #22 |
 | 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | open |
-| 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | open |
+| 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | merged #28 |
 | 027 | scan-object-attribution | B | (001) | open |
 | 028 | tiny-ops-round2 | B | (017) | merged #20 |
 | 029 | kit-e2e-qemu | B | (011, 001, 007) | open |
@@ -105,12 +105,13 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | merged #29 |
 | 033 | autotune-apply | M1 | (006, 015, 009) | open |
 | 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
-| 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | open |
+| 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | merged #33 |
 | 036 | multi-stream-serving | B | (008, 013) | merged #30 |
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
 | 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | open |
 | 039 | long-prefill | M3 | — Opus lane | open |
 | 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | open |
+| 041 | fa-decode-kv-split | M3 | (026) | open |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
 | 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
 
