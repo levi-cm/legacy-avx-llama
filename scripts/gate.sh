@@ -128,7 +128,8 @@ ms_human() {  # ms -> "12.3s"
 # ---------------------------------------------------------------- build targets
 TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize)
 TESTS=(test-quantize-fns test-tiled-mulmat test-backend-ops test-moe-cache-ops
-       test-backend-tensor test-sleep test-gguf)
+       test-backend-tensor test-sleep test-gguf
+       test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-snb-tiny-ops test-numa-plan)
 SMOKE=(llama-cli llama-bench llama-server)   # tools that accept --version
 
 TARGETS=("${TOOLS[@]}" "${TESTS[@]}")
@@ -264,6 +265,21 @@ run_test() {  # run_test <binary-name> [args...]
         return
     fi
     local log="$OUT/test-$name.log"
+    # test-backend-ops: only `-b CPU` compares the CPU kernels against the CPU reference path (use_ref);
+    # scripts/tbo.sh runs the ISA-true filtered subset under SDE (it adds SDE itself), see task 007.
+    if [ "$name" = test-backend-ops ] && [ "$PLATFORM" = windows ] && [ -f "$ROOT/scripts/tbo.sh" ]; then
+        run_logged "$log" "$(( TEST_TIMEOUT > 900 ? TEST_TIMEOUT : 900 ))" bash "$ROOT/scripts/tbo.sh" --sde-subset --bin "$exe" --sde "${ORACLE[0]}"             --log-dir "$OUT/tbo"
+        local rc=$RC ms=$MS
+        if [ "$rc" -eq 0 ]; then
+            record "test:$name" PASS "$ms" "tbo.sh --sde-subset exit 0"
+            say "test:$name ${C_GRN}PASS${C_OFF} (tbo.sh --sde-subset, $(ms_human "$ms"))"
+        else
+            record "test:$name" FAIL "$ms" "tbo.sh --sde-subset exit $rc"
+            say "test:$name ${C_RED}FAIL${C_OFF} (tbo.sh --sde-subset exit $rc) — see $log"
+            tail -8 "$log" | sed 's/^/      /'
+        fi
+        return
+    fi
     local target="$exe"
     if [ "$PLATFORM" = windows ] && command -v cygpath >/dev/null 2>&1; then
         target=$(cygpath -w "$exe")   # SDE is a Windows binary: needs a Windows path
