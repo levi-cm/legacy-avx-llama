@@ -14,7 +14,8 @@
 // --numa replicate reloads the model after the NUMA-off reference, then checks n=1 as well as n=2..n_max.
 // Run in separate processes for each GGML_NUMA_FAKE_NODES value: NUMA registration is process-global.
 // --one-batch is the short gate path: one full verification batch at each n, followed by a singleton
-// after rejecting all drafts. The default still exercises repeated partial acceptance.
+// after rejecting all drafts. It reuses a context with cleared memory and reserves only the
+// batch size required by the test. The default still exercises repeated partial acceptance.
 //
 // --nextn / --layer-inp switch on, for the batch side only, the target-feature extraction the MTP (h_nextn rows,
 // unmasked, as draft-mtp sets it) and DSpark/DFlash (attention input of the listed layers) drafters need, so the
@@ -130,8 +131,8 @@ struct run_state {
 llama_context * make_ctx(llama_model * model, const opts & o, tracer * tr) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 512;
-    cp.n_batch         = 512;
-    cp.n_ubatch        = 512;
+    cp.n_batch         = o.one_batch ? std::max(o.n_max, o.n_prompt - 1) : 512;
+    cp.n_ubatch        = cp.n_batch;
     cp.n_seq_max       = 1;
     cp.n_threads       = o.threads;
     cp.n_threads_batch = o.threads;
@@ -302,6 +303,7 @@ int main(int argc, char ** argv) {
         toks.push_back((llama_token) argmax(l[0]));
     }
     llama_free(ctx);
+    ctx = nullptr;
 
     if (o.numa) {
         // Nothing holds a weight or a threadpool from the first load when we enable placement.
@@ -326,14 +328,19 @@ int main(int argc, char ** argv) {
            llama_flash_attn_type_name(o.fa), o.steps, (int) o.nextn, o.layer_inp.size());
 
     int n_fail = 0;
+    tracer tr; // stable address for the optional callback on the reused context
     for (int n = o.numa ? 1 : 2; n <= o.n_max; ++n) {
-        tracer tr;
+        tr = {};
         // When NUMA is enabled we first check placement in isolation (n=1
         // vs NUMA-off). Save those rows as the reference for the remaining
         // comparisons so a placement mismatch cannot mask the batch result.
         std::vector<std::vector<float>> numa_ref;
         std::vector<std::vector<trace_rec>> numa_ref_trace;
-        ctx = make_ctx(model, o, &tr);
+        if (ctx) {
+            llama_memory_clear(llama_get_memory(ctx), true);
+        } else {
+            ctx = make_ctx(model, o, &tr);
+        }
         if (!ctx) {
             fprintf(stderr, "failed to create context\n");
             return 2;
@@ -431,7 +438,10 @@ int main(int argc, char ** argv) {
             }
             s += keep;
         }
-        llama_free(ctx);
+        if (!o.one_batch || n == o.n_max) {
+            llama_free(ctx);
+            ctx = nullptr;
+        }
         const bool ok = rows_bad == 0;
         n_fail += ok ? 0 : 1;
         printf("n=%d: %s  %d batches, %d/%d logit rows differ, %d argmax flips, max |diff| %.3g%s%s\n", n,

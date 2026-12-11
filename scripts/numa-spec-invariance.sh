@@ -94,11 +94,14 @@ failed=0
 for nodes in 2 4; do
     log="$OUT/nodes-$nodes.log"
     echo "NUMA spec invariance: $nodes fake nodes, n=1..16, $MODE"
-    if ! GGML_NUMA_FAKE_NODES=$nodes GGML_NUMA_TRACE=1 GGML_NUMA_REPACK=1 \
+    if GGML_NUMA_FAKE_NODES=$nodes GGML_NUMA_TRACE=1 GGML_NUMA_REPACK=1 \
          GGML_NUMA_SHARD_EXPERTS=1 GGML_NUMA_REPL_EXPERTS=0 GGML_NUMA_REPL_MAX_MIB=4096 \
          GGML_BARRIER_FAKE_NODES=$nodes GGML_BARRIER=hier \
          run "$MODE" "$test_exe" -m "$MODEL" -t 2 --numa replicate --n-max 16 --steps 16 --prompt 2 --one-batch \
          > "$log" 2>&1; then
+        :
+    else
+        echo "oracle exit $? for $nodes fake nodes; see $log" >&2
         failed=1
     fi
     grep -E '^(NUMA replicate:|n=|PASS|FAIL|numa-trace: +CPU_.* +[0-9]+$)' "$log" || true
