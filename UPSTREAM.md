@@ -31,6 +31,13 @@
     checked; upstream uses `std::find` = `std::string ==`, which stops at the first differing byte);
     `tools/server/server.cpp` `server_hostnames_loopback_only` treats `127.x` as loopback only as a dotted IPv4
     literal (a host *name* such as `127.example.com` used to pass as loopback). Upstream candidates, both small.
+  - task 079 (request limits): `tools/server/server-context.cpp` `launch_slot_with_task` caps a task's `n_predict`
+    by `-n` when `-n >= 0` (upstream: the request's value wins) and clamps `n_probs` to the new
+    `common_params::n_probs_max` (`--n-probs-max`, env `LLAMA_ARG_N_PROBS_MAX`, default 20, in `common/arg.cpp`;
+    upstream: no cap); the `SERVER_TASK_TYPE_SLOT_GET` handler always uses `slot.to_json(true)` and drops
+    `params.generation_prompt` (upstream: prompt + generated text with `LLAMA_SERVER_SLOTS_DEBUG`);
+    `common/common.h` `endpoint_slots` defaults to false (upstream: true); the server `-n` help text says it is a cap.
+    Re-apply the launch-time clamp if a cherry-pick touches `launch_slot_with_task` or the `n_predict_max` line.
 
 ## Upstream scan 2 (task 090, 2026-12-11)
 

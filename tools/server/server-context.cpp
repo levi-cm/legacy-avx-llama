@@ -2011,6 +2011,16 @@ private:
             return false;
         }
 
+        // legacy-avx-llama (task 079): request limits. Every completion task (chat, completions, infill, n_cmpl children,
+        // streamed or not, resumable streams included) is launched here, so one place covers every path.
+        //  - -n is a hard cap: a request's n_predict / max_tokens can only lower it (upstream: the request wins);
+        //    -n -1 (the default) leaves the request's value as it is
+        //  - n_probs is clamped to --n-probs-max (not rejected), like the clamp to the vocabulary in populate_token_probs
+        if (params_base.n_predict >= 0 && (task.params.n_predict < 0 || task.params.n_predict > params_base.n_predict)) {
+            task.params.n_predict = params_base.n_predict;
+        }
+        task.params.sampling.n_probs = std::min(task.params.sampling.n_probs, params_base.n_probs_max);
+
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
         if (task.type == SERVER_TASK_TYPE_TTS) {
@@ -2089,7 +2099,7 @@ private:
             slot.smpl.reset();
         }
 
-        // the per-request limit takes priority over the global one
+        // the request's limit, already capped by -n above (task 079)
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
@@ -3199,7 +3209,13 @@ private:
                             n_idle_slots++;
                         }
 
-                        slots_data.push_back(slot.to_json(slots_debug == 0));
+                        // legacy-avx-llama (task 079): never the prompt or generated text (upstream: with
+                        // LLAMA_SERVER_SLOTS_DEBUG set), nor the chat template's generation prompt
+                        json slot_data = slot.to_json(true);
+                        if (slot_data.contains("params")) {
+                            slot_data["params"].erase("generation_prompt");
+                        }
+                        slots_data.push_back(std::move(slot_data));
                     }
                     SRV_DBG("n_idle_slots = %d\n", n_idle_slots);
 
