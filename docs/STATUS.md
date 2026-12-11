@@ -351,7 +351,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
 | 045 iq4-q4_0-pp-gemm | pi | #39 | **merged** |
-| 046 fa-prefill-residual | pi | #51 | review: residual = fp32 noise; orchestrator truth check of re-enabling |
+| 046 fa-prefill-residual | pi | #51 | gating with default-ON commit 979813d (truth check ON 0.00282 vs OFF 0.00288) |
 | 048 indexer-prefill-gemm | pi | #50 | **merged** |
 | 049 prefix-cache | pi | #38 | **merged** |
 | 050 dsv41-drift (Opus) | claude | #43 | **merged** (not a bug) |
@@ -367,12 +367,15 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 064 perf-budget-audit (Codex) | codex | #48 | **merged** |
 | 065 kernel-margin-audit (Codex) | codex | #45 | **merged** |
 | 066 rmsnorm-quant-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
-| 067 numa-plan-at-load (Sol) | codex | – | running |
+| 067 numa-plan-at-load (Sol) | codex | #53 | gating (orchestrator) |
 | 068 q4k-pp-gemm (Sol) | codex | – | starting |
 | 069 q6k-numa-opt-in (Sol) | codex | – | starting |
 | 070 indexer-tg-tiling (Sol) | codex | – | starting |
 | 071 numa-spec-invariance (Sol) | codex | – | starting |
 | 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | #52 | **merged** |
+| 073 perf-budget-v2 (Sol) | codex | – | starting |
+| 074 fa-edge-review (Sol) | codex | – | starting |
+| 075 mmid-edge-review (Sol) | codex | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
