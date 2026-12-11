@@ -5,6 +5,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **058 merged (#41)**: upstream scan `39e0748..d317870` (6 commits): nothing touches DSV4/GLM-DSA, KV caches, the
+  loader, MXFP4/MXFP8, spec decoding or ggml-cpu. Picked (each with `upstream: <sha>`): MiniCPM-V separator positions, d1 media prep
+  (mtmd), server service mode honours `--models-max`/`--models-memory-margin` (reproduced HTTP 500 on main, 200 with the fix), and
+  the CONV_2D short-row tests only (Hexagon kernel removed here). Upstream MXFP8 PR still open. Lane gate PASS; file-disjoint from
+  main since its base, merged without a re-gate.
 - 2026-12-11 · **051 merged (#40)**, docs + model only: expert prefetch right after the router's top-k is **not implemented**.
   `tools/costmodel/expert_prefetch.py` (selftest) gives a TG gain ceiling of ≤ 0.48 % (DSV4.1 d26 8.84 → 8.88 t/s, GLM-5.3 q4k
   4.88 → 4.90), below the spec's 1 % stop rule. Reasons: 191–216 KiB contiguous slices per thread already carry in-loop prefetch, so
@@ -286,7 +291,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
 | 055 kv-placement (Opus) | – | – | starting |
 | 056 numa-review (Opus) | – | – | starting |
-| 058 upstream-scan (Opus) | – | – | starting |
+| 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Opus) | – | – | spec; starts after 050 |
 | 060 r4-shard-opt-in | – | – | spec; starts after 040 |
 | 061 tbo-subset-trim (Codex) | codex | – | starting |
@@ -306,6 +311,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- #41 (058): fused MoE gate/up+GLU (`repack.cpp`, `compute_forward_mmid_glu`) zeroes dst rows of expert id `-1` before the barrier;
+  if dst ever aliased src1 that would race with the src1 pack. No `-1` ids are produced in `src/` today → move the zeroing after the
+  barrier when the code is next touched.
 - tbo.sh SDE subset: trim the per-format `--repack` groups to representative shapes (TG n=1/4, verify n=16, PP n=17/512, one MUL_MAT_ID
   with dup) so the subset stays well under budget as formats are added.
 - Lanes must never run interactive git (`rebase --continue`, `commit` without `-m`/`--no-edit`): protocol note added after 003's hang.
