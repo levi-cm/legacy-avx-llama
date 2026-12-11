@@ -31,6 +31,30 @@ key and passes `--api-key-file`; do not use `--no-api-key` on the target.
 Clients send the key as `Authorization: Bearer <key>` (or `X-Api-Key: <key>`); `/health` and
 `/v1/health` stay public so a probe can wait for readiness without credentials.
 
+### Request limits (task 079)
+
+Three per-request limits, so one key holder cannot take the box for hours or read other clients' prompts:
+
+| setting | default | behaviour (upstream in brackets) |
+|---|---|---|
+| `-n N` / `--n-predict N` | `-1` (no cap) | a **hard cap**: a request's `max_tokens` / `max_completion_tokens` / `n_predict` can only lower it; a larger, missing or `-1` value becomes `N` (upstream: the request's value wins over `-n`). `-n -1` keeps the request's value, as before. |
+| `--n-probs-max N` (env `LLAMA_ARG_N_PROBS_MAX`) | `20` | a request's `n_probs` / `logprobs` / `top_logprobs` above `N` is **clamped** to `N`, not rejected; `generation_settings.n_probs` shows the value used (upstream: no cap, up to the vocabulary per token) |
+| `--slots` / `--no-slots` (env `LLAMA_ARG_ENDPOINT_SLOTS`) | off | `GET /slots` answers 501 unless `--slots` is given; when on, it returns token counts, sampling settings and state only — never the prompt, the generated text or the template's generation prompt, also with `LLAMA_SERVER_SLOTS_DEBUG` set (upstream: on by default, and the debug variable adds prompt and generated text) |
+
+```sh
+llama-server -m model.gguf -n 8192                  # no answer longer than 8192 tokens
+llama-server -m model.gguf --n-probs-max 100        # allow up to 100 top probabilities per token
+llama-server -m model.gguf --slots                  # GET /slots for monitoring (no texts)
+```
+
+The cap is applied where a task is launched on a slot, so it covers every completion path: OpenAI
+`/v1/chat/completions` and `/v1/completions`, the legacy `/completion`, `/infill`, `n_cmpl` children,
+streamed and non-streamed, and resumable `X-Conversation-Id` streams (`GET /v1/stream` replays a stream that
+was capped at launch). It also caps TTS frames (`/v1/audio/speech`), whose default already was `-n`. Not
+covered: `/v1/realtime` (audio models only) keeps its own `max_output_tokens`. `POST /slots/:id`
+(save/restore/erase) is still gated by `--slot-save-path` as upstream. `scripts/server-lan-check.py` (gate)
+tests all three.
+
 ### KV cache defaults to q8_0
 
 `-ctk` and `-ctv` default to `q8_0` (D8: the only lossy default this fork allows). The build is

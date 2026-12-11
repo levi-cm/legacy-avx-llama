@@ -26,6 +26,12 @@
 # from the single-stream arithmetic by a few float ulps, so the greedy output of a fully loaded
 # server is not guaranteed to be token-identical to serving the same requests one at a time.
 # Do not add --no-cont-batching: the gain above only exists because the slots are batched.
+#
+# Request limits (task 079, server defaults, nothing to pass here): GET /slots is off (add --slots to
+# LLAMA_EXTRA_ARGS for monitoring; it never shows prompts or answers), n_probs / top_logprobs are capped
+# at 20 (--n-probs-max N raises it). -n N is a hard cap on the answer length that a request's max_tokens
+# can only lower; this script passes no -n (no cap: an answer ends at the context end), add e.g.
+# "-n 16384" to LLAMA_EXTRA_ARGS to bound one request's run time.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

@@ -85,12 +85,13 @@ API key, `-ctk q8_0 -ctv q8_0`, 128K context, D2) and starts `llama-server`. Cli
 | key | 64 hex digits (`openssl rand -hex 32`), `kit/server.env` mode 600, passed in the environment | compared in constant time; never in argv, `/props` or the report; the server log shows only its last 4 characters |
 | routes without the key | `/health`, `/v1/health`, the web UI's static files | everything else needs the key, unknown paths too (401, not 404) |
 | off unless you add the flag | `/metrics`, `POST /props`, slot save/restore, tools/MCP/CORS proxy, `--connect` tunnel, router mode | |
-| on for every key holder | `GET /slots` (shows the prompts in flight), `GET /props` (model path, chat template) | `--no-slots` hides `/slots` |
+| off unless you add `--slots` (task 079) | `GET /slots` | when on: token counts, sampling settings and state per slot, never the prompt or the generated text |
+| on for every key holder | `GET /props` (model path, chat template) | |
 | slots / context | 4 slots (server default), one 128K KV pool shared by them | one request may use all 128K |
 | longest prompt | the context (128K): a longer prompt is rejected before any prefill | a full 128K prefill takes hours on the box |
-| longest answer | **no cap**: a request's `max_tokens` wins over `-n`; generation stops when the context is full | one runaway request can generate for ~4 h and fill the KV pool the other slots need |
+| longest answer | `-n` is a hard cap (task 079): a request's `max_tokens` / `n_predict` can only lower it. The kit passes no `-n` (= `-1`, no cap), so an answer stops at the context end | without `-n` one runaway request can generate for ~4 h and fill the KV pool the other slots need: add e.g. `-n 16384` to `LLAMA_EXTRA_ARGS` in `kit/server.env` |
 | client disconnect | stops the request | except streams with `X-Conversation-Id` (resumable): those run to the end; `DELETE /v1/stream?conv_id=…` stops them |
-| `n_probs` / `logprobs` | **no cap** (up to the vocabulary per token) | large values cost RAM per generated token |
+| `n_probs` / `logprobs` / `top_logprobs` | capped at 20 per token (`--n-probs-max 20`, task 079); a larger request is clamped, not rejected | `--n-probs-max N` in `LLAMA_EXTRA_ARGS` raises it |
 | HTTP | 3600 s read/write timeout, request body ≤ 100 MB, CORS `*` | a browser page cannot use the API without the key |
 
 Anyone who has the key can keep the box busy for hours. Give the key only to your own clients, keep the
