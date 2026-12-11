@@ -13,6 +13,15 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **031 merged (#27)** (Opus lane): speculative decoding made **lossless** on CPU/SNB. Root cause: verify batches
+  (n ≥ 2) took llamafile tinyBLAS / tiled K-quant GEMM with a different reduction order than n = 1 decode (logits differed up to
+  2.9e-6; DSpark/self-draft greedy diverged at token 16). Fix: `GGML_CPU_BATCH_INVARIANT_N = 16` — matmuls with ≤ 16 tokens stay
+  on the per-column path; drafts capped at 15. DSpark, MTP, n-gram (+ self-draft 43–90 % accepted) token-identical to non-spec
+  (256 tokens, native + SDE). `test-spec-batch-invariance` (n = 2–16 bit-identical, n = 17 differs → confirms boundary) in gate;
+  orchestrator re-checked on an all-MXFP4 dense model with repack active (n = 2–16 identical). Modelled gain (independent
+  expert choice, worst case): DSV4.1+DSpark 1.19–1.25× @0.7 / 1.47–1.58× @0.85 acceptance; GLM+MTP 1.12–1.32×; 1.66× at the
+  published 98.3 % MTP acceptance. Proposed defaults (not applied): DSV4.1 `--spec-draft-n-max 3 --spec-draft-p-min 0.5`, GLM
+  n_max 2 (4 after Q4_K/Q6_K kernels + measured acceptance ≥ 0.9), n-gram off, streams × (1+n_max) ≤ 16. Full gate on #27 + main PASS.
 - 2026-12-11 · **018 merged (#23)**: packed-src1 reuse — a matmul packs its activation into one of 4 dedicated slots
   (in front of wdata) with a key (src1 ptr/type/vec_dot_type/ne/nb); later matmuls with the identical src1 skip the
   re-quantization **and** the publishing barrier; keys dropped when a node writes into the src1 range; never with use_ref or
@@ -186,7 +195,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 028 tiny-ops-round2 | pi | #20 | **merged** |
 | 029 kit-e2e-qemu | – | – | starting |
 | 030 mxfp4-pp-gemm | pi | #21 | **merged** |
-| 031 spec-decoding-snb (Opus) | – | – | starting |
+| 031 spec-decoding-snb (Opus) | claude | #27 | **merged** |
 | 032 expert-row-shard (Opus) | – | – | starting |
 | 033 autotune-apply | – | – | starting |
 | 034 q6_K-tg-kernel | – | – | starting |
