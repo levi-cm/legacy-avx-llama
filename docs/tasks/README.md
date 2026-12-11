@@ -136,15 +136,17 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 041 | fa-decode-kv-split | M3 | (026) | open |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
 | 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
-| 045 | iq4-q4_0-pp-gemm | M3 | (035) | open |
+| 045 | iq4-q4_0-pp-gemm | M3 | (035) | PR #39 |
 | 046 | fa-prefill-residual | invest. | (039) | open |
 | 048 | indexer-prefill-gemm | M3 | (016, 039) | open |
-| 049 | prefix-cache | B | (039) | open |
+| 049 | prefix-cache | B | (039) | merged #38 |
 | 050 | dsv41-drift | M1 check | — Opus | open |
-| 051 | expert-prefetch | M2 | (029) — Opus | open |
+| 051 | expert-prefetch | M2 | (029) — Opus | merged #40 (no code) |
 | 055 | kv-placement | M2 | (018, 029, 041) — Opus | open |
 | 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | open |
 | 058 | upstream-scan | B | — Opus | open |
+| 059 | mhc-mix-fusion | M2 | (050, 013/020) — Opus | spec, after 050 |
+| 060 | r4-shard-opt-in | M2 | (040, 029, 025, 033) | spec, after 040 |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.

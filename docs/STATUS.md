@@ -5,6 +5,15 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **051 merged (#40)**, docs + model only: expert prefetch right after the router's top-k is **not implemented**.
+  `tools/costmodel/expert_prefetch.py` (selftest) gives a TG gain ceiling of ≤ 0.48 % (DSV4.1 d26 8.84 → 8.88 t/s, GLM-5.3 q4k
+  4.88 → 4.90), below the spec's 1 % stop rule. Reasons: 191–216 KiB contiguous slices per thread already carry in-loop prefetch, so
+  only ~1 KiB per slice starts cold; top-k → expert op is only 6–7 hier barriers (≈ 9 µs/layer); gate/up streams 18.8–28.3 MB/node
+  before `down`, so the 20 MB L3 evicts any early `down` prefetch. Orchestrator re-ran the model on main: same numbers.
+  Follow-ups: barrier-time prefetch for every weight op (model only if fusion stalls); sharded Q4_K/IQ4/Q8_0 experts → task 060.
+- 2026-12-11 · **049 merged (#38)**: prompt-prefix reuse is lossless for the DSV4.1 and GLM-DSA caches on tiny models
+  (`scripts/prefix-cache-check.py`, `docs/research/prefix-cache.md`). Found: `--cache-reuse` K-shift corrupted MLA/DSA caches →
+  `llama_kv_cache_dsa::get_can_shift()` now returns false, the server warns and re-prefills. Gate on #38 + main PASS.
 - 2026-12-10 · Base import (mainline 39e0748, GPU backends removed), research, PLAN v1, decisions D1–D30.
 - 2026-12-10 · First SNB-flag MSVC build on PCAlina (`.dev/build-snb-msvc`, 200/200, exit 0).
   Under SDE `-snb`: `llama-cli --version` exit 0, `test-quantize-fns` exit 0 (~9 s).
@@ -269,15 +278,17 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 041 fa-decode-kv-split | – | – | starting |
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
-| 045 iq4-q4_0-pp-gemm | – | – | starting |
+| 045 iq4-q4_0-pp-gemm | pi | #39 | gating (orchestrator) |
 | 046 fa-prefill-residual | – | – | starting |
 | 048 indexer-prefill-gemm | – | – | starting |
-| 049 prefix-cache | – | – | starting |
+| 049 prefix-cache | pi | #38 | **merged** |
 | 050 dsv41-drift (Opus) | – | – | starting |
-| 051 expert-prefetch (Opus) | – | – | starting |
+| 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
 | 055 kv-placement (Opus) | – | – | starting |
 | 056 numa-review (Opus) | – | – | starting |
 | 058 upstream-scan (Opus) | – | – | starting |
+| 059 mhc-mix-fusion (Opus) | – | – | spec; starts after 050 |
+| 060 r4-shard-opt-in | – | – | spec; starts after 040 |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
