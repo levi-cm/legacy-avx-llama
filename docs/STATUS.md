@@ -13,6 +13,12 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **009 merged (#19)**: hierarchical NUMA-aware `ggml_barrier` (per-node 128 B arrive/epoch lines,
+  4-way root, epoch sense reversal robust to changing active-thread counts, groups = `ith % n_nodes` = #18's pinning);
+  `GGML_BARRIER=flat|hier` (default hier when > 1 node), `GGML_BARRIER_FAKE_NODES` for tests; flat path = mainline code.
+  Modelled flat 4.3/8.1 µs vs hier 1.3/1.7 µs at 32/64 threads → 12–26 ms saved per DSV4.1 token. **Finding:** with the
+  default `GGML_OPENMP=ON` (Linux *and* our MSVC builds) `ggml_barrier` is `#pragma omp barrier` — the engine's threadpool
+  never ran → orchestrator switches all builds to `GGML_OPENMP=OFF` (gate re-run in progress).
 - 2026-12-11 · **015 merged (#18)** (Opus lane): NUMA execution design **B** (`docs/research/numa-exec-design.md`):
   meta-backend design A rejected (CPU graph_compute is blocking, meta backend launches devices serially → 4 nodes would
   run one after another, ≈ 2.3 t/s; plus 80 all-reduces/token). New opt-in `--numa replicate`: `CPU_NUMA_REPL` buffer type
@@ -130,7 +136,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 006 topology-autotune-skeleton | pi | #1 | **merged** |
 | 007 backend-ops-ref-gate | pi | #11 | **merged** |
 | 008 mxfp4-tg-kernel (Opus) | claude | #8 | **merged** |
-| 009 hier-barrier | – | – | starting |
+| 009 hier-barrier | pi | #19 | **merged** |
 | 010 numa-placement-planner | pi | #12 | **merged** |
 | 011 field-kit-v1 | pi | #4 | **merged** |
 | 012 op-inventory | pi | #3 | **merged** |
@@ -154,6 +160,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 030 mxfp4-pp-gemm | – | – | starting |
 | 031 spec-decoding-snb (Opus) | – | – | starting |
 | 032 expert-row-shard (Opus) | – | – | starting |
+| 033 autotune-apply | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
