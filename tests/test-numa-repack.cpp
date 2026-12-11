@@ -434,8 +434,7 @@ static bool run_moe_ffn(const env & E, int64_t n_embd, int64_t n_ff, int64_t n_e
 static int real_mode_check() {
     ggml_backend_buffer_type_t packed = ggml_backend_cpu_numa_repl_packed_buffer_type();
     if (packed == nullptr) {
-        fprintf(stderr, "FAIL: CPU_NUMA_REPL_PACKED not registered
-");
+        fprintf(stderr, "FAIL: CPU_NUMA_REPL_PACKED not registered\n");
         return 1;
     }
     ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
@@ -445,8 +444,7 @@ static int real_mode_check() {
     const std::vector<uint8_t> q = make_weight(GGML_TYPE_Q8_0, 1024, 1024);
     ggml_backend_tensor_set(w, q.data(), 0, q.size());
     const char * lay = ggml_backend_cpu_numa_tensor_layout(w);
-    printf("test-numa-repack (real mode): %d node(s), Q8_0 1024x1024 in %s, layout %s
-", ggml_backend_cpu_numa_repl_n_replicas(),
+    printf("test-numa-repack (real mode): %d node(s), Q8_0 1024x1024 in %s, layout %s\n", ggml_backend_cpu_numa_repl_n_replicas(),
            ggml_backend_buft_name(packed), lay ? lay : "(null)");
     int n_bind = 0;
 #if defined(__linux__)
@@ -463,14 +461,12 @@ static int real_mode_check() {
     if (f) {
         fclose(f);
     }
-    printf("  numa_maps: %d mapping(s) with a bind policy
-", n_bind);
+    printf("  numa_maps: %d mapping(s) with a bind policy\n", n_bind);
 #endif
     CHECK(n_bind > 0, "no mbind-ed mapping in /proc/self/numa_maps");
     ggml_backend_buffer_free(b);
     ggml_free(c);
-    printf("test-numa-repack: %s (%d failure(s))
-", g_fail == 0 ? "OK" : "FAILED", g_fail);
+    printf("test-numa-repack: %s (%d failure(s))\n", g_fail == 0 ? "OK" : "FAILED", g_fail);
     return g_fail == 0 ? 0 : 1;
 }
 
