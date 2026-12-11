@@ -2755,6 +2755,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NUMA"));
     add_opt(common_arg(
+        {"--numa-plan-dry-run"},
+        "print the NUMA load plan and exit before weight allocation (implies --numa replicate)",
+        [](common_params & params) {
+            params.numa_plan_dry_run = true;
+            params.numa = GGML_NUMA_STRATEGY_REPLICATE;
+            params.tune_user_flags |= COMMON_TUNE_FLAG_NUMA;
+        }
+    ));
+    add_opt(common_arg(
         {"-tp", "--tune-profile"}, "FILE",
         "machine profile written by llama-snb-tune (tools/snb-tune/PROFILE.md). Fills -t/-tb, the\n"
         "NUMA strategy, the threadpool barrier and the MXFP4 GEMV prefetch distance for the settings\n"

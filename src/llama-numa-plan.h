@@ -220,6 +220,31 @@ bool llama_numa_plan_compute(
         llama_numa_plan &                             out,
         std::string &                                 err);
 
+// Design B load-time policy: dense weights replicated, expert rows sharded, lookup/head single-copy.
+llama_numa_placement llama_numa_load_preference(const char * name, const int64_t ne[4]);
+
+// The loader supplies the actual allocation sizes after its compatibility probes. In contrast to
+// the hypothetical planner, there is no fallback to placements the executor cannot implement.
+struct llama_numa_load_item {
+    std::string name;
+    llama_numa_placement placement;
+    std::vector<uint64_t> node_bytes;
+    llama_numa_placement preferred = LLAMA_NUMA_PLACE_REPLICATE;
+};
+struct llama_numa_load_budget {
+    std::vector<uint64_t> budget;
+    std::vector<uint64_t> used;
+    std::vector<std::vector<uint64_t>> by_placement;
+    std::vector<std::vector<uint64_t>> by_class; // indexed by the preferred design-B placement
+    bool feasible = false;
+};
+llama_numa_load_budget llama_numa_load_check(
+        const std::vector<llama_numa_profile_node> & nodes,
+        const std::vector<llama_numa_load_item> & items,
+        uint64_t kv_reserve_per_node);
+std::string llama_numa_load_summary(const std::vector<llama_numa_profile_node> & nodes,
+        const llama_numa_load_budget & budget);
+
 // deterministic JSON dump of the plan (machine-readable, stable key order, no timestamps)
 std::string llama_numa_plan_to_json(const llama_numa_plan & plan);
 
