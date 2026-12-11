@@ -13,6 +13,18 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **019 merged (#15)**: AVX1 `quantize_row_q8_K` (was the only scalar activation packer), bit-exact vs
+  `_ref` on 451 adversarial/fuzz cases under SDE; uiCA 2 259 → 238 cycles per 256-block (≈ 9.5×); logits byte-identical;
+  inventory `docs/research/activation-quantizers.md`.
+- 2026-12-11 · **001 merged (#14)**: `scripts/gate.sh` (+ `gate.ps1`): build → scan → oracle tests → summary;
+  `snb_scan.py` rewritten (objdump / llvm-objdump / dumpbin backends, corrected denylist verified against SDE+QEMU,
+  `--self-test` 75/75). Windows gate PASS, Linux `--quick` gate PASS on the Athlon (qemu SandyBridge). Policy: MSVC
+  scan hits = WARN (CRT/STL `__isa_available`-dispatched AVX2 in every C++ binary), Linux = FAIL; AGENTS.md merge
+  gate updated; object-level attribution → task 027. Orchestrator wired `tbo.sh --sde-subset` + the new unit tests
+  (fp16/bf16/mxfp8/mxfp4-repack/tiny-ops/numa-plan) into gate.sh.
+- 2026-12-11 · **017 merged (#13)**: AVX1 binary ops, exact unary ops, DSV4_HC_PRE/POST, RMS_NORM sum (8 double
+  accumulators), ARGSORT via (key,idx) pairs (same permutation); `GGML_CPU_DISABLE_SNB_VEC=1` switch; model md5 identical
+  on 4 tiny models, KLD −1e-6; 1620/1620 test-backend-ops for touched ops.
 - 2026-12-11 · **007 merged (#11)**: `scripts/tbo.sh` — `--sde-subset` (18 op/type groups under SDE: 261/261 OK
   in 134 s) and `--native-full` (`-b CPU -j 2`: 27 642 OK / 0 FAIL / 3 110 unsupported, none on the M1 path, in
   25 min). Run it under `scripts/oracle-run.sh`. Gate wiring waits for 001's gate.sh.
@@ -88,7 +100,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ### Running (Wave A, Pi DeepSeek V4.1 Flash lanes)
 | task | lane | PR | state |
 |---|---|---|---|
-| 001 gate-scripts | – | – | starting |
+| 001 gate-scripts | pi | #14 | **merged** |
 | 002 costmodel | pi | #2 | **merged** |
 | 003 tiny-models-kld | – | – | starting |
 | 004 fp16-free-audit | pi | #6 | **merged** |
@@ -104,9 +116,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 014 bf16-snb-paths | pi | #9 | **merged** |
 | 015 numa-exec (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
 | 016 indexer-fused | – | – | starting |
-| 017 avx1-tiny-ops | – | – | starting |
+| 017 avx1-tiny-ops | pi | #13 | **merged** |
 | 018 src1-pack-reuse | – | – | starting |
-| 019 avx1-src1-quantizers | – | – | starting |
+| 019 avx1-src1-quantizers | pi | #15 | **merged** |
 | 020 q8_0-tg-kernel | – | – | starting |
 | 021 costmodel-v2 | pi | #10 | **merged** |
 | 022 fused-moe-gate-up (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
@@ -114,6 +126,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 024 numa-planner-v2 | – | – | starting |
 | 025 q4_K-tg-kernel | – | – | starting |
 | 026 fa-q8_0-decode | – | – | starting |
+| 027 scan-object-attribution | – | – | starting |
+| 028 tiny-ops-round2 | – | – | starting |
+| 029 kit-e2e-qemu | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution

@@ -13,7 +13,7 @@ owner decisions: `docs/DECISIONS.md`, upstream rules: `UPSTREAM.md`.
 - **Sandy Bridge ISA only:** AVX (256-bit float), SSE4.2, SSSE3, POPCNT, AES, PCLMUL.
   Forbidden in target code: AVX2, FMA, F16C, BMI1/2, LZCNT, MOVBE, AVX-512, AMX, VNNI.
   Integer SIMD is 128-bit only. No fp16 conversion instructions → use bf16/fp32 scales.
-  Every target binary must pass `docs/toolchain/snb_scan.py` (forbidden-instruction scan).
+  Every target (Linux) binary must pass `docs/toolchain/snb_scan.py` (forbidden-instruction scan).
 - **No performance claims from dev hardware.** Dev machines (Zen/Haswell/…) only give relative
   numbers for the same kernel. Target speed comes from uiCA / llvm-mca `-mcpu=sandybridge`,
   port-0 budgets and the roofline numbers in `docs/research/target-hardware.md`.
@@ -24,10 +24,12 @@ owner decisions: `docs/DECISIONS.md`, upstream rules: `UPSTREAM.md`.
 - **No new AVX2/AVX-512/GPU paths.** Don't keep non-x86 arch code alive for its own sake.
 - **Small scoped changes:** one task → one branch → one PR. Report exactly what you ran + output.
 
-## Merge gate (auto-merge when all pass)
+## Merge gate (auto-merge when all pass) — run `bash scripts/gate.sh`
 1. Build with SNB flags (README) succeeds, no new warnings in touched files.
-2. `snb_scan.py` clean on all built binaries.
-3. Unit/kernel tests pass under the ISA oracle.
+2. `snb_scan.py` clean on Linux (target) builds. On MSVC dev builds, hits from runtime-dispatched
+   CRT/STL code (`__isa_available`-guarded AVX2, e.g. `msvcprt.lib` vector algorithms) are WARN and
+   SDE `-snb` decides; hits inside project objects still fail.
+3. Unit/kernel tests pass under the ISA oracle (incl. `scripts/tbo.sh --sde-subset`).
 4. Quality check (KLD vs reference) for anything touching numerics.
 5. Reviewed by the orchestrator (Opus).
 
