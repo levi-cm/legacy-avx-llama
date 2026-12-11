@@ -19,6 +19,54 @@
 #include <random>
 #include <vector>
 
+// FA graph construction must reject unsupported V broadcast factors and short
+// mask/key extents before selecting either of the CPU kernels. Capture only the
+// synchronous constructor assertion; no work is dispatched for invalid graphs.
+#include <csetjmp>
+
+static std::jmp_buf fa_assert_jump;
+static const char * fa_assert_expected;
+static bool fa_assert_matched;
+
+static void fa_assert_callback(const char * message) {
+    fa_assert_matched = strstr(message, fa_assert_expected) != nullptr;
+    std::longjmp(fa_assert_jump, 1);
+}
+
+static bool fa_expect_assert(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k,
+                             ggml_tensor * v, ggml_tensor * m, const char * expected) {
+    fa_assert_expected = expected;
+    fa_assert_matched = false;
+    const auto prev = ggml_set_abort_callback(fa_assert_callback);
+    if (setjmp(fa_assert_jump) == 0) {
+        ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f, 0.0f, 0.0f);
+    }
+    ggml_set_abort_callback(prev);
+    return fa_assert_matched;
+}
+
+static bool test_fa_shape_contract() {
+    ggml_context * ctx = ggml_init({ 64*1024, nullptr, true });
+    GGML_ASSERT(ctx);
+    ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 96, 3, 6, 1);
+    ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 96, 9, 2, 1);
+    ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 32, 9, 3, 1);
+    ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 12, 4);
+    // Independently broadcastable K/V head groups and padded masks are valid.
+    bool ok = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f, 0.0f, 0.0f) != nullptr;
+    ggml_tensor * bad_v_heads = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 32, 9, 4, 1);
+    ggml_tensor * bad_v_rows = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 32, 8, 3, 1);
+    ggml_tensor * bad_m_keys = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 8, 3);
+    ggml_tensor * bad_m_rows = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 9, 2);
+    ok &= fa_expect_assert(ctx, q, k, bad_v_heads, m, "q->ne[2] % v->ne[2]");
+    ok &= fa_expect_assert(ctx, q, k, bad_v_rows, m, "v->ne[1] >= k->ne[1]");
+    ok &= fa_expect_assert(ctx, q, k, v, bad_m_keys, "mask->ne[0] >=");
+    ok &= fa_expect_assert(ctx, q, k, v, bad_m_rows, "mask->ne[1] >= q->ne[1]");
+    ggml_free(ctx);
+    printf("fa-shape-contract: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 #if defined(__AVX__)
 
 struct fa_case {
@@ -188,6 +236,7 @@ static double run_case(const fa_case & c, uint32_t seed, double * max_abs_out, d
 }
 
 int main(void) {
+    if (!test_fa_shape_contract()) return 1;
     struct dims { int64_t dk, dv; bool v_is_k; };
     const dims dd[] = {
         { 576, 512, true  },  // GLM-5.3 MLA: V = first 512 of the 576-d latent
@@ -241,7 +290,7 @@ int main(void) {
 
 int main(void) {
     printf("fa-prefill-snb: not an AVX build, skipped\n");
-    return 0;
+    return test_fa_shape_contract() ? 0 : 1;
 }
 
 #endif
