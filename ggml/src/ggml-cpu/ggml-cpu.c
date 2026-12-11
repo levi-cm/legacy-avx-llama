@@ -14,6 +14,7 @@
 #include "ops.h"
 #include "ggml.h"
 #include "common.h"
+#include "ggml-barrier.h"
 #include "tiled/tiled.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
@@ -60,8 +61,18 @@
 // and we'll use C++ attribute syntax.
 #define GGML_CACHE_LINE  64
 
+// Two independent synchronization variables must be 128 B apart on the target: SNB-EP prefetches
+// adjacent 128 B line pairs into its L3 (docs/research/target-hardware.md §1).
+#define GGML_SYNC_LINE   128
+
 #if defined(__clang__) || defined(__GNUC__)
 #define GGML_CACHE_ALIGN __attribute__((aligned(GGML_CACHE_LINE)))
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define GGML_THREAD_LOCAL __declspec(thread)
+#else
+#define GGML_THREAD_LOCAL __thread
 #endif
 
 #if defined(__has_feature)
@@ -208,6 +219,52 @@ typedef pthread_t ggml_thread_t;
 
 #define GGML_THREADPOOL_N_THREADS_MASK (0xffffU)
 #define GGML_THREADPOOL_N_THREADS_BITS (16)
+
+//
+// Hierarchical barrier state (task 009)
+//
+// The flat barrier makes every thread do an RMW on one shared counter and then spin on one shared
+// release flag; on 4 sockets each of those RMWs is a cross-socket line transfer (~140-200 ns,
+// docs/research/target-hardware.md §1). The hierarchical barrier partitions the threads into
+// `n_groups` groups (round-robin by thread index, so group == NUMA node when the pool is pinned),
+// keeps the per-group arrival counters inside the node, and lets only the last arriver of each
+// group touch a small root barrier. The root winner publishes the new generation with one store
+// per group release line, which each group's threads then spin on locally.
+//
+// Release is sense-reversing: the release line carries a monotone epoch instead of a toggled bit.
+// That is equivalent for the normal case (all threads pass every barrier) but cannot be fooled by
+// a stale parity when the number of active threads changes between compute calls, which
+// ggml_barrier() explicitly supports (n_threads is re-read from tp->n_graph on every call).
+//
+// Correctness does not depend on the partition matching the physical sockets: any fixed partition
+// of the threads is correct, a wrong one only costs extra cross-socket traffic.
+//
+// Usage invariant (same as the flat barrier): every barrier generation is entered by exactly the
+// threads that are computing that graph, i.e. 0 .. n_active-1, and no thread may skip a generation.
+// The threadpool guarantees it: n_threads is fixed for a whole graph and a new graph is kicked off
+// only after the previous graph's last barrier, so a thread that joins (or leaves) always does so
+// between two generations.
+
+struct ggml_barrier_group {
+    GGML_CACHE_ALIGN atomic_int arrive; // arrivals in this group; reset by this group's last arriver
+    char                        _pad0[GGML_SYNC_LINE - 2*sizeof(atomic_int)];
+    GGML_CACHE_ALIGN atomic_int epoch;  // last released generation of this group
+    char                        _pad1[GGML_SYNC_LINE - sizeof(atomic_int)];
+};
+
+struct ggml_barrier_hier {
+    struct ggml_barrier_group groups[GGML_BARRIER_MAX_GROUPS]; // first: each group's fields stay 128 B apart
+    int                       n_threads;                      // participants the mapping was built for
+    int                       n_groups;                       // 1..GGML_BARRIER_MAX_GROUPS
+    int                       group_size[GGML_BARRIER_MAX_GROUPS]; // arrivals per group when all threads run
+    GGML_CACHE_ALIGN atomic_int root_arrive; // one arrival per non-empty group
+    GGML_CACHE_ALIGN int        epoch_next;  // generation counter, only the root winner touches it
+};
+
+// Thread index for the hierarchical barrier: ggml_barrier(tp) has no "who am I" argument, so each
+// worker publishes its index here once per graph (ggml_graph_compute_thread()). Only read when the
+// pool uses the hierarchical barrier; -1 means "outside of a compute", which is a bug.
+static GGML_THREAD_LOCAL int g_barrier_ith = -1;
 
 #if defined(__APPLE__)
 #include <unistd.h>
@@ -500,6 +557,10 @@ struct ggml_threadpool {
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
 
+    // hierarchical, NUMA-aware barrier (task 009), used when barrier_mode == GGML_BARRIER_MODE_HIER
+    int                        barrier_mode;
+    struct ggml_barrier_hier   barrier_hier;
+
     // these are atomic as an annotation for thread-sanitizer
     atomic_bool stop;         // Used for stopping the threadpool altogether
     atomic_bool pause;        // Used for pausing the threadpool or individual threads
@@ -582,6 +643,175 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+// Number of barrier groups: one per NUMA node as detected by ggml_numa_init(), else 1.
+// Test override: GGML_BARRIER_FAKE_NODES=<n> (1..GGML_BARRIER_MAX_GROUPS) pretends the machine
+// has n nodes, so that the hierarchical path can be exercised on a single-node dev box.
+int ggml_barrier_default_n_groups(void) {
+    const char * fake = getenv("GGML_BARRIER_FAKE_NODES");
+    if (fake != NULL && *fake != '\0') {
+        const int n = atoi(fake);
+        if (n >= 1 && n <= GGML_BARRIER_MAX_GROUPS) {
+            return n;
+        }
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "ggml: ignoring GGML_BARRIER_FAKE_NODES=%s (want 1..%d)\n", fake, GGML_BARRIER_MAX_GROUPS);
+        }
+    }
+
+    // g_state.numa.n_nodes is 0 outside Linux or before ggml_numa_init()
+    const uint32_t n_nodes = g_state.numa.n_nodes;
+    if (n_nodes > 1) {
+        return n_nodes > GGML_BARRIER_MAX_GROUPS ? GGML_BARRIER_MAX_GROUPS : (int) n_nodes;
+    }
+    return 1;
+}
+
+// GGML_BARRIER=flat|hier, default: hierarchical when more than one group (= NUMA node) is detected
+static int ggml_barrier_mode_from_env(int n_groups) {
+    const char * e = getenv("GGML_BARRIER");
+    if (e != NULL && *e != '\0') {
+        if (strcmp(e, "flat") == 0) {
+            return GGML_BARRIER_MODE_FLAT;
+        }
+        if (strcmp(e, "hier") == 0) {
+            return GGML_BARRIER_MODE_HIER;
+        }
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "ggml: ignoring GGML_BARRIER=%s (want flat|hier)\n", e);
+        }
+    }
+    return n_groups > 1 ? GGML_BARRIER_MODE_HIER : GGML_BARRIER_MODE_FLAT;
+}
+
+// thread i belongs to group i % n_groups; with n_active threads, group j has
+// #{ i | 0 <= i < n_active, i % n_groups == j } = ceil((n_active - j) / n_groups) members
+static inline int ggml_barrier_group_size(int n_active, int n_groups, int group) {
+    return (n_active - group + n_groups - 1) / n_groups;
+}
+
+static void ggml_barrier_hier_init(struct ggml_barrier_hier * b, int n_threads, int n_groups) {
+    GGML_ASSERT(n_threads >= 1);
+
+    b->n_threads  = n_threads;
+    b->n_groups   = n_groups < 1 ? 1 : (n_groups > GGML_BARRIER_MAX_GROUPS ? GGML_BARRIER_MAX_GROUPS : n_groups);
+    b->epoch_next = 0;
+
+    for (int j = 0; j < GGML_BARRIER_MAX_GROUPS; j++) {
+        atomic_store_explicit(&b->groups[j].arrive, 0, memory_order_relaxed);
+        atomic_store_explicit(&b->groups[j].epoch,  0, memory_order_relaxed);
+        b->group_size[j] = ggml_barrier_group_size(n_threads, b->n_groups, j);
+    }
+    atomic_store_explicit(&b->root_arrive, 0, memory_order_relaxed);
+
+    // each group's two sync variables must not share a 128 B line pair (target-hardware.md §1)
+    GGML_ASSERT(sizeof(struct ggml_barrier_group) == 2*GGML_SYNC_LINE);
+    GGML_ASSERT((char *) &b->groups[0].epoch - (char *) &b->groups[0].arrive == GGML_SYNC_LINE);
+}
+
+void ggml_barrier_hier_wait(struct ggml_barrier_hier * b, int ith, int n_active) {
+    if (n_active <= 1) {
+        return;
+    }
+
+    GGML_ASSERT(ith >= 0 && ith < b->n_threads);
+    GGML_ASSERT(n_active <= b->n_threads);
+
+    const int n_groups        = b->n_groups;
+    const int group           = ith % n_groups;
+    const int n_groups_active = n_active < n_groups ? n_active : n_groups;
+
+    // group sizes depend only on the number of participating threads; precomputed for the whole
+    // pool, computed on the fly for the (rare) compute call that runs with fewer threads
+    const int n_in_group = n_active == b->n_threads
+        ? b->group_size[group]
+        : ggml_barrier_group_size(n_active, n_groups, group);
+
+    struct ggml_barrier_group * g = &b->groups[group];
+
+    // generation this thread is in: read before arriving. Only the root winner can advance it and
+    // it cannot do that before this thread has arrived, so no per-thread epoch bookkeeping is needed.
+    const int epoch = atomic_load_explicit(&g->epoch, memory_order_relaxed);
+
+    // enter barrier. acq_rel: releases this thread's stores, acquires those of the other arrivals
+    if (atomic_fetch_add_explicit(&g->arrive, 1, memory_order_acq_rel) == n_in_group - 1) {
+        // last thread of this group: reset the counter and go to the root barrier
+        atomic_store_explicit(&g->arrive, 0, memory_order_relaxed);
+
+        if (atomic_fetch_add_explicit(&b->root_arrive, 1, memory_order_acq_rel) == n_groups_active - 1) {
+            // root winner: release all active groups, one store per group release line
+            const int next = b->epoch_next + 1; // monotone, so a spinner cannot see its own epoch again
+            b->epoch_next = next;
+            atomic_store_explicit(&b->root_arrive, 0, memory_order_relaxed);
+            for (int j = 0; j < n_groups_active; j++) {
+                atomic_store_explicit(&b->groups[j].epoch, next, memory_order_release);
+            }
+        }
+    }
+
+    // wait for the release, spinning on a line that is node-local for this group
+    while (atomic_load_explicit(&g->epoch, memory_order_acquire) == epoch) {
+        ggml_thread_cpu_relax();
+    }
+}
+
+static void ggml_barrier_setup(struct ggml_threadpool * tp, int n_threads) {
+    const int n_groups = ggml_barrier_default_n_groups();
+
+    tp->barrier_mode = ggml_barrier_mode_from_env(n_groups);
+    ggml_barrier_hier_init(&tp->barrier_hier, n_threads, n_groups);
+
+#ifdef GGML_USE_OPENMP
+    // ggml_barrier() is a #pragma omp barrier in OpenMP builds (libgomp's own tree barrier), so the
+    // hierarchical barrier below is not used there. It needs -DGGML_OPENMP=OFF (threadpool path).
+    if (tp->barrier_mode == GGML_BARRIER_MODE_HIER) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            GGML_LOG_WARN("ggml: GGML_BARRIER=hier is ignored in OpenMP builds "
+                          "(-DGGML_OPENMP=OFF to use the threadpool barrier)\n");
+        }
+    }
+#endif
+
+    GGML_PRINT_DEBUG("barrier: mode %s, %d group(s) for %d thread(s)\n",
+            tp->barrier_mode == GGML_BARRIER_MODE_HIER ? "hier" : "flat", tp->barrier_hier.n_groups, n_threads);
+}
+
+struct ggml_barrier_hier * ggml_barrier_hier_new(int n_threads, int n_groups) {
+    struct ggml_barrier_hier * b = ggml_aligned_malloc(sizeof(struct ggml_barrier_hier));
+    if (b == NULL) {
+        return NULL;
+    }
+    ggml_barrier_hier_init(b, n_threads, n_groups);
+    return b;
+}
+
+void ggml_barrier_hier_free(struct ggml_barrier_hier * b) {
+    if (b != NULL) {
+        ggml_aligned_free(b, sizeof(struct ggml_barrier_hier));
+    }
+}
+
+int ggml_barrier_hier_n_groups(const struct ggml_barrier_hier * b) {
+    return b->n_groups;
+}
+
+int ggml_barrier_hier_group_of(const struct ggml_barrier_hier * b, int ith) {
+    return ith % b->n_groups;
+}
+
+int ggml_barrier_pool_mode(const struct ggml_threadpool * tp) {
+    return tp->barrier_mode;
+}
+
+int ggml_barrier_pool_n_groups(const struct ggml_threadpool * tp) {
+    return tp->barrier_hier.n_groups;
+}
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
@@ -591,6 +821,13 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 #ifdef GGML_USE_OPENMP
     #pragma omp barrier
 #else
+    if (tp->barrier_mode == GGML_BARRIER_MODE_HIER) {
+        // same n_threads semantics as the flat path below (this is the number of *active* threads)
+        GGML_ASSERT(g_barrier_ith >= 0 && g_barrier_ith < n_threads);
+        ggml_barrier_hier_wait(&tp->barrier_hier, g_barrier_ith, n_threads);
+        return;
+    }
+
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
     // enter barrier (full seq-cst fence)
@@ -3301,6 +3538,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     set_numa_thread_affinity(state->ith);
 #endif
 
+    // the hierarchical barrier maps this thread to a NUMA node group by its pool index
+    g_barrier_ith = state->ith;
+
     struct ggml_compute_params params = {
         /*.ith        =*/ state->ith,
         /*.nth        =*/ atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK,
@@ -3359,6 +3599,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
 #endif
+
+    // no barrier can be entered from here on; make such a bug loud instead of silent
+    g_barrier_ith = -1;
 
     return 0;
 }
@@ -3524,6 +3767,9 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->prio             = tpp->prio;
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
+
+    // task 009: pick flat or hierarchical barrier for this pool (requires ggml_numa_init())
+    ggml_barrier_setup(threadpool, tpp->n_threads);
 
     // Allocate and init workers state
     const size_t workers_size = sizeof(struct ggml_compute_state) * tpp->n_threads;

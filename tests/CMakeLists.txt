@@ -403,6 +403,8 @@ endif()
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-barrier-hier.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-barrier-hier PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
     llama_build_and_test(test-numa-repl.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-mxfp4-repack.cpp  LABEL "main behavior backend"  LINK ggml)
