@@ -230,6 +230,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+
+# speculative decoding: verification batch (n = 1 + n_draft) bit-identical to n = 1 decode (task 031); needs -m MODEL
+llama_build(test-spec-batch-invariance.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
