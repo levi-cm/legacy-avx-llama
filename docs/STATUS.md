@@ -50,7 +50,7 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
   - **102**: GLM split-KV decode builds each sparse visible-column list once per (query, 512-row chunk) and shares it across head
     blocks; Q packed once per head. Chunk grid, merge and #75 flush order unchanged (logits byte-identical). Model: −2.67 ms/token,
     +1.02 % GLM TG at 128K/32T.
-- 2026-12-12 · **In the gate (train E)**: #96 (103, Q8_0 R4 PP tile 75.75 → 68.00 cycles / 512 MAC = the p0 bound, +4.83 % DSV4.1 PP
+- 2026-12-12 · **103 merged (#96)** (Sol; gate on main + #96 PASS): Q8_0 R4 PP tile 75.75 → 68.00 cycles / 512 MAC = the p0 bound, +4.83 % DSV4.1 PP
   modelled; GCC QEMU 30 120 PP outputs bit-identical, SmolLM2 truth ratio 1.000, MSVC loop unchanged). No new lanes for now: the
   remaining v3 levers are ≤ ~1 % / low confidence, and spec-depth selection needs field acceptance data (kit run on the box).
 - 2026-12-11 · **Athlon GCC gate on main 6666475 PASS** (`scripts/gate-linux-remote.sh`, first real run after #84): GCC build 33 min
