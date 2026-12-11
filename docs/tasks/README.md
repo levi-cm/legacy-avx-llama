@@ -160,7 +160,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 066 | rmsnorm-quant-fusion | M2 | (018, 019) — Codex | stopped (< 1 %, #48) |
 | 067 | numa-plan-at-load | M2 | (010, 024, 040 #42) — Codex | PR #53 (gating) |
 | 068 | q4k-pp-gemm | M3 | (025, 045) — Codex | open |
-| 069 | q6k-numa-opt-in | M2 | (034, 060) — Codex | open |
+| 069 | q6k-numa-opt-in | M2 | (034, 060) — Codex | merged #54 |
 | 070 | indexer-tg-tiling | M2 | (016, 065) — Codex | open |
 | 071 | numa-spec-invariance | M1/M2 | (031, 040, 060) — Codex | open |
 | 072 | engram-mxfp8-e2e | M1 | (005, 003) — Codex | merged #52 |
