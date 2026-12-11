@@ -13,6 +13,12 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **003 merged (#37)** (finished by the orchestrator): `scripts/tiny-models/gen_tiny.py` (5 archs, random weights,
+  peaked logits; models in `.dev/models/tiny/`, used by every lane) + `scripts/kld.sh` (KLD/top-1 harness, numerics / bitexact /
+  cross-isa modes, optional SDE). The lane hung ~6 h in an interactive `git rebase --continue` (editor) → cancelled, vim killed,
+  orchestrator merged main, fixed **bitexact** (llama-perplexity's 16-bit log-prob storage gives −1e-6 / 3.5e-5 on identical runs →
+  bitexact = identical PPL + 100 % top-1 + KLD within that floor; ref-vs-ref PASS, older build FAIL). Noise-floor table (SNB vs SSE2
+  scalar build) in PR #37: random tiny models are chaotic — read A/B KLDs against it. **M1 KLD-gate dependency closed.**
 - 2026-12-11 · **039 merged (#34)** (Opus lane): long-prompt prefill model (`docs/research/prefill-snb.md`, `tools/costmodel.py
   --prefill`) — **attention dominates long prompts** on main (GLM-5.3: largest single cost at every length; per-row q8_0 FA path ≈ 580
   SNB cycles per head × visible key). New `fa-prefill-snb.h`: ≤ 32 heads sharing a K/V row processed together (one mask scan + one
@@ -202,7 +208,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 |---|---|---|---|
 | 001 gate-scripts | pi | #14 | **merged** |
 | 002 costmodel | pi | #2 | **merged** |
-| 003 tiny-models-kld | – | – | starting |
+| 003 tiny-models-kld | pi → orchestrator | #37 | **merged** |
 | 004 fp16-free-audit | pi | #6 | **merged** |
 | 005 engram-mxfp8 | pi | #7 | **merged** |
 | 006 topology-autotune-skeleton | pi | #1 | **merged** |
@@ -258,6 +264,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- Lanes must never run interactive git (`rebase --continue`, `commit` without `-m`/`--no-edit`): protocol note added after 003's hang.
 - #34 (039, prefill): Q4_K PP GEMM on #25's layout must land with/before #25 (task 044 after 025b); ubatch 2048 for GLM (+12–15 %);
   indexer as GEMM (+4–6 % @256K); prefix-cache reuse check on tiny DSV4.1/GLM; unexplained deepseek41 KLD residual 0.038 with Q-rounding
   emulation (new FA prefill vs main) — investigate. FA decode heads-as-columns KV-range split (#28 follow-up).
