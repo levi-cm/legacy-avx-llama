@@ -5,6 +5,13 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **078 merged (#64)**, server LAN review (Opus, D27): API key enforced on 52 of 55 routes (only `/health`, `/v1/health`,
+  web UI statics open; unknown paths and the `/v1/realtime` WebSocket need it), checked before the body is read; key only in the env
+  (not argv, `/props`, `/slots`, `/models`; log shows the last 4 chars). **Fixed:** key compare is now constant-time over every key
+  (was `std::find` / `==`, timing-recoverable on the LAN); `--host 127.example.com` no longer counts as loopback (only 127.x.x.x
+  literals). `scripts/server-lan-check.py` gate step (routes read from `server.cpp`; 82 checks under SDE); kit test: `serve.sh` refuses an
+  empty key; kit defaults table in `kit/README.md`. **Open for the owner (M1 report):** a request's `max_tokens` overrides `-n` (one
+  request can generate to the 128K limit ≈ 4 h); no `n_probs` cap; `GET /slots` shows in-flight prompts to key holders.
 - 2026-12-11 · **056 merged (#63)**, NUMA multi-socket review (Opus): thread→node mapping, pinning, shards and barrier groups are
   consistent (ith % nodes, per-node CPU lists, HT siblings fine). **Fixed for restricted runs** (numactl / taskset / cgroups): threads
   were pinned to whole nodes regardless (the kit's "node0" bench actually ran on 4 nodes), CPU-less nodes got replicas/rows/barrier
@@ -422,7 +429,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 055 kv-placement (Opus) | claude | #57 | closed, landed via #62 |
 | 076 numa-plan-kv-engram (Opus) | claude | #62 | **merged** |
 | 077 graph-reference-review (Opus) | claude | – | running (retry after start failure) |
-| 078 server-lan-review (Opus) | claude | #64 | gating |
+| 078 server-lan-review (Opus) | claude | #64 | **merged** |
 | 056 numa-review (Opus) | claude | #63 | **merged** |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
