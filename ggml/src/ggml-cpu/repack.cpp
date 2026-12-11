@@ -5452,7 +5452,8 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
         const int64_t g0      = ngroups * params->ith / params->nth;
         const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
 
-        run(select_gemv(params), select_gemm(params), (int) ne00, (const char *) src0->data, 4 * nb01, g0, g1, ncols,
+        // the weight via ggml_cpu_src_data: the node's copy when src0 is a CPU_NUMA_REPL_PACKED replica (task 040)
+        run(select_gemv(params), select_gemm(params), (int) ne00, (const char *) ggml_cpu_src_data(params, src0), 4 * nb01, g0, g1, ncols,
             [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
             [&](int64_t c) {
                 const int64_t i11 = c % ne11;
@@ -5677,6 +5678,35 @@ class tensor_traits_mxfp4_r4_snb : public tensor_traits_base {
     // task 032: both MUL_MAT_ID paths use ggml_cpu_mmid_work_init / ggml_cpu_mmid_expert_data, and the R4 layout
     // keeps 4-row group g at bytes [4 g nb01, 4 (g + 1) nb01) of its expert
     bool numa_shard_ok() const override { return true; }
+
+    // task 040: forward_mul_mat reads the weight via ggml_cpu_src_data, the MUL_MAT_ID paths via
+    // ggml_cpu_mmid_expert_data (node -1 -> ggml_cpu_src_data), so byte-identical replicas are read node-locally
+    bool numa_repl_ok() const override { return true; }
+
+    const char * layout_name() const override { return "mxfp4_r4_snb"; }
+
+    // CPU_REPACK's supports_op for this layout, minus the buffer test (the R4 layout has the standard size)
+    bool layout_supports_op(const struct ggml_tensor * op) const override {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        if (src0 == nullptr || src1 == nullptr || src0->type != GGML_TYPE_MXFP4) {
+            return false;
+        }
+        if (src0->view_src != nullptr && src0->view_offs != 0) {
+            return false; // the R4 groups of a row view do not start at the view's data
+        }
+        if (src1->buffer && !ggml_backend_buft_is_host(src1->buffer->buft)) {
+            return false;
+        }
+        switch (op->op) {
+            case GGML_OP_MUL_MAT:
+                return ggml_n_dims(src0) == 2 && src1->type == GGML_TYPE_F32;
+            case GGML_OP_MUL_MAT_ID:
+                return ggml_n_dims(src0) == 3 && src1->type == GGML_TYPE_F32;
+            default:
+                return false;
+        }
+    }
 
     // shape/type checks for the fused path; anything else falls back to the three unfused nodes
     static bool mmid_glu_supported(const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * glu) {
@@ -6654,19 +6684,6 @@ static enum ggml_status ggml_backend_cpu_repack_buffer_init_tensor(ggml_backend_
     return GGML_STATUS_SUCCESS;
 }
 
-ggml::cpu::tensor_traits * ggml_cpu_repack_traits(const struct ggml_tensor * t) {
-#ifdef GGML_USE_CPU_REPACK
-    return const_cast<ggml::cpu::tensor_traits *>(ggml_repack_get_optimal_repack_type(t));
-#else
-    GGML_UNUSED(t);
-    return nullptr;
-#endif
-}
-
-int ggml_cpu_repack_tensor(ggml::cpu::tensor_traits * traits, struct ggml_tensor * t, const void * data, size_t size) {
-    return static_cast<ggml::cpu::repack::tensor_traits_base *>(traits)->repack(t, data, size);
-}
-
 static void ggml_backend_cpu_repack_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor,
                                                        const void * data, size_t offset, size_t size) {
     GGML_ASSERT(offset == 0);
@@ -6751,6 +6768,12 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             }
         }
         return nullptr;
+    }
+
+    // task 040: the layout init_tensor installs (the NUMA placement buffer types store weights in it when the traits
+    // are NUMA-aware, numa_repl_ok / numa_shard_ok)
+    ggml::cpu::tensor_traits * layout_traits(const struct ggml_tensor * t) override {
+        return const_cast<ggml::cpu::tensor_traits *>(ggml_repack_get_optimal_repack_type(t));
     }
 };
 }  // namespace ggml::cpu::repack
