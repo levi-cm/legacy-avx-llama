@@ -364,7 +364,8 @@ stage_probe() {
 }
 
 stage_deps() {
-    local -a pkgs=(build-essential cmake git python3 numactl)
+    # python3-numpy: scripts/tiny-models/gen_tiny.py (task 003) needs it for the tiny smoke test
+    local -a pkgs=(build-essential cmake git python3 python3-numpy numactl)
     if [ "$SKIP_APT" = 1 ]; then st SKIP "--skip-apt"; return 0; fi
     if [ "$NO_SUDO" = 1 ] && [ "$(id -u)" != 0 ]; then
         st SKIP "--no-sudo: cannot install packages"
@@ -375,13 +376,13 @@ stage_deps() {
             run sudo apt-get update
             run sudo apt-get install -y "${pkgs[@]}"
         fi
-        st SKIP "no apt-get (distro $(distro_id)): install build-essential cmake git python3 numactl yourself"
+        st SKIP "no apt-get (distro $(distro_id)): install build-essential cmake git python3 python3-numpy numactl yourself"
         return 0
     fi
     local -a apt=()
     if [ "$(id -u)" != 0 ]; then
         if [ -z "$AS_ROOT" ]; then
-            st SKIP "no sudo: install build-essential cmake git python3 numactl yourself"
+            st SKIP "no sudo: install build-essential cmake git python3 python3-numpy numactl yourself"
             return 0
         fi
         # shellcheck disable=SC2206
@@ -416,7 +417,7 @@ stage_deps() {
         st WARN "apt-get install failed: install missing tools yourself and re-run"
         return 0
     fi
-    st OK "build-essential cmake git python3 numactl installed"
+    st OK "build-essential cmake git python3 python3-numpy numactl installed"
 }
 
 build_targets() {
@@ -725,8 +726,16 @@ stage_bench() {
     local -a real_cmd=("$BIN/llama-bench" -m "$MODEL" -t "$bench_threads" -p "$pp" -n "$tg"
                        -r 2 -o md)
     # --tiny-model wins; otherwise use the generator when this tree has one (task 003).
-    local run_gen=0
-    if [ -z "$tiny" ] && [ -f "$gen" ] && [ -n "$PY" ]; then run_gen=1; fi
+    # gen_tiny.py needs numpy; the deps stage installs python3-numpy, but say so instead of
+    # just failing when it is missing (e.g. --skip-apt on a dev box).
+    local run_gen=0 gen_note=""
+    if [ -z "$tiny" ] && [ -f "$gen" ] && [ -n "$PY" ]; then
+        if "$PY" -c 'import numpy' >/dev/null 2>&1; then
+            run_gen=1
+        else
+            gen_note="tiny generator needs python3-numpy (the deps stage installs it); pass --tiny-model"
+        fi
+    fi
 
     if is_dry; then
         if [ -n "$tiny" ]; then
@@ -736,6 +745,8 @@ stage_bench() {
             mkd "$OUT/tiny"
             run "${tiny_cmd[@]}"
             tmox 900 "$BIN/llama-cli" -m "$OUT/tiny/<generated>.gguf" -t 2 -n 16 -st -p "hello"
+        elif [ -n "$gen_note" ]; then
+            say "[dry-run] ($gen_note)"
         else
             say "[dry-run] (no tiny model: pass --tiny-model or add scripts/tiny-models/gen_tiny.py)"
         fi
@@ -775,6 +786,8 @@ stage_bench() {
             warn=1
             notes+=("tiny model generator failed (see log)")
         fi
+    elif [ -n "$gen_note" ]; then
+        notes+=("$gen_note")
     else
         notes+=("no tiny model: no scripts/tiny-models/gen_tiny.py in this tree and no --tiny-model")
     fi
