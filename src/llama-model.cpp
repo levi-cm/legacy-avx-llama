@@ -3329,10 +3329,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_DEEPSEEK32:
             {
-                if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0) {
-                    // The NextN/MTP draft head runs dense MLA (no DSA indexer), so the
-                    // MTP context uses a plain attention KV cache holding only the
-                    // nextn layer(s) - same pattern as the hybrid Qwen3.5 MTP context.
+                const bool mtp = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0;
+                if (mtp && (arch != LLM_ARCH_GLM_DSA || !layers[hparams.n_layer()].indexer_attn_k)) {
+                    // Legacy MTP-only GGUF with neither draft nor trunk indexer weights.
                     llama_kv_cache::layer_filter_cb filter =
                         [&](uint32_t il) { return il >= hparams.n_layer(); };
 
@@ -3354,13 +3353,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             nullptr);
                 } else {
-                    // Main context: DSA cache for the trunk layers only - the nextn
-                    // layer(s) are never attended by the trunk graph.
-                    llama_kv_cache::layer_filter_cb filter_mla = nullptr;
-                    if (hparams.n_layer_nextn > 0) {
-                        filter_mla = [&](uint32_t il) { return il < hparams.n_layer(); };
-                    }
-                    llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && (arch != LLM_ARCH_GLM_DSA || hparams.is_indexer_full(il)); };
+                    llama_kv_cache::layer_filter_cb filter_mla = [&](uint32_t il) {
+                        return mtp == (il >= hparams.n_layer());
+                    };
+                    llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) {
+                        return filter_mla(il) && (mtp || arch != LLM_ARCH_GLM_DSA || hparams.is_indexer_full(il));
+                    };
 
                     res = new llama_kv_cache_dsa(
                             *this,

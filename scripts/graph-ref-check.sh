@@ -128,6 +128,19 @@ run_variant glm-lnvar   tiny-glm-dsa-f32.gguf              "$F32KV" "" "${GLM[@]
 run_variant glm-latvar  tiny-glm-dsa-f32.gguf              "$F32KV" "" "${GLM[@]}" "${LATVAR[@]}"
 run_variant glm-q8      tiny-glm-dsa-f32-q8_0.gguf         ""       "$QTOL" "${GLM[@]}"
 
+if [ -f "$TINY/tiny-glm-dsa-f32.gguf" ]; then
+    for mode in own shared; do
+        args=()
+        [ "$mode" != shared ] || args+=(--trunk-indexer)
+        if "$PY" "$CHK" mtp-fixture "$TINY/tiny-glm-dsa-f32.gguf" "$OUT/mtp-$mode.gguf" "${args[@]}"; then
+            TINY=$OUT LLAMA_DEBUG_MTP=1 run_variant "glm-mtp-$mode" "mtp-$mode.gguf" "$F32KV" "" "${GLM[@]}"
+        else
+            echo "graph-ref-check: glm-mtp-$mode FAIL (fixture generation)"
+            FAILS=$((FAILS+1))
+        fi
+    done
+fi
+
 same_ub ds41-stress 8 "$F32KV" 1e-3 base   # DSV4.1 sparse gather path (<= 32 queries), state restore, Engram history
 same_ub glm         8 "$F32KV" 1e-3 base
 same_ub ds41-d26    4 "$F32KV" 1e-3        # MXFP4 / Q8_0 decode kernels (GEMV, repack) vs the prefill GEMM path
@@ -156,6 +169,7 @@ if [ "$CONTROLS" != 0 ]; then
     for m in $D26_CONTROLS; do control ds41-d26 "$QTOL" "$m"; done
     for m in $GLM_CONTROLS; do control glm-lnvar "" "$m"; done
     for m in $GLM_LAT_CONTROLS; do control glm-latvar "" "$m"; done
+    control glm-mtp-own "" mtp_dense
 fi
 
 echo "graph-ref-check: $([ $FAILS -eq 0 ] && echo PASS || echo "FAIL ($FAILS)")"

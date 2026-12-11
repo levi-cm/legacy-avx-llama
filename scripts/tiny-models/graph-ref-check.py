@@ -11,6 +11,7 @@ float64) and compares them with what the engine computed, node by node:
   3. check  : read the dump + the GGUF tensors and recompute each block from the reference formula.
 
     python scripts/tiny-models/graph-ref-check.py patch IN.gguf OUT.gguf key=value [tensor:NAME*=F ...]
+    python scripts/tiny-models/graph-ref-check.py mtp-fixture IN.gguf OUT.gguf [--trunk-indexer]
     python scripts/tiny-models/graph-ref-check.py check MODEL.gguf DUMP_DIR [--mutate=NAME] [--tol=1e-4] [--attn-tol=2e-3]
     python scripts/tiny-models/graph-ref-check.py same DUMP_ONE_UBATCH DUMP_SMALL_UBATCHES [--nodes=a,b] [--tol=1e-3]
 
@@ -29,11 +30,13 @@ selections (router / indexer top-k, Engram rows) stay exact there.
 References (code read for this check, no weights):
   DSV4.1: huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, kernel.py, engram.py
   GLM   : transformers models/glm_moe_dsa/modeling_glm_moe_dsa.py (+ DeepSeek-V3.2-Exp inference/model.py)
+  MTP   : vLLM 99f51c6364 vllm/model_executor/models/{deepseek_mtp,deepseek_v2}.py
 Exit code 0 = every check passed, 1 = a check failed, 2 = usage / missing node.
 """
 import array
 import math
 import os
+import random
 import shutil
 import struct
 import sys
@@ -66,6 +69,7 @@ class Gguf:
             if t in _SCALAR:
                 self.kv_off[key] = (self.pos, t)
             self.kv[key] = self._val(t)
+        self.tensor_info = self.pos
         for _ in range(n_t):
             name = self._str()
             nd = self._u('I')
@@ -167,10 +171,67 @@ def cmd_patch(argv):
     return 0
 
 
+def cmd_mtp_fixture(argv):
+    """Append one NextN block to the shared random-weight F32 GLM fixture."""
+    src, dst = argv[:2]
+    g = Gguf(src)
+    a = 'glm-dsa'
+    il = g.kv[f'{a}.block_count']
+    types = g.kv[f'{a}.attention.indexer.types']
+    i_moe = il - 1
+    i_full = types.index(1)
+    E = g.kv[f'{a}.embedding_length']
+    align = g.kv.get('general.alignment', 32)
+    rng = random.Random(84)
+    tensors = {}
+    for name in g.tensors:
+        if name.startswith(f'blk.{i_moe}.') and '.indexer.' not in name:
+            tensors[name.replace(f'blk.{i_moe}.', f'blk.{il}.', 1)] = g.f32(name)
+        if '--trunk-indexer' not in argv and name.startswith(f'blk.{i_full}.indexer.'):
+            shape, values = g.f32(name)
+            # Distinct from every trunk indexer, including the block used as a shape template.
+            if name.endswith(('attn_k.weight', 'attn_q_b.weight')):
+                values = array.array('f', (rng.gauss(0, 0.1) for _ in values))
+            tensors[name.replace(f'blk.{i_full}.', f'blk.{il}.', 1)] = shape, values
+    tensors[f'blk.{il}.nextn.eh_proj.weight'] = [2 * E, E], array.array(
+        'f', (rng.gauss(0, (2 * E) ** -0.5) for _ in range(2 * E * E)))
+    for nextn, source in [('enorm', 'output_norm'), ('hnorm', f'blk.{i_moe}.attn_norm'),
+                          ('shared_head_norm', f'blk.{i_moe}.ffn_norm'), ('shared_head_head', 'output')]:
+        tensors[f'blk.{il}.nextn.{nextn}.weight'] = g.f32(f'{source}.weight')
+
+    def gguf_str(s):
+        return struct.pack('<Q', len(s)) + s.encode('ascii')
+
+    header = bytearray(g.buf[:g.tensor_info])
+    n_t, n_kv = struct.unpack_from('<QQ', header, 8)
+    struct.pack_into('<QQ', header, 8, n_t + len(tensors), n_kv + 2)
+    for key, value in [(f'{a}.block_count', il + 1), (f'{a}.attention.indexer.top_k', 4)]:
+        off, t = g.kv_off[key]
+        struct.pack_into('<' + _SCALAR[t], header, off, value)
+    header += gguf_str(f'{a}.nextn_predict_layers') + struct.pack('<II', 4, 1)
+    header += gguf_str(f'{a}.attention.indexer.share_for_mtp_iteration') + struct.pack('<I?', 7, True)
+    header += g.buf[g.tensor_info:g.pos]
+
+    data = bytearray(g.buf[g.data:])
+    for name, (shape, values) in tensors.items():
+        data.extend(bytes(-len(data) % align))
+        header += gguf_str(name) + struct.pack(f'<I{len(shape)}QIQ', len(shape), *shape, 0, len(data))
+        data.extend(values.tobytes())
+    with open(dst, 'wb') as f:
+        f.write(header)
+        f.write(bytes(-len(header) % align))
+        f.write(data)
+    print(f'mtp-fixture: appended block {il} with top-4 to {dst}')
+    return 0
+
+
 # ------------------------------------------------------------------------------------------- dump access
 class Dump:
-    def __init__(self, d):
+    def __init__(self, d, rows=None):
         self.dir = d
+        if rows is not None:
+            self.rows = rows
+            return
         self.rows = []
         for line in open(os.path.join(d, 'index.txt')):
             # "<seq> <name> <op> <ne0> <ne1> <ne2> <ne3>"; names may contain spaces ("x (reshaped)")
@@ -196,6 +257,13 @@ class Dump:
 
     def count(self, op):
         return sum(1 for r in self.rows if r[2] == op)
+
+    def evals(self):
+        begin = 0
+        for i, row in enumerate(self.rows):
+            if row[1] == 'result_output':
+                yield Dump(self.dir, self.rows[begin:i + 1])
+                begin = i + 1
 
 
 # flash attention on CPU reads F16 copies of an F32 KV cache (and q8_0 with the default cache): attention
@@ -600,11 +668,11 @@ def check_router_dsv41(g, dump, rep, mut, il, E, n_used, w_scale, eps, nt):
     rep.err(f'L{il} router weights (s/(sum+1e-20)*{w_scale})', math.sqrt(num / den))
 
 
-def check_ffn(g, dump, rep, mut, il, arch, n_used, clamp_exp, clamp_sh, stride=4):
+def check_ffn(g, dump, rep, mut, il, arch, n_used, clamp_exp, clamp_sh, stride=4, prefix=''):
     """Routed + shared experts: out = sum_e w_e * down_e(swiglu_clamp(gate_e x, up_e x)) + shared(x), where
     swiglu_clamp (DSV4.1 model.py Expert.forward) = silu(min(gate, L)) * clamp(up, -L, L); L = 0: plain SwiGLU.
     Checked on every `stride`-th token row (pure-Python matvecs are slow) plus the last."""
-    ne, xf = dump.get(f'ffn_norm-{il}')
+    ne, xf = dump.get(f'{prefix}ffn_norm-{il}')
     E = ne[0]
     xs = rows_of(ne, xf)
     nt = len(xs)
@@ -634,7 +702,7 @@ def check_ffn(g, dump, rep, mut, il, arch, n_used, clamp_exp, clamp_sh, stride=4
         return out
     rows = sorted(set(list(range(0, nt, stride)) + [nt - 1]))
     num = den = 0.0
-    _, got = dump.get(f'ffn_out-{il}')
+    _, got = dump.get(f'{prefix}ffn_out-{il}')
     for t in rows:
         x = xs[t]
         acc = [0.0] * E
@@ -811,7 +879,7 @@ def check_attention_dsv41(g, dump, rep, mut, il, E, n_head, n_rot, base, ratios,
 def check_glm(g, dump, rep, mut):
     A = 'glm-dsa'
     kv = g.kv
-    n_layer = kv[f'{A}.block_count']
+    n_layer = kv[f'{A}.block_count'] - kv.get(f'{A}.nextn_predict_layers', 0)
     E = kv[f'{A}.embedding_length']
     eps = kv[f'{A}.attention.layer_norm_rms_epsilon']
     # MLA latent norms (q_a_layernorm, kv_a_layernorm): transformers GlmMoeDsaAttention builds them without
@@ -855,7 +923,9 @@ def check_glm(g, dump, rep, mut):
                                 g.f32(f'blk.{il}.indexer.attn_q_b.weight')[1], g.f32(f'blk.{il}.indexer.proj.weight')[1],
                                 keys, n_ih, dh, lambda q, t: rp(q, 0, n_rot, t, base), lambda t, j: j <= t)
             check_topk(dump, rep, f'indexer_score-{il}', glm_topk_name(dump, types, il), idx_k, f'L{il} indexer top-k')
-        check_glm_attention(g, dump, rep, mut, il, E, lat_eps, nt, types)
+        ckv = rows_of(*dump.get(f'kv_cmpr_pe-{il}', 'MUL_MAT', 0))
+        topk = rows_of(*dump.get(glm_topk_name(dump, types, il)))
+        check_glm_attention(g, dump, rep, mut, il, lat_eps, ckv, range(nt), topk)
         if il >= n_dense:
             check_router_glm(g, dump, rep, mut, il, n_used, w_scale, nt)
             check_ffn(g, dump, rep, mut, il, A, n_used, 0.0, 0.0)
@@ -931,7 +1001,7 @@ def check_router_glm(g, dump, rep, mut, il, n_used, w_scale, nt):
     rep.err(f'L{il} router weights (s/(sum+1e-20)*{w_scale})', math.sqrt(num / den))
 
 
-def check_glm_attention(g, dump, rep, mut, il, E, lat_eps, nt, types):
+def check_glm_attention(g, dump, rep, mut, il, lat_eps, ckv, positions, tk_rows):
     """transformers GlmMoeDsaAttention (expanded MLA, interleaved RoPE, scale qk_head_dim^-0.5) restricted to
     the indexer's top-k keys, compared with the attention output before o_proj. lat_eps = kv latent norm eps."""
     A = 'glm-dsa'
@@ -945,31 +1015,28 @@ def check_glm_attention(g, dump, rep, mut, il, E, lat_eps, nt, types):
     nope = dk - n_rot
     rope = rope_interleaved if mut != 'attn_neox_rope' else rope_neox
     q_all = rows_of(*dump.get(f'q-{il}', 'MUL_MAT', 0))
-    ckv = rows_of(*dump.get(f'kv_cmpr_pe-{il}', 'MUL_MAT', 0))
     kvn = g.f32(f'blk.{il}.attn_kv_a_norm.weight')[1]
     wkb = g.f32(f'blk.{il}.attn_k_b.weight')[1]   # {nope, kvl, n_head}
     wvb = g.f32(f'blk.{il}.attn_v_b.weight')[1]   # {kvl, dv, n_head}
-    # the top-k used by this layer: a shared layer reuses the previous full layer's tensor (same node)
-    tk_rows = rows_of(*dump.get(glm_topk_name(dump, types, il)))
     lat = []
     kpe = []
-    for t in range(nt):
-        lat.append(rmsnorm(list(ckv[t][:kvl]), lat_eps, kvn))
-        kpe.append(rope(list(ckv[t][kvl:kvl + n_rot]), 0, n_rot, t, base))
+    for pos, k in enumerate(ckv):
+        lat.append(rmsnorm(list(k[:kvl]), lat_eps, kvn))
+        kpe.append(rope(list(k[kvl:kvl + n_rot]), 0, n_rot, pos, base))
     scale = 1.0 / math.sqrt(dk)
     # expanded MLA keys k_nope[h][j] = W_kb[h] . latent_j (HF expands with kv_b_proj; same as the absorbed form)
     kn_all = [[[sum(wkb[n + nope * c + nope * kvl * h] * lat[j][c] for c in range(kvl)) for n in range(nope)]
-               for j in range(nt)] for h in range(n_head)]
+               for j in range(len(ckv))] for h in range(n_head)]
     out = []
-    for t in range(nt):
-        allowed = set(range(t + 1))
-        if tk_rows is not None and mut != 'attn_no_topk':
+    for t, pos in enumerate(positions):
+        allowed = set(range(pos + 1))
+        if mut != 'attn_no_topk':
             allowed &= set(int(v) for v in tk_rows[t])
         vis = sorted(allowed)
         row = []
         for h in range(n_head):
             q = q_all[t][h * dk:(h + 1) * dk]
-            qn, qp = q[:nope], rope(list(q[nope:]), 0, n_rot, t, base)
+            qn, qp = q[:nope], rope(list(q[nope:]), 0, n_rot, pos, base)
             sc = []
             for j in vis:
                 kn = kn_all[h][j]
@@ -983,6 +1050,105 @@ def check_glm_attention(g, dump, rep, mut, il, E, lat_eps, nt, types):
     got = dump.get(f'kqv_out-{il}')
     rep.err(f'L{il} MLA attention (interleaved RoPE, 1/sqrt({dk}), top-k mask)',
             rel_err(list(got[1]), [v for r in out for v in r]), tol=ATTN_TOL)
+
+
+def check_glm_mtp(g, dump, rep, mut):
+    a = 'glm-dsa'
+    kv = g.kv
+    trunk, *draft = dump.evals()
+    check_glm(g, trunk, rep, mut)
+    il = kv[f'{a}.block_count'] - 1
+    src = il if g.has(f'blk.{il}.indexer.attn_k.weight') else max(
+        i for i in range(il) if kv[f'{a}.attention.indexer.types'][i])
+    n_ih = kv[f'{a}.attention.indexer.head_count']
+    dh = kv[f'{a}.attention.indexer.key_length']
+    k = kv[f'{a}.attention.indexer.top_k']
+    n_rot = kv[f'{a}.rope.dimension_count']
+    base = kv[f'{a}.rope.freq_base']
+    E = kv[f'{a}.embedding_length']
+    eps = kv[f'{a}.attention.layer_norm_rms_epsilon']
+    lat_eps = kv.get(f'{a}.attention.latent_norm_rms_epsilon', 1e-6)
+    n_used = kv[f'{a}.expert_used_count']
+    w_scale = kv[f'{a}.expert_weights_scale']
+    toks = recover_tokens(g, trunk, 'token_embd.weight', E)
+    target_h = rows_of(*trunk.get('h_nextn'))
+    _, emb = g.f32('token_embd.weight')
+    print(f'MTP block {il}: indexer weights from block {src}, {len(toks)} rows')
+
+    def weight(name, layer=il):
+        return g.f32(f'blk.{layer}.{name}.weight')[1]
+
+    def compare(d, node, want, tol=None):
+        got = d.get(node)[1]
+        rep.err(node, rel_err(list(got), [v for row in want for v in row]), tol=tol)
+
+    wk = weight('indexer.attn_k', src)
+    lw = weight('indexer.k_norm', src)
+    lb = g.f32(f'blk.{src}.indexer.k_norm.bias')[1]
+    ckv, keys = [], []
+    start = 0
+    cached_selection = None
+    recycled = None
+    # Corresponds to the batch schedule in llama-eval-callback's LLAMA_DEBUG_MTP mode.
+    plan = [(1, 0), (2, 1), (len(toks) - 3, -1), (len(toks) - 2, 0),
+            (len(toks) - 1, 1), (len(toks), 0)]
+    rep.eq('MTP eval count', len(draft) == len(plan), f'{len(draft)} graphs')
+    for d, (end, step) in zip(draft, plan):
+        positions = range(start, end)
+        name = f'MTP pos {start}..{end - 1} step {step}'
+        print(f'-- {name}')
+        compare(d, f'mtp_enorm-{il}', [rmsnorm(emb[toks[p] * E:(toks[p] + 1) * E] if p else [0.] * E,
+                                              eps, weight('nextn.enorm')) for p in positions])
+        compare(d, f'mtp_hnorm-{il}', [rmsnorm(recycled if step > 0 else target_h[p - 1] if p else [0.] * E,
+                                              eps, weight('nextn.hnorm')) for p in positions])
+        es = rows_of(*d.get(f'mtp_enorm-{il}'))
+        hs = rows_of(*d.get(f'mtp_hnorm-{il}'))
+        compare(d, f'mtp_eh_proj-{il}', [matvec(weight('nextn.eh_proj'), 2 * E, E, list(e) + list(h))
+                                        for e, h in zip(es, hs)])
+        hidden = rows_of(*d.get(f'mtp_eh_proj-{il}'))
+        compare(d, f'attn_norm-{il}', [rmsnorm(h, eps, weight('attn_norm')) for h in hidden])
+        xs = rows_of(*d.get(f'attn_norm-{il}'))
+        keys += [rope_interleaved(layernorm(matvec(wk, E, dh, x), 1e-6, lw, lb), 0, n_rot, p, base)
+                 for x, p in zip(xs, positions)]
+        ckv += rows_of(*d.get(f'kv_cmpr_pe-{il}', 'MUL_MAT', 0))
+        check_glm_latent_norms(g, d, rep, il, lat_eps)
+        reuse = step > 0
+        rep.eq(f'{name} indexer scoring', d.count('LIGHTNING_INDEXER') == (0 if reuse else 1),
+               f'{d.count("LIGHTNING_INDEXER")} LIGHTNING_INDEXER nodes')
+        if reuse:
+            selected = [cached_selection]
+        else:
+            score = f'indexer_score-{il}'
+            topk = f'top_k-{il}'
+            check_indexer_score(d, rep, mut, name, score, rows_of(*d.get(f'qr-{il}', 'MUL')), xs,
+                                weight('indexer.attn_q_b', src), weight('indexer.proj', src), keys, n_ih, dh,
+                                lambda q, t: rope_interleaved(q, 0, n_rot, start + t, base),
+                                lambda t, j: j <= start + t)
+            check_topk(d, rep, score, topk, k, f'{name} top-k')
+            selected = [{int(j) for j in row if j <= p} for row, p in zip(rows_of(*d.get(topk)), positions)]
+            if step == 0:
+                cached_selection = selected[0]
+        mask = [{j for j, v in enumerate(row) if v != -math.inf}
+                for row in rows_of(*d.get(f'kq_mask_top_k-{il}'))]
+        rep.eq(f'{name} visible MLA keys', mask == selected, f'{[len(s) for s in mask]} keys per query')
+        check_glm_attention(g, d, rep, 'attn_no_topk' if mut == 'mtp_dense' else mut,
+                            il, lat_eps, ckv, positions, selected)
+        v = rows_of(*d.get(f'kqv_out-{il}'))
+        compare(d, f'mtp_attn_out-{il}', [matvec(weight('attn_output'), len(row), E, row) for row in v])
+        attn = rows_of(*d.get(f'mtp_attn_out-{il}'))
+        compare(d, f'mtp_ffn_inp-{il}', [[x + y for x, y in zip(h, att)] for h, att in zip(hidden, attn)])
+        residual = rows_of(*d.get(f'mtp_ffn_inp-{il}'))
+        compare(d, f'mtp_ffn_norm-{il}', [rmsnorm(h, eps, weight('ffn_norm')) for h in residual])
+        check_router_glm(g, d, rep, mut, il, n_used, w_scale, len(positions))
+        check_ffn(g, d, rep, mut, il, a, n_used, 0.0, 0.0, prefix='mtp_')
+        ffn = rows_of(*d.get(f'mtp_ffn_out-{il}'))
+        head_h = [rmsnorm([x + y for x, y in zip(h, f)], eps, weight('nextn.shared_head_norm'))
+                  for h, f in zip(residual, ffn)]
+        compare(d, 'h_nextn', head_h)
+        recycled = rows_of(*d.get('h_nextn'))[-1]
+        vocab = len(emb) // E
+        compare(d, 'result_output', [matvec(weight('nextn.shared_head_head'), E, vocab, h) for h in head_h])
+        start = end
 
 
 # ------------------------------------------------------------------------------------------- main
@@ -1002,7 +1168,10 @@ def cmd_check(argv):
         if arch == 'deepseek41':
             check_dsv41(g, dump, rep, mut)
         elif arch == 'glm-dsa':
-            check_glm(g, dump, rep, mut)
+            if g.kv.get('glm-dsa.nextn_predict_layers'):
+                check_glm_mtp(g, dump, rep, mut)
+            else:
+                check_glm(g, dump, rep, mut)
         else:
             print(f'unsupported arch {arch}')
             return 2
@@ -1034,7 +1203,7 @@ def cmd_same(argv):
 
 
 if __name__ == '__main__':
-    cmds = {'patch': cmd_patch, 'check': cmd_check, 'same': cmd_same}
+    cmds = {'patch': cmd_patch, 'mtp-fixture': cmd_mtp_fixture, 'check': cmd_check, 'same': cmd_same}
     if len(sys.argv) < 3 or sys.argv[1] not in cmds:
         print(__doc__)
         sys.exit(2)

@@ -77,6 +77,8 @@ void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
 
     // BC for GLM 5, 5.1 (full indexers) without indexer_types metadata
     const bool is_pre_5_2 = hparams.n_ctx_train < 1048576;
+    hparams.index_share_for_mtp_iteration = !is_pre_5_2;
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_MTP_SHARE, hparams.index_share_for_mtp_iteration, false);
     if (is_pre_5_2) {
         std::fill(hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.end(), 1);
     } else {
@@ -187,6 +189,29 @@ void llama_model_glm_dsa::load_arch_tensors(llama_model_loader & ml) {
             layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM, "weight", i), { n_embd }, flags);
             layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM, "weight", i), { n_embd }, flags);
 
+            // Older combined GGUFs omit the MTP indexer. Use the latest full
+            // trunk projections on MTP activations, with a separate draft key cache.
+            if (layer.nextn.eh_proj) {
+                const int n_indexer_weights = !!layer.indexer_k_norm + !!layer.indexer_k_norm_b +
+                    !!layer.indexer_proj + !!layer.indexer_attn_k + !!layer.indexer_attn_q_b;
+                if (n_indexer_weights == 0) {
+                    for (int j = n_layer - 1; j >= 0; --j) {
+                        if (hparams.is_indexer_full(j) && layers[j].indexer_k_norm &&
+                                layers[j].indexer_k_norm_b && layers[j].indexer_proj &&
+                                layers[j].indexer_attn_k && layers[j].indexer_attn_q_b) {
+                            layer.indexer_k_norm   = layers[j].indexer_k_norm;
+                            layer.indexer_k_norm_b = layers[j].indexer_k_norm_b;
+                            layer.indexer_proj     = layers[j].indexer_proj;
+                            layer.indexer_attn_k   = layers[j].indexer_attn_k;
+                            layer.indexer_attn_q_b = layers[j].indexer_attn_q_b;
+                            break;
+                        }
+                    }
+                } else if (n_indexer_weights != 5) {
+                    throw std::runtime_error("incomplete GLM MTP indexer tensor set");
+                }
+            }
+
             // Optional tensors
             layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS, "weight", i), { n_embd, n_vocab }, flags | TENSOR_NOT_REQUIRED);
             layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", i), { n_embd, n_vocab }, flags | TENSOR_NOT_REQUIRED);
@@ -210,25 +235,86 @@ std::unique_ptr<llm_graph_context> llama_model_glm_dsa::build_arch_graph(const l
     return std::make_unique<graph>(params);
 }
 
-llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
-    llm_graph_context(params) {
-    const bool is_mla = hparams.is_mla();
-    GGML_ASSERT(is_mla);
-
-    // note: these are the actual head sizes you get when treating as MHA or after "decompression" using wv_b for MLA
-    const int64_t n_embd_head_k = hparams.n_embd_head_k_mla();
-    const int64_t n_embd_head_v = hparams.n_embd_head_v_mla();
-    GGML_UNUSED(n_embd_head_v);
-
-    const int64_t n_embd_head_qk_rope = hparams.n_rot();
-    const int64_t n_embd_head_qk_nope = n_embd_head_k - n_embd_head_qk_rope;
-
+ggml_tensor * llama_model_glm_dsa::graph_base::build_indexer(const llama_layer & layer,
+        ggml_tensor * cur, ggml_tensor * qr, ggml_tensor * inp_pos, llm_graph_input_attn_k_dsa * inp_attn_dsa, int il) {
     const int64_t n_indexer_head = hparams.indexer_n_head;
     const int64_t n_embd_indexer_head = hparams.indexer_head_size;
     const uint32_t n_indexer_top_k = hparams.indexer_top_k;
 
     // the indexer head layout is [rope | nope]
     GGML_ASSERT(hparams.n_rot() <= n_embd_indexer_head);
+
+    ggml_tensor * indexer_k = build_lora_mm(layer.indexer_attn_k, cur);
+    cb(indexer_k, "indexer_k", il);
+
+    indexer_k = build_norm(indexer_k, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
+    cb(indexer_k, "indexer_k", il);
+
+    // {n_embd_indexer_head, 1, n_tokens}
+    indexer_k = ggml_reshape_3d(ctx0, indexer_k, n_embd_indexer_head, 1, n_tokens);
+    indexer_k = build_rope_indexer(indexer_k, inp_pos, il);
+    cb(indexer_k, "indexer_k", il);
+
+    indexer_k = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_k);
+    cb(indexer_k, "indexer_k", il);
+
+    // store indexer keys to KV cache
+    const auto * mctx_lid = inp_attn_dsa->mctx->get_lid();
+    const auto & k_idxs_lid = inp_attn_dsa->get_k_idxs_lid();
+    ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, indexer_k, k_idxs_lid, il));
+
+    if (cparams.mtp_reuse_indices) {
+        const auto * mask = inp_attn_dsa->self_attn_mask_lid.raw;
+        inp_attn_dsa->mtp_top_k = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32,
+                std::min<int64_t>(mask->ne[0], n_indexer_top_k), mask->ne[1], 1, mask->ne[3]);
+        ggml_set_input(inp_attn_dsa->mtp_top_k);
+        return inp_attn_dsa->mtp_top_k;
+    }
+
+    ggml_tensor * indexer_q = build_lora_mm(layer.indexer_attn_q_b, qr);
+    cb(indexer_q, "indexer_q", il);
+
+    // {n_embd_indexer_head, n_indexer_head, n_tokens}
+    indexer_q = ggml_reshape_3d(ctx0, indexer_q, n_embd_indexer_head, n_indexer_head, n_tokens);
+    indexer_q = build_rope_indexer(indexer_q, inp_pos, il);
+    cb(indexer_q, "indexer_q", il);
+
+    indexer_q = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_q);
+    cb(indexer_q, "indexer_q", il);
+
+    // prepare indexer weights
+    ggml_tensor * indexer_weights = build_lora_mm(layer.indexer_proj, cur);
+    cb(indexer_weights, "indexer_weights", il);
+
+    // get cached indexer keys
+    indexer_k = mctx_lid->get_k(ctx0, il);
+
+    // split the batch into streams if needed
+    const auto n_stream = indexer_k->ne[3];
+    indexer_q = ggml_view_4d(ctx0, indexer_q, indexer_q->ne[0], indexer_q->ne[1], indexer_q->ne[2]/n_stream, n_stream, indexer_q->nb[1], indexer_q->nb[2], indexer_q->nb[3]/n_stream, 0);
+    indexer_weights = ggml_view_4d(ctx0, indexer_weights, indexer_weights->ne[0], indexer_weights->ne[1]/n_stream, indexer_weights->ne[2], n_stream, indexer_weights->nb[1], indexer_weights->nb[2]/n_stream, indexer_weights->nb[3]/n_stream, 0);
+
+    // pre-scale weights to avoid scaling operations on huge indexer_score tensor
+    indexer_weights = ggml_scale(ctx0, indexer_weights, 1.0f / sqrtf(float(n_embd_indexer_head * n_indexer_head)));
+    cb(indexer_weights, "indexer_weights", il);
+
+    ggml_tensor * indexer_score = ggml_lightning_indexer(ctx0, indexer_q, indexer_k, indexer_weights, inp_attn_dsa->self_attn_mask_lid.raw);
+    cb(indexer_score, "indexer_score", il);
+
+    // get indices of top k indexer scores
+    uint32_t n_top_k = indexer_score->ne[0] < n_indexer_top_k ? indexer_score->ne[0] : n_indexer_top_k;
+    return ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
+}
+
+ggml_tensor * llama_model_glm_dsa::graph_base::build_attention(ggml_tensor * cur, ggml_tensor * inp_pos,
+        llm_graph_input_attn_k_dsa * inp_attn_dsa, llm_graph_input_attn_k * inp_dense,
+        ggml_tensor * & prev_top_k, int il) {
+    const auto & layer = model.layers[il];
+    // note: these are the actual head sizes you get when treating as MHA or after "decompression" using wv_b for MLA
+    const int64_t n_embd_head_k = hparams.n_embd_head_k_mla();
+
+    const int64_t n_embd_head_qk_rope = hparams.n_rot();
+    const int64_t n_embd_head_qk_nope = n_embd_head_k - n_embd_head_qk_rope;
 
     const uint32_t kv_lora_rank = hparams.n_lora_kv;
 
@@ -243,6 +329,111 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
     // use the original attn_factor to pre-scale the kq_scale
     const float mscale   = attn_factor_org * (1.0f + 0.1f * hparams.rope_yarn_log_mul * logf(1.0f / freq_scale));
     const float kq_scale = 1.0f * mscale * mscale / sqrtf(float(n_embd_head_k));
+
+    ggml_tensor * qr = build_lora_mm(layer.wq_a, cur);
+    cb(qr, "qr", il);
+
+    qr = glm_dsa_latent_norm(*this, qr, layer.attn_q_a_norm, il);
+    cb(qr, "qr", il);
+
+    ggml_tensor * top_k = nullptr;
+    if (inp_attn_dsa) {
+        if (il >= n_layer || hparams.is_indexer_full(il)) {
+            prev_top_k = build_indexer(layer, cur, qr, inp_pos, inp_attn_dsa, il);
+        }
+        GGML_ASSERT(prev_top_k && "shared indexer layer must follow a full layer");
+        top_k = prev_top_k;
+        cb(top_k, "top_k", il);
+        if (cparams.mtp_capture_indices) {
+            res->t_mtp_top_k = top_k;
+        }
+    }
+
+    ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
+    cb(q, "q", il);
+
+    // split into {n_embd_head_qk_nope, n_head, n_tokens}
+    ggml_tensor * q_nope =
+        ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens, ggml_row_size(q->type, n_embd_head_k),
+                     ggml_row_size(q->type, n_embd_head_k) * n_head, 0);
+    cb(q_nope, "q_nope", il);
+
+    // and {n_embd_head_qk_rope, n_head, n_tokens}
+    ggml_tensor * q_pe = ggml_view_3d(
+        ctx0, q, n_embd_head_qk_rope, n_head, n_tokens, ggml_row_size(q->type, n_embd_head_k),
+        ggml_row_size(q->type, n_embd_head_k) * n_head, ggml_row_size(q->type, n_embd_head_qk_nope));
+    cb(q_pe, "q_pe", il);
+
+    ggml_tensor * kv_cmpr_pe = build_lora_mm(layer.wkv_a_mqa, cur);
+    cb(kv_cmpr_pe, "kv_cmpr_pe", il);
+
+    // split into {kv_lora_rank, n_tokens}
+    ggml_tensor * kv_cmpr =
+        ggml_view_2d(ctx0, kv_cmpr_pe, kv_lora_rank, n_tokens,
+                     ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope), 0);
+    cb(kv_cmpr, "kv_cmpr", il);
+
+    // and {n_embd_head_qk_rope, 1, n_tokens}
+    ggml_tensor * k_pe = ggml_view_3d(ctx0, kv_cmpr_pe, n_embd_head_qk_rope, 1, n_tokens,
+                                      ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope),
+                                      ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope),
+                                      ggml_row_size(kv_cmpr_pe->type, kv_lora_rank));
+    cb(k_pe, "k_pe", il);
+
+    q_pe = build_rope(q_pe, inp_pos, il);
+    cb(q_pe, "q_pe", il);
+
+    k_pe = build_rope(k_pe, inp_pos, il);
+    cb(k_pe, "k_pe", il);
+
+    kv_cmpr = glm_dsa_latent_norm(*this, kv_cmpr, layer.attn_kv_a_norm, il);
+    cb(kv_cmpr, "kv_cmpr", il);
+
+    // MLA attention
+    {
+        // {n_embd_head_qk_nope, n_tokens, n_head}
+        q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
+        cb(q_nope, "q_nope_perm", il);
+
+        // {n_embd_head_qk_nope, kv_lora_rank, n_head} x {n_embd_head_qk_nope, n_tokens, n_head}
+        ggml_tensor * q_nope_absorbed = build_lora_mm(layer.wk_b, q_nope);
+        cb(q_nope_absorbed, "q_nope_absorbed", il);
+
+        // {kv_lora_rank, n_head, n_tokens}
+        q_nope_absorbed = ggml_permute(ctx0, q_nope_absorbed, 0, 2, 1, 3);
+        cb(q_nope_absorbed, "q_nope_absorbed_perm", il);
+
+        // {n_embd_head_qk_rope + kv_lora_rank, n_head, n_tokens}
+        // note: rope must go first for in-place context shifting in build_rope_shift()
+        ggml_tensor * Qcur = ggml_concat(ctx0, q_nope_absorbed, q_pe, 0);
+        cb(Qcur, "Qcur", il);
+
+        kv_cmpr = ggml_reshape_3d(ctx0, kv_cmpr, kv_lora_rank, 1, n_tokens);
+        cb(kv_cmpr, "kv_cmpr_reshape", il);
+
+        // {n_embd_head_qk_rope + kv_lora_rank, 1, n_tokens}
+        ggml_tensor * Kcur = ggml_concat(ctx0, kv_cmpr, k_pe, 0);
+        cb(Kcur, "Kcur", il);
+
+        // {kv_lora_rank, 1, n_tokens}
+        ggml_tensor * Vcur = kv_cmpr;
+        cb(Vcur, "Vcur", il);
+
+        // note: MLA with the absorption optimization converts into MQA (ie: GQA with 1 group)
+        if (inp_dense) {
+            return build_attn(inp_dense, layer.wo, nullptr,
+                    Qcur, Kcur, Vcur, nullptr, nullptr, layer.wv_b, kq_scale, il);
+        }
+        return build_attn(inp_attn_dsa,
+                layer.wo, NULL,
+                Qcur, Kcur, Vcur, nullptr, nullptr, layer.wv_b, top_k, kq_scale, il);
+    }
+}
+
+llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
+    graph_base(params) {
+    const bool is_mla = hparams.is_mla();
+    GGML_ASSERT(is_mla);
 
     ggml_tensor * cur;
     ggml_tensor * inpL;
@@ -267,156 +458,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
-        // self_attention
-        {
-            ggml_tensor * qr = build_lora_mm(model.layers[il].wq_a, cur);
-            cb(qr, "qr", il);
-
-            qr = glm_dsa_latent_norm(*this, qr, model.layers[il].attn_q_a_norm, il);
-            cb(qr, "qr", il);
-
-            ggml_tensor * top_k = nullptr;
-
-            // lightning indexer
-            if (hparams.is_indexer_full(il)) {
-                // "full" layer
-                ggml_tensor * indexer_q = build_lora_mm(model.layers[il].indexer_attn_q_b, qr);
-                cb(indexer_q, "indexer_q", il);
-
-                // {n_embd_indexer_head, n_indexer_head, n_tokens}
-                indexer_q = ggml_reshape_3d(ctx0, indexer_q, n_embd_indexer_head, n_indexer_head, n_tokens);
-                indexer_q = build_rope_indexer(indexer_q, inp_pos, il);
-                cb(indexer_q, "indexer_q", il);
-
-                ggml_tensor * indexer_k = build_lora_mm(model.layers[il].indexer_attn_k, cur);
-                cb(indexer_k, "indexer_k", il);
-
-                indexer_k = build_norm(indexer_k, model.layers[il].indexer_k_norm, model.layers[il].indexer_k_norm_b, LLM_NORM, il);
-                cb(indexer_k, "indexer_k", il);
-
-                // {n_embd_indexer_head, 1, n_tokens}
-                indexer_k = ggml_reshape_3d(ctx0, indexer_k, n_embd_indexer_head, 1, n_tokens);
-                indexer_k = build_rope_indexer(indexer_k, inp_pos, il);
-                cb(indexer_k, "indexer_k", il);
-
-                // perform Hadamard transform on indexer q and k
-                indexer_q = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_q);
-                cb(indexer_q, "indexer_q", il);
-                indexer_k = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_k);
-                cb(indexer_k, "indexer_k", il);
-
-                // store indexer keys to KV cache
-                const auto * mctx_lid = inp_attn_dsa->mctx->get_lid();
-                const auto & k_idxs_lid = inp_attn_dsa->get_k_idxs_lid();
-                ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, indexer_k, k_idxs_lid, il));
-
-                // prepare indexer weights
-                ggml_tensor * indexer_weights = build_lora_mm(model.layers[il].indexer_proj, cur);
-                cb(indexer_weights, "indexer_weights", il);
-
-                // get cached indexer keys
-                indexer_k = mctx_lid->get_k(ctx0, il);
-
-                // split the batch into streams if needed
-                const auto n_stream = indexer_k->ne[3];
-                indexer_q = ggml_view_4d(ctx0, indexer_q, indexer_q->ne[0], indexer_q->ne[1], indexer_q->ne[2]/n_stream, n_stream, indexer_q->nb[1], indexer_q->nb[2], indexer_q->nb[3]/n_stream, 0);
-                indexer_weights = ggml_view_4d(ctx0, indexer_weights, indexer_weights->ne[0], indexer_weights->ne[1]/n_stream, indexer_weights->ne[2], n_stream, indexer_weights->nb[1], indexer_weights->nb[2]/n_stream, indexer_weights->nb[3]/n_stream, 0);
-
-                // pre-scale weights to avoid scaling operations on huge indexer_score tensor
-                indexer_weights = ggml_scale(ctx0, indexer_weights, 1.0f / sqrtf(float(n_embd_indexer_head * n_indexer_head)));
-                cb(indexer_weights, "indexer_weights", il);
-
-                ggml_tensor * indexer_score = ggml_lightning_indexer(ctx0, indexer_q, indexer_k, indexer_weights, inp_attn_dsa->self_attn_mask_lid.raw);
-                cb(indexer_score, "indexer_score", il);
-
-                // get indices of top k indexer scores
-                uint32_t n_top_k = indexer_score->ne[0] < n_indexer_top_k ? indexer_score->ne[0] : n_indexer_top_k;
-                top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
-                prev_top_k = top_k;
-                cb(top_k, "top_k", il);
-            } else {
-                // "shared" indexer layer - reuse top-k from a previous full layer
-                GGML_ASSERT(prev_top_k != nullptr && "shared indexer layer must follow a previous full indexer layer");
-                top_k = prev_top_k;
-                cb(top_k, "top_k", il);
-            }
-
-            ggml_tensor * q = build_lora_mm(model.layers[il].wq_b, qr);
-            cb(q, "q", il);
-
-            // split into {n_embd_head_qk_nope, n_head, n_tokens}
-            ggml_tensor * q_nope =
-                ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens, ggml_row_size(q->type, n_embd_head_k),
-                             ggml_row_size(q->type, n_embd_head_k) * n_head, 0);
-            cb(q_nope, "q_nope", il);
-
-            // and {n_embd_head_qk_rope, n_head, n_tokens}
-            ggml_tensor * q_pe = ggml_view_3d(
-                ctx0, q, n_embd_head_qk_rope, n_head, n_tokens, ggml_row_size(q->type, n_embd_head_k),
-                ggml_row_size(q->type, n_embd_head_k) * n_head, ggml_row_size(q->type, n_embd_head_qk_nope));
-            cb(q_pe, "q_pe", il);
-
-            ggml_tensor * kv_cmpr_pe = build_lora_mm(model.layers[il].wkv_a_mqa, cur);
-            cb(kv_cmpr_pe, "kv_cmpr_pe", il);
-
-            // split into {kv_lora_rank, n_tokens}
-            ggml_tensor * kv_cmpr =
-                ggml_view_2d(ctx0, kv_cmpr_pe, kv_lora_rank, n_tokens,
-                             ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope), 0);
-            cb(kv_cmpr, "kv_cmpr", il);
-
-            // and {n_embd_head_qk_rope, 1, n_tokens}
-            ggml_tensor * k_pe = ggml_view_3d(ctx0, kv_cmpr_pe, n_embd_head_qk_rope, 1, n_tokens,
-                                              ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope),
-                                              ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope),
-                                              ggml_row_size(kv_cmpr_pe->type, kv_lora_rank));
-            cb(k_pe, "k_pe", il);
-
-            q_pe = build_rope(q_pe, inp_pos, il);
-            cb(q_pe, "q_pe", il);
-
-            k_pe = build_rope(k_pe, inp_pos, il);
-            cb(k_pe, "k_pe", il);
-
-            kv_cmpr = glm_dsa_latent_norm(*this, kv_cmpr, model.layers[il].attn_kv_a_norm, il);
-            cb(kv_cmpr, "kv_cmpr", il);
-
-            // MLA attention
-            {
-                // {n_embd_head_qk_nope, n_tokens, n_head}
-                q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
-                cb(q_nope, "q_nope_perm", il);
-
-                // {n_embd_head_qk_nope, kv_lora_rank, n_head} x {n_embd_head_qk_nope, n_tokens, n_head}
-                ggml_tensor * q_nope_absorbed = build_lora_mm(model.layers[il].wk_b, q_nope);
-                cb(q_nope_absorbed, "q_nope_absorbed", il);
-
-                // {kv_lora_rank, n_head, n_tokens}
-                q_nope_absorbed = ggml_permute(ctx0, q_nope_absorbed, 0, 2, 1, 3);
-                cb(q_nope_absorbed, "q_nope_absorbed_perm", il);
-
-                // {n_embd_head_qk_rope + kv_lora_rank, n_head, n_tokens}
-                // note: rope must go first for in-place context shifting in build_rope_shift()
-                ggml_tensor * Qcur = ggml_concat(ctx0, q_nope_absorbed, q_pe, 0);
-                cb(Qcur, "Qcur", il);
-
-                kv_cmpr = ggml_reshape_3d(ctx0, kv_cmpr, kv_lora_rank, 1, n_tokens);
-                cb(kv_cmpr, "kv_cmpr_reshape", il);
-
-                // {n_embd_head_qk_rope + kv_lora_rank, 1, n_tokens}
-                ggml_tensor * Kcur = ggml_concat(ctx0, kv_cmpr, k_pe, 0);
-                cb(Kcur, "Kcur", il);
-
-                // {kv_lora_rank, 1, n_tokens}
-                ggml_tensor * Vcur = kv_cmpr;
-                cb(Vcur, "Vcur", il);
-
-                // note: MLA with the absorption optimization converts into MQA (ie: GQA with 1 group)
-                cur = build_attn(inp_attn_dsa,
-                        model.layers[il].wo, NULL,
-                        Qcur, Kcur, Vcur, nullptr, nullptr, model.layers[il].wv_b, top_k, kq_scale, il);
-            }
-        }
+        cur = build_attention(cur, inp_pos, inp_attn_dsa, nullptr, prev_top_k, il);
         // when unmasked nextn embeddings are requested, t_h_nextn must keep all rows,
         // so the early output masking has to be skipped (it is applied after the final norm instead)
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
@@ -497,17 +539,9 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
-// LLM_GRAPH_TYPE_DECODER_MTP draft head for GLM-5.2 (GLM_DSA).
-// Semantics mirror the deepseek-family NextN/MTP layer:
-//   enorm(embed) + hnorm(prev_hidden) -> concat(e, h) -> eh_proj ->
-//   full glm_dsa decoder block (dense MLA attention + sigmoid-gated MoE FFN
-//   with shared expert, exactly as the trunk deepseek2 graph builds it) ->
-//   shared_head_norm (fallback output_norm) -> shared LM head.
-// The DSA indexer is not used here: dense attention over the MTP KV. The trunk graph does use it, and the
-// reference MTP layer (vLLM, index_share_for_mtp_iteration) has its own indexer. Drafts are verified by
-// the trunk, so this costs acceptance / long-context reads, not output (docs/research/graph-reference-review.md).
+// NextN applies a full DSA decoder block to eh_proj([enorm(e), hnorm(h)]).
 llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
-    : llm_graph_context(params) {
+    : graph_base(params) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "GLM_DSA MTP requires n_layer_nextn > 0");
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "GLM_DSA MTP currently only supports a single MTP block");
     GGML_ASSERT(hparams.is_mla() && "GLM_DSA MTP requires MLA");
@@ -522,22 +556,6 @@ llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
     GGML_ASSERT(layer.nextn.enorm   && "MTP block missing nextn.enorm");
     GGML_ASSERT(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
     GGML_ASSERT(layer.ffn_gate_inp  && "MTP block missing ffn_gate_inp");
-
-    // note: these are the actual head sizes you get when treating as MHA or after "decompression" using wv_b for MLA
-    const int64_t n_embd_head_k = hparams.n_embd_head_k_mla();
-
-    const int64_t n_embd_head_qk_rope = hparams.n_rot();
-    const int64_t n_embd_head_qk_nope = n_embd_head_k - n_embd_head_qk_rope;
-
-    const uint32_t kv_lora_rank = hparams.n_lora_kv;
-
-    // We have to pre-scale kq_scale and attn_factor to make the YaRN RoPE work correctly.
-    // See the deepseek2 trunk graph for the detailed explanation - this must match it EXACTLY.
-    GGML_ASSERT(ext_factor >= 0.0f);
-    const float attn_factor_org = attn_factor * (1.0f + 0.1f * logf(1.0f / freq_scale));
-
-    const float mscale   = attn_factor_org * (1.0f + 0.1f * hparams.rope_yarn_log_mul * logf(1.0f / freq_scale));
-    const float kq_scale = 1.0f * mscale * mscale / sqrtf(float(n_embd_head_k));
 
     // TODO: extract in a common llm_graph_context::build_inp_embd_h()
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
@@ -568,12 +586,16 @@ llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    // MLA with the absorption optimization uses a K-only cache (V is a view of K)
-    auto * inp_attn = build_attn_inp_k();
+    auto * inp_dsa   = layer.indexer_attn_k ? build_attn_inp_k_dsa() : nullptr;
+    auto * inp_dense = inp_dsa ? nullptr : build_attn_inp_k();
 
     ggml_tensor * h_norm = build_norm(h_embd, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     cb(h_norm, "mtp_hnorm", il);
 
+    // DeepSeekMultiTokenPredictorLayer.forward zeros the token embedding at position zero.
+    ggml_tensor * pos_scale = ggml_abs(ctx0, ggml_cast(ctx0, inp_pos, GGML_TYPE_F32));
+    pos_scale = ggml_step(ctx0, pos_scale);
+    tok_embd = ggml_mul(ctx0, tok_embd, ggml_reshape_2d(ctx0, pos_scale, 1, n_tokens));
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
     cb(e_norm, "mtp_enorm", il);
 
@@ -586,90 +608,10 @@ llama_model_glm_dsa::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * inpSA = cur;
 
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
-    cb(cur, "mtp_attn_norm", il);
-
-    // self-attention: dense MLA, same construction as the deepseek2 trunk graph
-    {
-        ggml_tensor * q = build_lora_mm(layer.wq_a, cur);
-        cb(q, "mtp_q", il);
-
-        q = glm_dsa_latent_norm(*this, q, layer.attn_q_a_norm, il);
-        cb(q, "mtp_q", il);
-
-        q = build_lora_mm(layer.wq_b, q);
-        cb(q, "mtp_q", il);
-
-        // split into {n_embd_head_qk_nope, n_head, n_tokens}
-        ggml_tensor * q_nope =
-            ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens, ggml_row_size(q->type, n_embd_head_k),
-                         ggml_row_size(q->type, n_embd_head_k) * n_head, 0);
-        cb(q_nope, "mtp_q_nope", il);
-
-        // and {n_embd_head_qk_rope, n_head, n_tokens}
-        ggml_tensor * q_pe = ggml_view_3d(
-            ctx0, q, n_embd_head_qk_rope, n_head, n_tokens, ggml_row_size(q->type, n_embd_head_k),
-            ggml_row_size(q->type, n_embd_head_k) * n_head, ggml_row_size(q->type, n_embd_head_qk_nope));
-        cb(q_pe, "mtp_q_pe", il);
-
-        ggml_tensor * kv_cmpr_pe = build_lora_mm(layer.wkv_a_mqa, cur);
-        cb(kv_cmpr_pe, "mtp_kv_cmpr_pe", il);
-
-        // split into {kv_lora_rank, n_tokens}
-        ggml_tensor * kv_cmpr =
-            ggml_view_2d(ctx0, kv_cmpr_pe, kv_lora_rank, n_tokens,
-                         ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope), 0);
-        cb(kv_cmpr, "mtp_kv_cmpr", il);
-
-        // and {n_embd_head_qk_rope, 1, n_tokens}
-        ggml_tensor * k_pe = ggml_view_3d(ctx0, kv_cmpr_pe, n_embd_head_qk_rope, 1, n_tokens,
-                                          ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope),
-                                          ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope),
-                                          ggml_row_size(kv_cmpr_pe->type, kv_lora_rank));
-        cb(k_pe, "mtp_k_pe", il);
-
-        q_pe = build_rope(q_pe, inp_pos, il);
-        cb(q_pe, "mtp_q_pe", il);
-
-        k_pe = build_rope(k_pe, inp_pos, il);
-        cb(k_pe, "mtp_k_pe", il);
-
-        kv_cmpr = glm_dsa_latent_norm(*this, kv_cmpr, layer.attn_kv_a_norm, il);
-        cb(kv_cmpr, "mtp_kv_cmpr", il);
-
-        // {n_embd_head_qk_nope, n_tokens, n_head}
-        q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
-        cb(q_nope, "mtp_q_nope_perm", il);
-
-        // {n_embd_head_qk_nope, kv_lora_rank, n_head} x {n_embd_head_qk_nope, n_tokens, n_head}
-        ggml_tensor * q_nope_absorbed = build_lora_mm(layer.wk_b, q_nope);
-        cb(q_nope_absorbed, "mtp_q_nope_absorbed", il);
-
-        // {kv_lora_rank, n_head, n_tokens}
-        q_nope_absorbed = ggml_permute(ctx0, q_nope_absorbed, 0, 2, 1, 3);
-        cb(q_nope_absorbed, "mtp_q_nope_absorbed_perm", il);
-
-        // {n_embd_head_qk_rope + kv_lora_rank, n_head, n_tokens}
-        // note: rope must go first for in-place context shifting in build_rope_shift()
-        ggml_tensor * Qcur = ggml_concat(ctx0, q_nope_absorbed, q_pe, 0);
-        cb(Qcur, "mtp_Qcur", il);
-
-        kv_cmpr = ggml_reshape_3d(ctx0, kv_cmpr, kv_lora_rank, 1, n_tokens);
-        cb(kv_cmpr, "mtp_kv_cmpr_reshape", il);
-
-        // {n_embd_head_qk_rope + kv_lora_rank, 1, n_tokens}
-        ggml_tensor * Kcur = ggml_concat(ctx0, kv_cmpr, k_pe, 0);
-        cb(Kcur, "mtp_Kcur", il);
-
-        // {kv_lora_rank, 1, n_tokens}
-        ggml_tensor * Vcur = kv_cmpr;
-        cb(Vcur, "mtp_Vcur", il);
-
-        // note: MLA with the absorption optimization converts into MQA (ie: GQA with 1 group)
-        cur = build_attn(inp_attn,
-                layer.wo, NULL,
-                Qcur, Kcur, Vcur, nullptr, nullptr, layer.wv_b, kq_scale, il);
-        cb(cur, "mtp_attn_out", il);
-    }
+    cb(cur, "attn_norm", il);
+    ggml_tensor * top_k = nullptr;
+    cur = build_attention(cur, inp_pos, inp_dsa, inp_dense, top_k, il);
+    cb(cur, "mtp_attn_out", il);
 
     ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
     cb(ffn_inp, "mtp_ffn_inp", il);

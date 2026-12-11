@@ -838,7 +838,21 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
 
     mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
 
-    mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
+    if (self_attn_mask_lid.raw->buffer) {
+        mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
+    }
+
+    if (mtp_top_k) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(mtp_top_k->buffer));
+        auto * dst = static_cast<int32_t *>(mtp_top_k->data);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const auto & row = cparams.mtp_reuse_indices->at(ubatch->seq_id[i][0]);
+            GGML_ASSERT(!row.empty() && row.size() <= (size_t) mtp_top_k->ne[0]);
+            std::copy(row.begin(), row.end(), dst);
+            std::fill(dst + row.size(), dst + mtp_top_k->ne[0], -1);
+            dst += mtp_top_k->ne[0];
+        }
+    }
 }
 
 bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
@@ -1619,6 +1633,7 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
 }
 
 void llm_graph_result::reset() {
+    t_mtp_top_k   = nullptr;
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
@@ -1668,6 +1683,9 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
+    if (t_mtp_top_k) {
+        ggml_set_output(t_mtp_top_k);
+    }
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
     }
@@ -3756,7 +3774,11 @@ ggml_tensor * llm_graph_context::build_attn(
         kq_mask = inp->self_attn_mask_lid.raw;
     }
 
-    ggml_tensor * kq_mask_top_k = build_top_k_mask(kq_mask, top_k, il);
+    // A reused MTP selection is padded with -1. TOP_K_MASK skips these entries.
+    ggml_tensor * kq_mask_top_k = inp->mtp_top_k
+        ? build_fused_top_k_mask(kq_mask, top_k, il)
+        : build_top_k_mask(kq_mask, top_k, il);
+    cb(kq_mask_top_k, "kq_mask_top_k", il);
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);

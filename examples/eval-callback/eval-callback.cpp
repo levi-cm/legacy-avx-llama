@@ -4,9 +4,53 @@
 #include "log.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <clocale>
+#include <cstdlib>
 #include <string>
 #include <vector>
+
+static bool run_mtp(llama_context * ctx, const common_params & params, const llama_tokens & tokens) {
+    const auto * model = llama_get_model(ctx);
+    if (llama_model_n_layer_nextn(model) != 1 || tokens.size() < 6) {
+        LOG_ERR("LLAMA_DEBUG_MTP requires one MTP layer and at least six prompt tokens\n");
+        return false;
+    }
+
+    auto cparams = common_context_params_to_llama(params);
+    cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    llama_context_ptr draft(llama_init_from_model(const_cast<llama_model *>(model), cparams));
+    if (!draft) {
+        return false;
+    }
+    llama_set_embeddings_nextn(draft.get(), true, false);
+
+    const float * target_h = llama_get_embeddings_nextn(ctx);
+    const size_t width = llama_model_n_embd_out(model);
+    const std::vector<float> zero(width, 0.0f);
+    std::vector<float> recycled(width);
+    common_batch batch(draft.get());
+    const auto decode = [&](size_t begin, size_t end, int step) {
+        if (step > 0) {
+            const float * previous = llama_get_embeddings_nextn_ith(draft.get(), -1);
+            std::copy_n(previous, width, recycled.begin());
+        }
+        batch.clear();
+        for (size_t pos = begin; pos < end; ++pos) {
+            const auto idx = batch.add(tokens[pos], static_cast<llama_pos>(pos), 0, true);
+            const float * h = step > 0 ? recycled.data() : pos == 0 ? zero.data() : target_h + (pos - 1) * width;
+            batch.set_embd_state(idx, { h, 1, width });
+        }
+        llama_set_mtp_draft_step(draft.get(), step);
+        return llama_process(draft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+    };
+
+    // Cover a selection shorter than k, a regular prefill, a saturated selection,
+    // and a fresh selection that can read keys written during both continuations.
+    const size_t n = tokens.size();
+    return decode(0, 1, 0) && decode(1, 2, 1) && decode(2, n - 3, -1) &&
+           decode(n - 3, n - 2, 0) && decode(n - 2, n - 1, 1) && decode(n - 1, n, 0);
+}
 
 static bool run(llama_context * ctx, const common_params & params) {
     const llama_model * model = llama_get_model(ctx);
@@ -26,13 +70,16 @@ static bool run(llama_context * ctx, const common_params & params) {
         LOG_INF("  %d\n", tokens[i]);
     }
 
+    if (params.load_mtp) {
+        llama_set_embeddings_nextn(ctx, true, false);
+    }
     common_batch batch = common_batch_get_one(ctx, tokens);
     if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
         LOG_ERR("%s : failed to eval\n", __func__);
         return false;
     }
 
-    return true;
+    return !params.load_mtp || run_mtp(ctx, params, tokens);
 }
 
 int main(int argc, char ** argv) {
@@ -56,6 +103,7 @@ int main(int argc, char ** argv) {
     params.cb_eval = common_debug_cb_eval;
     params.cb_eval_user_data = &cb_data;
     params.warmup = false;
+    params.load_mtp = std::getenv("LLAMA_DEBUG_MTP") != nullptr;
 
     // init
     auto llama_init = common_init_from_params(params);

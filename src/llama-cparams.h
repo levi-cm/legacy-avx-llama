@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <map>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -21,6 +22,8 @@ struct llama_cparams {
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+    bool mtp_capture_indices = false;
+    const std::map<llama_seq_id, std::vector<int32_t>> * mtp_reuse_indices = nullptr;
 
     float rope_freq_base;
     float rope_freq_scale;
