@@ -126,12 +126,16 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | merged #33 |
 | 036 | multi-stream-serving | B | (008, 013) | merged #30 |
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
-| 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | open |
+| 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | merged #36 |
 | 039 | long-prefill | M3 | — Opus lane | merged #34 |
 | 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | open |
 | 041 | fa-decode-kv-split | M3 | (026) | open |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
 | 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
+| 045 | iq4-q4_0-pp-gemm | M3 | (035) | open |
+| 046 | fa-prefill-residual | invest. | (039) | open |
+| 048 | indexer-prefill-gemm | M3 | (016, 039) | open |
+| 049 | prefix-cache | B | (039) | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
