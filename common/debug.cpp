@@ -4,6 +4,8 @@
 #include "log.h"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <regex>
 #include <string>
 #include <vector>
@@ -12,10 +14,32 @@ struct common_debug_cb_user_data::impl {
     std::vector<uint8_t>    data;
     std::vector<std::regex> tensor_filters;
     bool                    abort_on_nan{false};
+    // LLAMA_DEBUG_DUMP_DIR=<dir>: also write every printed (non-quantized) tensor in full as raw little-endian f32
+    // (i0 fastest) to <dir>/<seq>.f32 and one line "<seq> <name> <op> <ne0> <ne1> <ne2> <ne3>" to <dir>/index.txt,
+    // so two builds can be compared node by node (task 050). Unset = no-op.
+    std::string             dump_dir;
+    FILE *                  dump_index{nullptr};
+    int                     dump_seq{0};
 };
 
-common_debug_cb_user_data::common_debug_cb_user_data() : pimpl(std::make_unique<impl>()) {}
-common_debug_cb_user_data::~common_debug_cb_user_data() = default;
+static void common_debug_dump_init(common_debug_cb_user_data::impl & d) {
+    if (const char * dir = getenv("LLAMA_DEBUG_DUMP_DIR"); dir != nullptr && dir[0] != '\0') {
+        d.dump_dir   = dir;
+        d.dump_index = fopen((d.dump_dir + "/index.txt").c_str(), "w");
+        if (d.dump_index == nullptr) {
+            throw std::runtime_error("LLAMA_DEBUG_DUMP_DIR: cannot write " + d.dump_dir + "/index.txt");
+        }
+    }
+}
+
+common_debug_cb_user_data::common_debug_cb_user_data() : pimpl(std::make_unique<impl>()) {
+    common_debug_dump_init(*pimpl);
+}
+common_debug_cb_user_data::~common_debug_cb_user_data() {
+    if (pimpl && pimpl->dump_index) {
+        fclose(pimpl->dump_index);
+    }
+}
 
 common_debug_cb_user_data::common_debug_cb_user_data(common_params & params, const std::vector<std::string> & filter_patterns, bool abort_on_nan)
     : pimpl(std::make_unique<impl>())
@@ -29,6 +53,7 @@ common_debug_cb_user_data::common_debug_cb_user_data(common_params & params, con
         }
     }
     pimpl->abort_on_nan = abort_on_nan;
+    common_debug_dump_init(*pimpl);
 
     params.cb_eval           = common_debug_cb_eval;
     params.cb_eval_user_data = this;
@@ -130,6 +155,31 @@ static void common_debug_print_tensor(uint8_t * data, ggml_type type, const int6
     }
 }
 
+static void common_debug_dump_tensor(common_debug_cb_user_data::impl & d, const ggml_tensor * t, const uint8_t * data) {
+    const int seq = d.dump_seq++;
+    char path[64];
+    snprintf(path, sizeof(path), "/%06d.f32", seq);
+    FILE * f = fopen((d.dump_dir + path).c_str(), "wb");
+    if (f == nullptr) {
+        return;
+    }
+    std::vector<float> row(t->ne[0]);
+    for (int64_t i3 = 0; i3 < t->ne[3]; i3++) {
+        for (int64_t i2 = 0; i2 < t->ne[2]; i2++) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < t->ne[0]; i0++) {
+                    row[i0] = common_ggml_get_float_value(data, t->type, t->nb, i0, i1, i2, i3);
+                }
+                fwrite(row.data(), sizeof(float), row.size(), f);
+            }
+        }
+    }
+    fclose(f);
+    fprintf(d.dump_index, "%06d %s %s %lld %lld %lld %lld\n", seq, t->name, ggml_op_desc(t),
+            (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
+    fflush(d.dump_index);
+}
+
 /**
  * GGML operations callback during the graph execution.
  *
@@ -184,6 +234,9 @@ bool common_debug_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     if (!ggml_is_quantized(t->type) && matches_filter) {
         uint8_t * data = is_host ? (uint8_t *) t->data : pimpl->data.data();
         common_debug_print_tensor(data, t->type, t->ne, t->nb, 3, pimpl->abort_on_nan);
+        if (pimpl->dump_index != nullptr) {
+            common_debug_dump_tensor(*pimpl, t, data);
+        }
     }
 
     return true;

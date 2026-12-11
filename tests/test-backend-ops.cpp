@@ -13478,10 +13478,61 @@ static const ggml_type other_types[] = {
 #pragma optimize("", off)
 #endif
 
+// Stable selector for the small, branch-oriented cases in scripts/tbo.sh. Keep these in the normal
+// eval suite too: --native-full and the full repack oracle must remain supersets of the gate.
+template <typename T>
+struct test_snb_gate : public T {
+    using T::T;
+    std::string vars() override { return T::vars() + ",snb_gate=1"; }
+};
+
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    // Task 061: compact SNB repack oracle. Unlike the upstream model-shaped cases, these deliberately
+    // cover every column dispatch at small M/K. The dedicated test-*repack and test-mxfp4-moe-glu
+    // binaries in the gate also check the layout, scalar reference, and fused GLU paths directly.
+    for (ggml_type type : {GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL,
+                           GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        const int64_t block = ggml_blck_size(type);
+        const int64_t k = 3 * block;  // odd K-block count (including the MXFP4 odd-block tail)
+        // 1..4 GEMV specializations, 5..16 small batches, 17/19 odd PP tails, and 64-column PP.
+        // MXFP4 also dispatches GEMM for even chunks of 2/4/6/8 columns; 9/11/13/15 exercise
+        // every final chunk of an 8-column tile, while the other formats use 4-column chunks.
+        // 21/23: the Q4_0/IQ4 PP GEMM (task 045, n > 16) with 4- and 6-column final tiles.
+        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 19, 21, 23, 64}) {
+            test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 20, n, k, {1, 1}, {1, 1}));
+        }
+        // Single block, batched src1 (flattened columns for CPU_REPACK), and >64 KiB row tiling
+        // even when two device threads divide the rows. M=21 exercises Q8_0's partial R4 group
+        // and the other formats' plain-buffer fallback (their repacks require M % 4 == 0).
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 4, 1, block, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 20, 3, k, {1, 1}, {2, 2}));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 276, 9, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 21, 1, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat>(type, GGML_TYPE_F32, 21, 17, k, {1, 1}, {1, 1}));
+
+        if (type == GGML_TYPE_Q8_0) {
+            // CPU_SNB_Q8_0 is dense only; Q8_0 experts are covered by the plain MoE groups.
+            continue;
+        }
+        // n_used == n_mats: each expert gets exactly n columns, so coverage does not depend
+        // on random routing. Exercise both activation layouts and the same chunk boundaries.
+        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 19, 21, 23, 64}) {
+            test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 2, 2, n % 2 == 0, 20, n, k));
+        }
+        // Unused experts, negative/strided IDs, and repeated IDs exceeding n_tokens per expert:
+        // the latter guard the row-map capacity regression (3da0ce3).
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 4, 2, true, 20, 1, k));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 4, 2, false, 20, 1, k));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 4, 2, true, 20, 9, k, 0, true, true));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id_skip_all>(type, GGML_TYPE_F32, 4, 2, false, 20, 9, k, 0, false, true));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id_dup>(type, GGML_TYPE_F32, 4, 4, true, 20, 9, k));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id_dup>(type, GGML_TYPE_F32, 4, 4, false, 20, 17, k, 0, true));
+        test_cases.emplace_back(new test_snb_gate<test_mul_mat_id>(type, GGML_TYPE_F32, 4, 2, false, 21, 17, k));
+    }
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
@@ -14218,6 +14269,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 16, 3 }, { 3, 3, 16, 33 }, GGML_TYPE_F16, 2, 3, 4, 2, 2, 1));
     test_cases.emplace_back(new test_conv_2d({ 13, 11, 16, 3 }, { 1, 1, 16, 33 }, GGML_TYPE_F16, 1, 1, 0, 0, 1, 1));
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 8, 2 }, { 3, 3, 8, 17 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, false, 1));
+    // short output rows: 32 output pixels span more than 4 rows
+    for (int64_t W : { 2, 3, 5, 7, 9, 10, 11, 12, 20 }) {
+        test_cases.emplace_back(new test_conv_2d({ W, 8, 3, 2 }, { 3, 3, 3, 32 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, false));
+        test_cases.emplace_back(new test_conv_2d({ W, 8, 3, 2 }, { 3, 3, 3, 32 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, true));
+    }
 
     // Small versions of diffusion model convolutions (UNet and VAE blocks):
     // channel counts that are multiples of 16, odd spatial sizes and output

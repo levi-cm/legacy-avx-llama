@@ -49,6 +49,36 @@ constants (defaults come from `target.json` and from the profile's own NUMA node
 of a tiny dev model is explicitly flagged as a format check: the byte columns are only a
 calibration when the profile came from the model the config describes.
 
+### Expert prefetch after top-k: `expert_prefetch.py` (task 051)
+
+```
+python tools/costmodel/expert_prefetch.py                  # DSV4.1 d26 + GLM-5.3 q4k, hier barrier
+python tools/costmodel/expert_prefetch.py --barrier flat   # sensitivity
+python tools/costmodel/expert_prefetch.py --selftest
+```
+
+This script gives the TG ceiling for prefetching each node's expert row-shards (task 032 layout) once
+the router's top-k is known. Per layer it adds two things: the DRAM-idle barrier gap between `ARGSORT`
+and the expert `MUL_MAT_ID`, fully filled, and every slice's cold start, fully hidden. It then divides
+by the token time of `costmodel.py`'s recommended configuration. Result and derivation:
+`docs/research/expert-prefetch-model.md` (≤ 0.5 % with the default hierarchical barrier).
+
+## Current M1 execution audit (task 064)
+
+`python tools/costmodel.py --m1-budget` prints the 4K/32K/128K, 32/64-thread
+TG and 128K PP (512/2048 ubatch) execution budgets for DSV4.1 d26 and GLM-5.3
+q4k. See [perf-budget-m1.md](../../docs/research/perf-budget-m1.md) for the
+code anchors and assumptions. Unlike the historical checkpoint-shape v2
+scenarios, it uses runtime Q8 KV, actual R4 rates, per-component competing
+compute/DRAM/QPI ceilings, non-NUMA R4 fallback, 32-head indexer compute,
+FA repeated-row bounds and the old (default) PP attention path. The default
+projection is conditional on #42, with pre-42 alternatives also emitted.
+`m1_tg` and `m1_pp` expose explicit placement and throughput sensitivities;
+`--selftest` checks these independently. The #45 four-column margins also drive
+`--spec` and `--streams` per-op compute/DRAM roofs (rather than one aggregate
+compute ceiling); use `--kv q8_0` for the stream grid. The speculative CLI uses
+rows x1 and Q8 runtime KV, conditional on all-local placement. No target timing is implied.
+
 ## What it reports
 
 1. **Per-component table** per generated token: logical params, GFLOPs, bytes. Components:
@@ -161,6 +191,7 @@ fallback; GLM-5.3 `positions = min(2048, ctx)` / `ctx`.
 | `naive` | `Bt/4` issued, `1/4` local, `3/4` remote | `max(local/120 GB/s, per-source remote/12.5 GB/s)` | 2 / layer |
 | `repl_dense` (#18) | dense + KV `/4` local, experts x1 interleaved (`3/4` remote) | `max(node DRAM, per-source remote/12.5 GB/s)`; no-overlap bound in the detail | 2 / layer |
 | `expert_rows` (task 032) | `Bt/4`, all local (dense replicated, experts x1 row-sharded by node) | `(Bt/4) / 30 GB/s` + QPI (per-node share of the SwiGLU exchange) + barrier | 2 / layer |
+| `dense_x1` (task 040 baseline) | `Bt/4` (experts row-sharded local, dense x1 repacked on interleaved pages, 3/4 of the dense bytes remote) | max(local DRAM, remote per source) like `repl_dense` with dense and experts swapped; no-overlap bound in the detail line | 2 / layer |
 
 * `E[max]` is the **exact** expectation of the largest bin when `top-k` distinct experts are drawn
   uniformly into 4 nodes from a balanced placement (DSV4.1 `k=6` -> 2.807, GLM-5.3 `k=8` -> 3.512).
