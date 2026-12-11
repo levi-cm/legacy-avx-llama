@@ -502,6 +502,7 @@ public:
 
     ggml_tensor * self_k_idxs_mla = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_lid = nullptr; // I64 [n_batch]
+    ggml_tensor * mtp_top_k       = nullptr; // I32 [k, n_tokens_per_stream, 1, n_stream]
 
     llm_attn_mask self_attn_mask_mla;
     llm_attn_mask self_attn_mask_lid;
@@ -988,6 +989,8 @@ struct llm_graph_params {
         }
 
         return
+            cparams.mtp_capture_indices     == other.cparams.mtp_capture_indices &&
+            cparams.mtp_reuse_indices       == other.cparams.mtp_reuse_indices &&
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
@@ -1057,6 +1060,7 @@ public:
     void set_params(const llm_graph_params & params);
 
     // important graph nodes
+    ggml_tensor * t_mtp_top_k   = nullptr; // selection to save for the current MTP round
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;

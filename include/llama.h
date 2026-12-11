@@ -1196,6 +1196,11 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // GLM MTP IndexShare. Pass 0 before the first decode of a draft round (one token per
+    // sequence), a positive step before each continuation for a subset of those sequences,
+    // and -1 before changing the cache or processing verified tokens. Ignored by other models.
+    LLAMA_API void llama_set_mtp_draft_step(struct llama_context * ctx, int32_t step);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

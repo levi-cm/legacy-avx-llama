@@ -1604,11 +1604,20 @@ struct llama_model_glm_dsa : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     bool lid_k_hdmd() const override { return true; }
 
-    struct graph : public llm_graph_context {
+    struct graph_base : public llm_graph_context {
+        using llm_graph_context::llm_graph_context;
+        ggml_tensor * build_indexer(const llama_layer & layer, ggml_tensor * cur, ggml_tensor * qr,
+                ggml_tensor * inp_pos, llm_graph_input_attn_k_dsa * inp_attn_dsa, int il);
+        ggml_tensor * build_attention(ggml_tensor * cur, ggml_tensor * inp_pos,
+                llm_graph_input_attn_k_dsa * inp_attn_dsa, llm_graph_input_attn_k * inp_dense,
+                ggml_tensor * & prev_top_k, int il);
+    };
+
+    struct graph : public graph_base {
         graph(const llm_graph_params & params);
     };
 
-    struct graph_mtp : public llm_graph_context {
+    struct graph_mtp : public graph_base {
         graph_mtp(const llm_graph_params & params);
     };
 

@@ -354,6 +354,7 @@ struct llama_hparams {
     uint32_t indexer_n_head    = 0;
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k     = 0;
+    bool     index_share_for_mtp_iteration = false;
     uint32_t indexer_kpool     = 0; // k-pool size
     bool     indexer_kpool_select_tail = true;
     // head-size slots per cached indexer row, the last one holds the pooled key

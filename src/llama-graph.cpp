@@ -838,7 +838,21 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
 
     mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
 
-    mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
+    if (self_attn_mask_lid.raw->buffer) {
+        mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
+    }
+
+    if (mtp_top_k) {
+        auto * dst = static_cast<int32_t *>(mtp_top_k->data);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const auto & row = cparams.mtp_reuse_indices->at(ubatch->seq_id[i][0]);
+            GGML_ASSERT(!row.empty() && row.size() <= (size_t) mtp_top_k->ne[0]);
+            // Repeating a visible index also works with the unfused SET_ROWS mask.
+            std::copy(row.begin(), row.end(), dst);
+            std::fill(dst + row.size(), dst + mtp_top_k->ne[0], row.front());
+            dst += mtp_top_k->ne[0];
+        }
+    }
 }
 
 bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
@@ -1619,6 +1633,7 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
 }
 
 void llm_graph_result::reset() {
+    t_mtp_top_k   = nullptr;
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
@@ -1668,6 +1683,9 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
+    if (t_mtp_top_k) {
+        ggml_set_output(t_mtp_top_k);
+    }
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
     }

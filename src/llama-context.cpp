@@ -8,6 +8,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache-dsa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1752,6 +1753,17 @@ bool llama_context::supports_state_row() const {
     return false;
 }
 
+void llama_context::set_mtp_draft_step(int32_t step) {
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !model.hparams.index_share_for_mtp_iteration) {
+        return;
+    }
+    if (step <= 0) {
+        mtp_indices.clear();
+    }
+    cparams.mtp_capture_indices = step == 0;
+    cparams.mtp_reuse_indices = step > 0 && !mtp_indices.empty() ? &mtp_indices : nullptr;
+}
+
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
@@ -2509,6 +2521,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+
+        if (auto * top_k = res->t_mtp_top_k) {
+            // TOP_K includes masked cells when a sequence has fewer than k tokens. Drop
+            // them now, before the next draft can write a new key into one of those cells.
+            const auto * kv = static_cast<llama_kv_cache_dsa *>(memory.get())->get_mla();
+            ggml_backend_sched_synchronize(sched.get());
+            for (uint32_t t = 0; t < ubatch.n_tokens; ++t) {
+                const auto seq = ubatch.seq_id[t][0];
+                const auto & cells = kv->get_cells(seq);
+                auto & row = mtp_indices[seq];
+                row.resize(top_k->ne[0]);
+                ggml_backend_tensor_get(top_k, row.data(), t * top_k->nb[1], row.size() * sizeof(row[0]));
+                row.erase(std::remove_if(row.begin(), row.end(), [&](int32_t cell) {
+                    return !cells.seq_has(cell, seq) || cells.pos_get(cell) > ubatch.pos[t];
+                }), row.end());
+            }
+        }
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
@@ -4929,6 +4958,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_mtp_draft_step(llama_context * ctx, int32_t step) {
+    ctx->set_mtp_draft_step(step);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
