@@ -23,7 +23,8 @@ selections (router / indexer top-k, Engram rows) stay exact there.
   dsv41: no_hc_lag, sinkhorn_once, sinkhorn_rows_first, no_route_scale, no_bias_select, engram_hash_off_by_one, attn_no_sink,
          attn_neox_rope, attn_no_topk, comp_rope_base, comp_no_softmax, no_clamp,
          idx_no_relu, idx_neox_rope, idx_no_weight_scale
-  glm  : idx_no_relu, idx_neox_rope, idx_no_weight_scale, idx_ln_eps0 (compares with eps 0 instead of 1e-6), no_route_scale, attn_neox_rope, attn_no_topk
+  glm  : idx_no_relu, idx_neox_rope, idx_no_weight_scale, idx_ln_eps0 (compares with eps 0 instead of 1e-6), no_route_scale, attn_neox_rope, attn_no_topk,
+         latent_eps_1e5 (MLA q/kv latent RMSNorm with rms_norm_eps 1e-5, as vLLM, instead of the publisher's 1e-6)
 
 References (code read for this check, no weights):
   DSV4.1: huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, kernel.py, engram.py
@@ -813,12 +814,18 @@ def check_glm(g, dump, rep, mut):
     n_layer = kv[f'{A}.block_count']
     E = kv[f'{A}.embedding_length']
     eps = kv[f'{A}.attention.layer_norm_rms_epsilon']
+    # MLA latent norms (q_a_layernorm, kv_a_layernorm): transformers GlmMoeDsaAttention builds them without
+    # config.rms_norm_eps -> GlmMoeDsaRMSNorm default 1e-6 (L49, L416, L424); a GGUF may carry its own value
+    lat_eps = kv.get(f'{A}.attention.latent_norm_rms_epsilon', 1e-6)
+    if mut == 'latent_eps_1e5':
+        lat_eps = eps   # vLLM deepseek_v2.py: RMSNorm(q_lora_rank / kv_lora_rank, eps=config.rms_norm_eps)
     n_used = kv[f'{A}.expert_used_count']
     w_scale = kv[f'{A}.expert_weights_scale']
     n_dense = kv.get(f'{A}.leading_dense_block_count', 0)
     types = kv.get(f'{A}.attention.indexer.types', [1] * n_layer)
     idx_k = kv[f'{A}.attention.indexer.top_k']
-    print(f'glm: n_layer {n_layer}, n_embd {E}, top-{n_used} x {w_scale}, dense lead {n_dense}, indexer types {types}')
+    print(f'glm: n_layer {n_layer}, n_embd {E}, top-{n_used} x {w_scale}, dense lead {n_dense}, indexer types {types}, '
+          f'norm eps {eps:g}, latent norm eps {lat_eps:g}')
     toks = recover_tokens(g, dump, 'token_embd.weight', E)
     nt = len(toks)
     print(f'glm: {nt} prompt tokens recovered from the dump')
@@ -829,6 +836,7 @@ def check_glm(g, dump, rep, mut):
     prev_topk = None
     for il in range(n_layer):
         print(f'-- layer {il} ({"full" if types[il] else "shared"} indexer, {"dense" if il < n_dense else "MoE"})')
+        check_glm_latent_norms(g, dump, rep, il, lat_eps)
         if types[il]:
             check_glm_indexer_k(g, dump, rep, mut, il, E, nt)
             n_ih = kv[f'{A}.attention.indexer.head_count']
@@ -847,7 +855,7 @@ def check_glm(g, dump, rep, mut):
                                 g.f32(f'blk.{il}.indexer.attn_q_b.weight')[1], g.f32(f'blk.{il}.indexer.proj.weight')[1],
                                 keys, n_ih, dh, lambda q, t: rp(q, 0, n_rot, t, base), lambda t, j: j <= t)
             check_topk(dump, rep, f'indexer_score-{il}', glm_topk_name(dump, types, il), idx_k, f'L{il} indexer top-k')
-        check_glm_attention(g, dump, rep, mut, il, E, eps, nt, types)
+        check_glm_attention(g, dump, rep, mut, il, E, lat_eps, nt, types)
         if il >= n_dense:
             check_router_glm(g, dump, rep, mut, il, n_used, w_scale, nt)
             check_ffn(g, dump, rep, mut, il, A, n_used, 0.0, 0.0)
@@ -866,6 +874,21 @@ def glm_topk_name(dump, types, il):
         if dump.find(f'top_k-{j}') is not None:
             return f'top_k-{j}'
     raise KeyError(f'no top_k node for layer {il}')
+
+
+def check_glm_latent_norms(g, dump, rep, il, lat_eps):
+    """q_resid = q_a_layernorm(q_a_proj x) and the kv latent kv_a_layernorm(kv_a[:kv_lora_rank]), eps = lat_eps."""
+    kvl = g.kv['glm-dsa.attention.kv_lora_rank']
+    for label, src, dst, wname, width in (
+            ('q latent q_a_layernorm', f'qr-{il}', f'qr-{il}', 'attn_q_a_norm', None),
+            ('kv latent kv_a_layernorm', f'kv_cmpr_pe-{il}', f'kv_cmpr-{il}', 'attn_kv_a_norm', kvl)):
+        x = [list(r[:width] if width else r) for r in rows_of(*dump.get(src, 'MUL_MAT', 0))]
+        w = g.f32(f'blk.{il}.{wname}.weight')[1]
+        got = dump.get(dst, 'MUL')[1]
+        ref = [rmsnorm(r, lat_eps, w) for r in x]
+        ms = sum(v * v for r in x for v in r) / sum(len(r) for r in x)
+        rep.err(f'L{il} {label} (eps {lat_eps:g})', rel_err(list(got), [v for r in ref for v in r]),
+                note=f'mean x^2 {ms:.1e}')
 
 
 def check_glm_indexer_k(g, dump, rep, mut, il, E, nt):
@@ -908,9 +931,9 @@ def check_router_glm(g, dump, rep, mut, il, n_used, w_scale, nt):
     rep.err(f'L{il} router weights (s/(sum+1e-20)*{w_scale})', math.sqrt(num / den))
 
 
-def check_glm_attention(g, dump, rep, mut, il, E, eps, nt, types):
+def check_glm_attention(g, dump, rep, mut, il, E, lat_eps, nt, types):
     """transformers GlmMoeDsaAttention (expanded MLA, interleaved RoPE, scale qk_head_dim^-0.5) restricted to
-    the indexer's top-k keys, compared with the attention output before o_proj."""
+    the indexer's top-k keys, compared with the attention output before o_proj. lat_eps = kv latent norm eps."""
     A = 'glm-dsa'
     kv = g.kv
     n_head = kv[f'{A}.attention.head_count']
@@ -931,7 +954,7 @@ def check_glm_attention(g, dump, rep, mut, il, E, eps, nt, types):
     lat = []
     kpe = []
     for t in range(nt):
-        lat.append(rmsnorm(list(ckv[t][:kvl]), eps, kvn))
+        lat.append(rmsnorm(list(ckv[t][:kvl]), lat_eps, kvn))
         kpe.append(rope(list(ckv[t][kvl:kvl + n_rot]), 0, n_rot, t, base))
     scale = 1.0 / math.sqrt(dk)
     # expanded MLA keys k_nope[h][j] = W_kb[h] . latent_j (HF expands with kv_b_proj; same as the absorbed form)

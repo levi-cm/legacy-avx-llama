@@ -42,7 +42,8 @@ PROMPT="The quick brown fox jumps over the lazy dog while the small cat sleeps o
 FAILS=0
 
 DS=(deepseek41.expert_used_count=3 deepseek41.expert_weights_scale=1.5 deepseek41.hyper_connection.sinkhorn_iterations=20)
-GLM=(glm-dsa.expert_used_count=3 glm-dsa.expert_weights_scale=2.5)
+# GLM-5.3 config.json: rms_norm_eps 1e-5 (the tiny GGUFs carry 1e-6); the MLA latent norms keep the publisher's 1e-6
+GLM=(glm-dsa.expert_used_count=3 glm-dsa.expert_weights_scale=2.5 glm-dsa.attention.layer_norm_rms_epsilon=1e-5)
 STRESS=(deepseek41.attention.compress_rope_freq_base=160000)
 for i in 0 1 2 3; do
     STRESS+=("tensor:blk.$i.hc_attn_base.weight*=12" "tensor:blk.$i.hc_ffn_base.weight*=12"
@@ -50,6 +51,11 @@ for i in 0 1 2 3; do
              "tensor:blk.$i.ffn_gate_shexp.weight*=6" "tensor:blk.$i.ffn_up_shexp.weight*=6")
 done
 LNVAR=("tensor:blk.0.indexer.attn_k.weight*=1e-4" "tensor:blk.2.indexer.attn_k.weight*=1e-4")
+# MLA q/kv latents with mean x^2 ~1e-6, where latent-norm eps 1e-6 (publisher) vs 1e-5 (vLLM, rms_norm_eps) differ by ~2x
+LATVAR=()
+for i in 0 1 2 3; do
+    LATVAR+=("tensor:blk.$i.attn_q_a.weight*=1e-3" "tensor:blk.$i.attn_kv_a_mqa.weight*=1e-3")
+done
 
 # run_variant <name> <base gguf> <kv-cache args> <check tolerances> <patch...>
 run_variant() {
@@ -119,6 +125,7 @@ run_variant ds41-stress tiny-deepseek41-f32.gguf           "$F32KV" "" "${DS[@]}
 run_variant ds41-d26    tiny-deepseek41-f32-mxfp4-moe.gguf ""       "$QTOL" "${DS[@]}"
 run_variant glm         tiny-glm-dsa-f32.gguf              "$F32KV" "" "${GLM[@]}"
 run_variant glm-lnvar   tiny-glm-dsa-f32.gguf              "$F32KV" "" "${GLM[@]}" "${LNVAR[@]}"
+run_variant glm-latvar  tiny-glm-dsa-f32.gguf              "$F32KV" "" "${GLM[@]}" "${LATVAR[@]}"
 run_variant glm-q8      tiny-glm-dsa-f32-q8_0.gguf         ""       "$QTOL" "${GLM[@]}"
 
 same_ub ds41-stress 8 "$F32KV" 1e-3 base   # DSV4.1 sparse gather path (<= 32 queries), state restore, Engram history
@@ -139,6 +146,7 @@ if [ "$CONTROLS" != 0 ]; then
     DS_CONTROLS="no_hc_lag sinkhorn_once no_route_scale no_bias_select engram_hash_off_by_one attn_no_sink attn_neox_rope attn_no_topk comp_rope_base comp_no_softmax no_clamp idx_no_relu idx_neox_rope idx_no_weight_scale"
     GLM_CONTROLS="idx_ln_eps0 no_route_scale attn_neox_rope attn_no_topk idx_no_relu idx_neox_rope idx_no_weight_scale"
     D26_CONTROLS="no_hc_lag attn_neox_rope engram_hash_off_by_one"
+    GLM_LAT_CONTROLS="latent_eps_1e5"   # kept in the gate set too: the only check of the latent-norm eps
     if [ "$CONTROLS" = gate ]; then   # one per block family, keeps the gate step short
         DS_CONTROLS="no_hc_lag sinkhorn_once no_bias_select engram_hash_off_by_one attn_no_topk comp_rope_base no_clamp idx_neox_rope"
         GLM_CONTROLS="idx_ln_eps0 attn_neox_rope idx_neox_rope"
@@ -147,6 +155,7 @@ if [ "$CONTROLS" != 0 ]; then
     for m in $DS_CONTROLS; do control ds41-stress "" "$m"; done
     for m in $D26_CONTROLS; do control ds41-d26 "$QTOL" "$m"; done
     for m in $GLM_CONTROLS; do control glm-lnvar "" "$m"; done
+    for m in $GLM_LAT_CONTROLS; do control glm-latvar "" "$m"; done
 fi
 
 echo "graph-ref-check: $([ $FAILS -eq 0 ] && echo PASS || echo "FAIL ($FAILS)")"
