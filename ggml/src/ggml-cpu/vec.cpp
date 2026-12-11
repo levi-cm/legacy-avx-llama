@@ -1,5 +1,6 @@
 #include "vec.h"
 
+#include <algorithm>
 #include <cassert>
 
 // precomputed gelu table for f16 (128 KB)
@@ -551,6 +552,14 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
 #endif
     for (; i < n; ++i) {
         y[i] = ggml_silu_f32(x[i]);
+    }
+}
+
+void ggml_vec_swiglu_clamp_f32(const int n, float * y, const float * x, const float * g, const float limit) {
+    for (int i = 0; i < n; ++i) {
+        const float gate = std::min(x[i], limit);
+        const float up   = std::clamp(g[i], -limit, limit);
+        y[i]             = gate / (1.f + expf(-gate)) * up;
     }
 }
 

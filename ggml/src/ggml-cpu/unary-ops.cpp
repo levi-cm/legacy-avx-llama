@@ -97,17 +97,66 @@ static inline float op_trunc(float x) {
     return truncf(x);
 }
 
-template <float (*op)(float), typename src0_t, typename dst_t>
+#if defined(__AVX__)
+// AVX1 (Sandy Bridge) forms that are bit-identical to the scalar op, i.e. only IEEE-exact instructions
+// (and/xor/mul/sqrt and compare masks). Every other unary op (exp, log, tanh, sigmoid, softplus,
+// hardsigmoid, round, ...) keeps the scalar loop: a vector approximation would change the result, and
+// these ops must stay bit-exact.
+template <float (*op)(float)>
+static constexpr bool vec_unary_op_has_avx1 =
+    op == op_abs || op == op_neg || op == op_sqr || op == op_sqrt ||
+    op == op_step || op == op_relu || op == op_sgn;
+
+template <float (*op)(float)>
+static inline __m256 vec_unary_op_avx1(__m256 x) {
+    const __m256 zero = _mm256_setzero_ps();
+
+    if constexpr (op == op_abs) {
+        return _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+    } else if constexpr (op == op_neg) {
+        return _mm256_xor_ps(x, _mm256_set1_ps(-0.0f));
+    } else if constexpr (op == op_sqr) {
+        return _mm256_mul_ps(x, x);
+    } else if constexpr (op == op_sqrt) {
+        return _mm256_sqrt_ps(x); // correctly rounded, same result as sqrtf
+    } else if constexpr (op == op_step) {
+        // unordered -> false, exactly like (x > 0.f) ? 1.f : 0.f
+        return _mm256_and_ps(_mm256_cmp_ps(zero, x, _CMP_LT_OQ), _mm256_set1_ps(1.0f));
+    } else if constexpr (op == op_relu) {
+        return _mm256_and_ps(_mm256_cmp_ps(zero, x, _CMP_LT_OQ), x);
+    } else {
+        static_assert(op == op_sgn, "no AVX1 form for this unary op");
+        const __m256 pos = _mm256_and_ps(_mm256_cmp_ps(zero, x, _CMP_LT_OQ), _mm256_set1_ps( 1.0f));
+        const __m256 neg = _mm256_and_ps(_mm256_cmp_ps(x, zero, _CMP_LT_OQ), _mm256_set1_ps(-1.0f));
+        return _mm256_or_ps(pos, neg);
+    }
+}
+#endif
+
+template <float (*op)(float), bool avx1 = false, typename src0_t, typename dst_t>
 static inline void vec_unary_op(int64_t n, dst_t * y, const src0_t * x) {
     constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
     constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
 
-    for (int i = 0; i < n; i++) {
+    int64_t i = 0;
+
+    if constexpr (avx1 && std::is_same_v<src0_t, float> && std::is_same_v<dst_t, float>) {
+#if defined(__AVX__)
+        static_assert(vec_unary_op_has_avx1<op>, "no AVX1 form for this unary op");
+        if (!ggml_cpu_snb_vec_disabled()) {
+            for (; i + 7 < n; i += 8) {
+                _mm256_storeu_ps(y + i, vec_unary_op_avx1<op>(_mm256_loadu_ps(x + i)));
+            }
+        }
+#endif
+    }
+
+    for (; i < n; i++) {
         y[i] = f32_to_dst(op(src0_to_f32(x[i])));
     }
 }
 
-template <float (*op)(float), typename src0_t, typename dst_t>
+template <float (*op)(float), bool avx1 = false, typename src0_t, typename dst_t>
 static void apply_unary_op(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
@@ -128,25 +177,25 @@ static void apply_unary_op(const ggml_compute_params * params, ggml_tensor * dst
         dst_t        * dst_ptr  = (dst_t  *)       ((char *)       dst->data  + i03*nb3  + i02*nb2  + i01*nb1 );
         const src0_t * src0_ptr = (const src0_t *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
 
-        vec_unary_op<op>(ne0, dst_ptr, src0_ptr);
+        vec_unary_op<op, avx1>(ne0, dst_ptr, src0_ptr);
     }
 }
 
 // TODO: Use the 'traits' lookup table (for type conversion fns), instead of a mass of 'if' conditions with long templates
-template <float (*op)(float)>
+template <float (*op)(float), bool avx1 = false>
 static void unary_op(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
     /*  */ if (src0->type == GGML_TYPE_F32  && dst->type == GGML_TYPE_F32) { // all f32
-        apply_unary_op<op, float, float>(params, dst);
+        apply_unary_op<op, avx1, float, float>(params, dst);
     } else if (src0->type == GGML_TYPE_F16  && dst->type == GGML_TYPE_F16) { // all f16
-        apply_unary_op<op, ggml_fp16_t, ggml_fp16_t>(params, dst);
+        apply_unary_op<op, avx1, ggml_fp16_t, ggml_fp16_t>(params, dst);
     } else if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) { // all bf16
-        apply_unary_op<op, ggml_bf16_t, ggml_bf16_t>(params, dst);
+        apply_unary_op<op, avx1, ggml_bf16_t, ggml_bf16_t>(params, dst);
     } else if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F32) {
-        apply_unary_op<op, ggml_bf16_t, float>(params, dst);
+        apply_unary_op<op, avx1, ggml_bf16_t, float>(params, dst);
     } else if (src0->type == GGML_TYPE_F16  && dst->type == GGML_TYPE_F32) {
-        apply_unary_op<op, ggml_fp16_t, float>(params, dst);
+        apply_unary_op<op, avx1, ggml_fp16_t, float>(params, dst);
     } else {
         fprintf(stderr, "%s: unsupported types: dst: %s, src0: %s\n", __func__,
             ggml_type_name(dst->type), ggml_type_name(src0->type));
@@ -159,15 +208,15 @@ static void unary_op_params(const ggml_compute_params * params, ggml_tensor * ds
     const ggml_tensor * src0 = dst->src[0];
 
     /*  */ if (src0->type == GGML_TYPE_F32  && dst->type == GGML_TYPE_F32) { // all f32
-        apply_unary_op<op, float, float>(params, dst);
+        apply_unary_op<op, false, float, float>(params, dst);
     } else if (src0->type == GGML_TYPE_F16  && dst->type == GGML_TYPE_F16) { // all f16
-        apply_unary_op<op, ggml_fp16_t, ggml_fp16_t>(params, dst);
+        apply_unary_op<op, false, ggml_fp16_t, ggml_fp16_t>(params, dst);
     } else if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) { // all bf16
-        apply_unary_op<op, ggml_bf16_t, ggml_bf16_t>(params, dst);
+        apply_unary_op<op, false, ggml_bf16_t, ggml_bf16_t>(params, dst);
     } else if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F32) {
-        apply_unary_op<op, ggml_bf16_t, float>(params, dst);
+        apply_unary_op<op, false, ggml_bf16_t, float>(params, dst);
     } else if (src0->type == GGML_TYPE_F16  && dst->type == GGML_TYPE_F32) {
-        apply_unary_op<op, ggml_fp16_t, float>(params, dst);
+        apply_unary_op<op, false, ggml_fp16_t, float>(params, dst);
     } else {
         fprintf(stderr, "%s: unsupported types: dst: %s, src0: %s\n", __func__,
             ggml_type_name(dst->type), ggml_type_name(src0->type));
@@ -235,19 +284,19 @@ static void unary_op_functor(const ggml_compute_params * params, ggml_tensor * d
 }
 
 void ggml_compute_forward_abs(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_abs>(params, dst);
+    unary_op<op_abs, true>(params, dst);
 }
 
 void ggml_compute_forward_sgn(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_sgn>(params, dst);
+    unary_op<op_sgn, true>(params, dst);
 }
 
 void ggml_compute_forward_neg(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_neg>(params, dst);
+    unary_op<op_neg, true>(params, dst);
 }
 
 void ggml_compute_forward_step(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_step>(params, dst);
+    unary_op<op_step, true>(params, dst);
 }
 
 void ggml_compute_forward_tanh(const ggml_compute_params * params, ggml_tensor * dst) {
@@ -259,7 +308,7 @@ void ggml_compute_forward_elu(const ggml_compute_params * params, ggml_tensor * 
 }
 
 void ggml_compute_forward_relu(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_relu>(params, dst);
+    unary_op<op_relu, true>(params, dst);
 }
 
 void ggml_compute_forward_sigmoid(const ggml_compute_params * params, ggml_tensor * dst) {
@@ -279,11 +328,11 @@ void ggml_compute_forward_hardswish(const ggml_compute_params * params, ggml_ten
 }
 
 void ggml_compute_forward_sqr(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_sqr>(params, dst);
+    unary_op<op_sqr, true>(params, dst);
 }
 
 void ggml_compute_forward_sqrt(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_sqrt>(params, dst);
+    unary_op<op_sqrt, true>(params, dst);
 }
 
 void ggml_compute_forward_sin(const ggml_compute_params * params, ggml_tensor * dst) {
