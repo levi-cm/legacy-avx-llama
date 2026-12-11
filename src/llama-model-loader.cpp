@@ -1,4 +1,6 @@
 #include "llama-model-loader.h"
+#include "llama-numa-plan.h"
+#include "ggml-cpu.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -10,6 +12,7 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
@@ -1225,7 +1228,24 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 // find the first buffer type in the list that can use the tensor
 static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
+    const bool numa = ggml_backend_cpu_numa_repl_n_replicas() > 0;
+    const bool override_cap = std::getenv("GGML_NUMA_REPL_MAX_MIB") != nullptr;
+    const bool override_experts = std::getenv("GGML_NUMA_REPL_EXPERTS") != nullptr ||
+                                  std::getenv("GGML_NUMA_SHARD_EXPERTS") != nullptr;
+    const auto preferred = op == GGML_OP_MUL_MAT_ID ? LLAMA_NUMA_PLACE_SHARD_ROWS :
+                           llama_numa_load_preference(tensor->name, tensor->ne);
     for (const auto & cur : *buft_list) {
+        if (numa && !override_cap && !(op == GGML_OP_MUL_MAT_ID && override_experts)) {
+            const bool repl = cur.second == ggml_backend_cpu_numa_repl_buffer_type() ||
+                              cur.second == ggml_backend_cpu_numa_repl_packed_buffer_type();
+            const bool shard = cur.second == ggml_backend_cpu_numa_shard_buffer_type();
+            // x1 layout buffers remain a valid fallback when the selected layout is not
+            // NUMA-aware (task 040). Never replace that layout by a different kernel.
+            if ((repl && preferred != LLAMA_NUMA_PLACE_REPLICATE) ||
+                (shard && preferred != LLAMA_NUMA_PLACE_SHARD_ROWS)) {
+                continue;
+            }
+        }
         ggml_backend_dev_t cur_dev = cur.first;
         ggml_backend_buffer_type_t cur_buft = cur.second;
         if (weight_buft_supported(hparams, tensor, scale_meta, op, cur_buft, cur_dev)) {
