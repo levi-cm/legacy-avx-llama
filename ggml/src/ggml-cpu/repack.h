@@ -145,6 +145,27 @@ struct block_mxfp4x8 {
 };
 static_assert(sizeof(block_mxfp4x8) == 8 + QK_MXFP4 * 4, "wrong mxfp4x8 block size/padding");
 
+// Q6_K "R4 SNB" layout for Sandy Bridge (AVX1 float + 128-bit integer SIMD), see
+// docs/research/kernel-q6_K-tg.md. One group of 4 rows of a tensor (ne[1] % 4 == 0), nb = n / QK_K blocks.
+// Byte-neutral (protocol item 6a): 840 bytes per block and group = the plain 4 x 210, no extra TG traffic.
+//   ql01[QK_K]  : byte w = lo4(row 0, w) | lo4(row 1, w) << 4     (low 4 bits of the 6-bit quants)
+//   ql23[QK_K]  : byte w = lo4(row 2, w) | lo4(row 3, w) << 4
+//   qh  [QK_K]  : byte w = hi2(row 0, w) | hi2(row 1, w) << 2 | hi2(row 2, w) << 4 | hi2(row 3, w) << 6
+//   scales[64]  : byte 16*r + s = int8 sub-block scale of weights 16*s .. 16*s+15 of row r
+//   d[4]        : the plain fp16 super-block scale per row, converted per block in the kernel with
+//                 ggml_snb_f16_to_f32_x4 (bit-exact, keeps the 256 KB fp16 LUT out of the loop)
+// The unsigned 6-bit quant q = lo4 + 16*hi2 (0..63) is the unsigned operand of pmaddubsw; its +32 offset is
+// removed once per block and row with the q8_K bsums (see the activation layout below).
+struct block_q6_Kx4_snb {
+    uint8_t   ql01[QK_K];
+    uint8_t   ql23[QK_K];
+    uint8_t   qh[QK_K];
+    uint8_t   scales[QK_K / 16 * 4];
+    ggml_half d[4];
+};
+
+static_assert(sizeof(block_q6_Kx4_snb) == 4 * 210, "wrong q6_Kx4_snb block size/padding");
+
 #if defined(__cplusplus)
 extern "C" {
 #endif
@@ -362,6 +383,20 @@ void ggml_gemv_q4_0_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, si
 void ggml_gemv_iq4_nl_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 void ggml_gemv_iq4_xs_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #endif
+// Activations, per src1 column (ggml_q6_K_r4_snb_act_stride(n) bytes, 64-byte aligned), one 320-byte slot per
+// Q6_K block (16-byte aligned so every load in the kernel is aligned):
+//   +0   float  d       : q8_K super-block scale (as produced by quantize_row_q8_K)
+//   +16  int8   qs[256] : q8_K quants k = 0..255 in order (the signed operand of pmaddubsw)
+//   +272 int16  bsums[16]: q8_K bsums, sum of the 16 quants of sub-block s (removes the +32 of the quants)
+#define GGML_Q6_K_R4_SNB_ACT_BLOCK 320
+size_t ggml_q6_K_r4_snb_act_stride(int64_t n);
+void ggml_q6_K_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t b0, int64_t b1);
+void ggml_gemv_q6_K_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+#if defined(__AVX__) && !defined(__AVX2__)
+void ggml_gemv_q6_K_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+void ggml_gemm_q6_K_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+#endif
+
 
 #if defined(__cplusplus)
 } // extern "C"

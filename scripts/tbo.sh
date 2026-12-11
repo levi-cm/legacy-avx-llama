@@ -126,6 +126,9 @@ SUBSET=(
     # later Q6_K): weights in the repack buffer (#24), compared against the reference path
     "mul_mat_repack;MUL_MAT;^type_a=mxfp4,;--repack"
     "mul_mat_id_repack;MUL_MAT_ID;^type_a=mxfp4,;--repack"
+    # Q6_K (task 034): byte-neutral CPU_REPACK R4, TG (n<=2) and PP (2 rows x 4 columns) shapes
+    "mul_mat_repack_q6_K;MUL_MAT;^type_a=q6_K,;--repack"
+    "mul_mat_id_repack_q6_K;MUL_MAT_ID;^type_a=q6_K,;--repack"
     # Q8_0 (task 020): CPU_SNB_Q8_0 R4 repack, TG (n=1) and PP (n=4) shapes
     "mul_mat_repack_q8_0;MUL_MAT;^type_a=q8_0,type_b=f32,m=16,n=(1|4),k=256,;--repack"
     "mul_mat_repack_q8_0_pp;MUL_MAT;^type_a=q8_0,type_b=f32,m=(16|32|64),n=(7|8|16|32|64),k=(256|1024),;--repack"
