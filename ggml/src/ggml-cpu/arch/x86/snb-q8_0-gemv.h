@@ -65,6 +65,7 @@
 //
 
 #include <immintrin.h>
+#include <stdlib.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -406,9 +407,8 @@ static inline bool snb_q8_0_gemm_enabled(void) {
     return enabled;
 }
 
-// row groups per tile: bounded by the L2 weight budget and by the scale scratch, and always a
-// multiple of SNB_Q8_0_ROWS so that every tile starts on a row-group boundary (a tile that started
-// mid-group would read the weights with the wrong group index)
+// Number of complete four-row groups per tile, bounded by the L2 weight and scale budgets.
+// A single group is the minimum even when k is too large for the budgets.
 static inline int64_t snb_q8_0_gemm_tile_groups(int64_t k) {
     int64_t tg = (int64_t) (SNB_Q8_0_GEMM_TILE_BYTES / snb_q8_0_group_bytes(k));
     const int64_t scale_per_group = snb_q8_0_nblocks(k) * 8 * (int64_t) sizeof(float);
@@ -416,9 +416,8 @@ static inline int64_t snb_q8_0_gemm_tile_groups(int64_t k) {
     if (tg > scale_limit) {
         tg = scale_limit;
     }
-    tg &= ~(int64_t) (SNB_Q8_0_ROWS - 1);
-    if (tg < SNB_Q8_0_ROWS) {
-        tg = SNB_Q8_0_ROWS;
+    if (tg < 1) {
+        tg = 1;
     }
     if (tg > 64) {
         tg = 64;
@@ -444,7 +443,7 @@ static inline size_t snb_q8_0_thread_scratch_bytes(int64_t k, int64_t ncols) {
 static inline void snb_q8_0_gemm_scale_tile(int64_t k, const uint8_t * w, int64_t g0, int64_t g1,
                                             size_t gstride, float * dst) {
     const int64_t nb = snb_q8_0_nblocks(k);
-    for (int64_t g = g0; g < g1; ++g) {
+    for (int64_t g = g0; g < g1; g += SNB_Q8_0_ROWS) {
         const uint8_t * gs = w + (size_t) (g / SNB_Q8_0_ROWS) * gstride +
                                  (size_t) nb * SNB_Q8_0_QRUN;
         for (int64_t b = 0; b < nb; ++b) {
@@ -539,16 +538,16 @@ static inline void snb_q8_0_gemm_r4(int64_t k, int64_t nrows, int64_t ncols,
                                     float * scale_scratch) {
     const size_t   gstride = snb_q8_0_group_bytes(k);
     const int64_t  nb      = snb_q8_0_nblocks(k);
-    const int64_t  tg      = snb_q8_0_gemm_tile_groups(k);
+    const int64_t  tr      = SNB_Q8_0_ROWS * snb_q8_0_gemm_tile_groups(k);
     const int64_t  cgemm   = ncols & ~(int64_t) (SNB_Q8_0_GEMM_COLS - 1);
 
-    for (int64_t gt = g0; gt < g1; gt += tg) {
-        const int64_t ge = (gt + tg < g1) ? gt + tg : g1;
+    for (int64_t gt = g0; gt < g1; gt += tr) {
+        const int64_t ge = (gt + tr < g1) ? gt + tr : g1;
         snb_q8_0_gemm_scale_tile(k, w, gt, ge, gstride, scale_scratch);
         for (int64_t c = 0; c < cgemm; c += SNB_Q8_0_GEMM_COLS) {
             for (int64_t g = gt; g < ge; g += SNB_Q8_0_ROWS) {
                 const uint8_t * gq = w + (size_t) (g / SNB_Q8_0_ROWS) * gstride;
-                const float *   dsx = scale_scratch + (size_t) (g - gt) * (size_t) nb * 8;
+                const float *   dsx = scale_scratch + (size_t) ((g - gt) / SNB_Q8_0_ROWS) * (size_t) nb * 8;
                 const uint8_t * a[4];
                 float *         o[4];
                 for (int i = 0; i < 4; ++i) {
