@@ -54,6 +54,10 @@ owner decisions: `docs/DECISIONS.md`, upstream rules: `UPSTREAM.md`.
   - Threads (D29): every model run, test or benchmark uses 1–2 threads (`-t 1`/`-t 2`,
     `--threads-batch 2`, test-backend-ops single-threaded) so other agents keep working.
   - Intel SDE (ISA oracle): `C:\Users\alina\levi-cm-projects\legacy-avx-llama\.dev\sde-external-10.13.1-2026-07-28-win\sde.exe -snb -- prog`.
+  - Python with numpy (tiny-model fixture generators): PCAlina's default `python` has no numpy. Use the
+    project-local venv `C:\Users\alina\levi-cm-projects\legacy-avx-llama\.dev\pyenv\Scripts\python.exe`
+    (Python 3.12 + numpy; the gate's serving-determinism step picks it up automatically). Don't `pip install`
+    into the system Pythons.
 - **DESKTOP-PBJLEUE WSL Debian:** Linux + NUMA code paths (fake NUMA / qemu `-numa`). Stop
   anything you started there when done.
 - **Athlon X4 (Linux):** QEMU SandyBridge ISA oracle + uiCA cost model. Weak CPU: `nice`, `-j2`.
