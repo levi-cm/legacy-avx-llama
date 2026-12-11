@@ -6413,8 +6413,8 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 // Per 32-element block and 4 rows (128 weights, 68 bytes): 4 x 16-byte loads; low nibbles via pand, high nibbles via
 // psrlw+pand; pshufb into the LUT kvalues_mxfp4 + 12 (unsigned 0..24); pmaddubsw against the pre-broadcast q8 quads;
 // 4 pmaddubsw summed in int16 (|sum| <= 4*2*24*127 = 24384) before one pmaddwd; the +12 offset is removed with the
-// precomputed 12*sum(y). Two blocks share one 256-bit float step: dx (E8M0 decoded with unpack/pavgw, no shifts)
-// times dy, times the int32 sums, added to one ymm accumulator per column (lanes = 4 rows x 2 blocks).
+// precomputed 12*sum(y). Each 256-bit float step scales the int32 sums by dx (E8M0 decoded with unpack/pavgw)
+// times dy. A YMM accumulator holds two blocks for one column or one block parity for two columns.
 // One horizontal fold (lo + hi 128-bit half) per 4 rows at the end. No AVX2, FMA or F16C.
 // ---------------------------------------------------------------------------------------------------------------
 #if defined(__AVX__) && !defined(__AVX2__)
@@ -6483,6 +6483,46 @@ static inline void mxfp4_r4_snb_block(const uint8_t * GGML_RESTRICT q, const uin
     }
 }
 
+// E8M0 of one block x 4 rows -> fp32 bits e' << 23 = 2^(e-128) (byte tricks, no p0 uops).
+static inline __m128 mxfp4_r4_snb_dx(const uint8_t * GGML_RESTRICT es) {
+    const __m128i zero = _mm_setzero_si128();
+    int32_t e4;
+    memcpy(&e4, es, sizeof(e4));
+    const __m128i e16 = _mm_avg_epu16(_mm_unpacklo_epi8(zero, _mm_cvtsi32_si128(e4)), zero);
+    return _mm_castsi128_ps(_mm_unpacklo_epi16(zero, e16));
+}
+
+template <int NC>
+static inline void mxfp4_r4_snb_gemv_pair(const uint8_t * qs, const uint8_t * es, const uint8_t * const * yp,
+                                         __m256 * acc, const __m128i lut, const __m128i m4, const __m128i ones) {
+    // Scale each block's dots before decoding the next block to shorten their live ranges.
+    // Pack two columns into each YMM and retain separate even and odd block accumulators.
+    MXFP4_R4_SNB_UNROLL
+    for (int h = 0; h < 2; ++h) {
+        const uint8_t * y[NC];
+        const uint8_t * ys[NC];
+        __m128i isum[NC];
+        MXFP4_R4_SNB_UNROLL
+        for (int c = 0; c < NC; ++c) {
+            y[c] = yp[c] + 128 * h;
+            ys[c] = yp[c] + 288 + 16 * h;
+        }
+        mxfp4_r4_snb_block<NC>(qs + 64 * h, y, ys, isum, lut, m4, ones);
+
+        const __m128 dxr = mxfp4_r4_snb_dx(es + 4 * h);
+        const __m256 dx = _mm256_insertf128_ps(_mm256_castps128_ps256(dxr), dxr, 1);
+        MXFP4_R4_SNB_UNROLL
+        for (int c = 0; c < NC; c += 2) {
+            const __m128 dya = _mm_load_ps((const float *) (yp[c] + 256 + 16 * h));
+            const __m128 dyb = _mm_load_ps((const float *) (yp[c + 1] + 256 + 16 * h));
+            const __m256 dy = _mm256_insertf128_ps(_mm256_castps128_ps256(dya), dyb, 1);
+            const __m256i sums = _mm256_insertf128_si256(_mm256_castsi128_si256(isum[c]), isum[c + 1], 1);
+            const __m256 fi = _mm256_cvtepi32_ps(sums);
+            acc[c + h] = _mm256_add_ps(acc[c + h], _mm256_mul_ps(fi, _mm256_mul_ps(dx, dy)));
+        }
+    }
+}
+
 template <int NC, bool PF>
 static void gemv_mxfp4_r4_snb_impl(int n, int ngroups, const uint8_t * GGML_RESTRICT x, size_t gstride,
                                    const void * const * vy, float * const * s, ptrdiff_t pf) {
@@ -6513,32 +6553,36 @@ static void gemv_mxfp4_r4_snb_impl(int n, int ngroups, const uint8_t * GGML_REST
                 _mm_prefetch((const char *) qs + pf, _MM_HINT_T0);
                 _mm_prefetch((const char *) qs + pf + 64, _MM_HINT_T0);
             }
-            const uint8_t * y0[NC];
-            const uint8_t * y1[NC];
-            const uint8_t * s0[NC];
-            const uint8_t * s1[NC];
-            __m128i isum0[NC];
-            __m128i isum1[NC];
-            MXFP4_R4_SNB_UNROLL
-            for (int c = 0; c < NC; ++c) {
-                y0[c] = yp[c];
-                y1[c] = yp[c] + 128;
-                s0[c] = yp[c] + 288;
-                s1[c] = yp[c] + 304;
-            }
-            mxfp4_r4_snb_block<NC>(qs,      y0, s0, isum0, lut, m4, ones);
-            mxfp4_r4_snb_block<NC>(qs + 64, y1, s1, isum1, lut, m4, ones);
+            if constexpr (NC % 2 == 0) {
+                mxfp4_r4_snb_gemv_pair<NC>(qs, es, yp, acc, lut, m4, ones);
+            } else {
+                const uint8_t * y0[NC];
+                const uint8_t * y1[NC];
+                const uint8_t * s0[NC];
+                const uint8_t * s1[NC];
+                __m128i isum0[NC];
+                __m128i isum1[NC];
+                MXFP4_R4_SNB_UNROLL
+                for (int c = 0; c < NC; ++c) {
+                    y0[c] = yp[c];
+                    y1[c] = yp[c] + 128;
+                    s0[c] = yp[c] + 288;
+                    s1[c] = yp[c] + 304;
+                }
+                mxfp4_r4_snb_block<NC>(qs,      y0, s0, isum0, lut, m4, ones);
+                mxfp4_r4_snb_block<NC>(qs + 64, y1, s1, isum1, lut, m4, ones);
 
-            // E8M0 of the 2 blocks x 4 rows: byte e' -> (e' << 8) -> pavgw with 0 -> (e' << 7) -> fp32 bits e' << 23
-            const __m128i e8  = _mm_loadl_epi64((const __m128i *) es);
-            const __m128i e16 = _mm_avg_epu16(_mm_unpacklo_epi8(zero, e8), zero);
-            const __m256  dx  = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpacklo_epi16(zero, e16))),
-                                                     _mm_castsi128_ps(_mm_unpackhi_epi16(zero, e16)), 1);
-            MXFP4_R4_SNB_UNROLL
-            for (int c = 0; c < NC; ++c) {
-                const __m256 dxy = _mm256_mul_ps(dx, _mm256_load_ps((const float *) (yp[c] + 256)));
-                const __m256 fi  = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(isum0[c]), isum1[c], 1));
-                acc[c] = _mm256_add_ps(acc[c], _mm256_mul_ps(fi, dxy));
+                // E8M0 of the 2 blocks x 4 rows: byte e' -> (e' << 8) -> pavgw with 0 -> (e' << 7) -> fp32 bits e' << 23
+                const __m128i e8  = _mm_loadl_epi64((const __m128i *) es);
+                const __m128i e16 = _mm_avg_epu16(_mm_unpacklo_epi8(zero, e8), zero);
+                const __m256  dx  = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpacklo_epi16(zero, e16))),
+                                                         _mm_castsi128_ps(_mm_unpackhi_epi16(zero, e16)), 1);
+                MXFP4_R4_SNB_UNROLL
+                for (int c = 0; c < NC; ++c) {
+                    const __m256 dxy = _mm256_mul_ps(dx, _mm256_load_ps((const float *) (yp[c] + 256)));
+                    const __m256 fi  = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(isum0[c]), isum1[c], 1));
+                    acc[c] = _mm256_add_ps(acc[c], _mm256_mul_ps(fi, dxy));
+                }
             }
 
             qs += 128;
@@ -6561,10 +6605,7 @@ static void gemv_mxfp4_r4_snb_impl(int n, int ngroups, const uint8_t * GGML_REST
             }
             mxfp4_r4_snb_block<NC>(qs, yp, s0, isum0, lut, m4, ones);
 
-            int32_t e4;
-            memcpy(&e4, es, sizeof(e4));
-            const __m128i e16 = _mm_avg_epu16(_mm_unpacklo_epi8(zero, _mm_cvtsi32_si128(e4)), zero);
-            const __m128  dx  = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, e16));
+            const __m128 dx = mxfp4_r4_snb_dx(es);
             MXFP4_R4_SNB_UNROLL
             for (int c = 0; c < NC; ++c) {
                 const __m128 dxy = _mm_mul_ps(dx, _mm_load_ps((const float *) (yp[c] + 256)));
@@ -6573,7 +6614,16 @@ static void gemv_mxfp4_r4_snb_impl(int n, int ngroups, const uint8_t * GGML_REST
         }
         MXFP4_R4_SNB_UNROLL
         for (int c = 0; c < NC; ++c) {
-            const __m128 r = _mm_add_ps(_mm_add_ps(_mm256_castps256_ps128(acc[c]), _mm256_extractf128_ps(acc[c], 1)), acc1[c]);
+            __m128 even, odd;
+            if constexpr (NC % 2 == 0) {
+                const int cp = c & ~1;
+                even = c & 1 ? _mm256_extractf128_ps(acc[cp], 1) : _mm256_castps256_ps128(acc[cp]);
+                odd  = c & 1 ? _mm256_extractf128_ps(acc[cp + 1], 1) : _mm256_castps256_ps128(acc[cp + 1]);
+            } else {
+                even = _mm256_castps256_ps128(acc[c]);
+                odd  = _mm256_extractf128_ps(acc[c], 1);
+            }
+            const __m128 r = _mm_add_ps(_mm_add_ps(even, odd), acc1[c]);
             _mm_storeu_ps(s[c] + 4 * g, r);
         }
     }
@@ -6654,14 +6704,6 @@ static inline __m128i mxfp4_r4_snb_block(const mxfp4_r4_snb_w8 & w, const uint8_
     return _mm_add_epi32(mxfp4_r4_snb_half<0>(w, y, ones), mxfp4_r4_snb_half<1>(w, y, ones));
 }
 
-// E8M0 of one block x 4 rows -> fp32 bits e' << 23 = 2^(e-128) (byte tricks, no p0 uops)
-static inline __m128 mxfp4_r4_snb_dx(const uint8_t * GGML_RESTRICT es) {
-    const __m128i zero = _mm_setzero_si128();
-    const __m128i e8   = _mm_cvtsi32_si128(*(const int32_t *) es);
-    const __m128i e16  = _mm_avg_epu16(_mm_unpacklo_epi8(zero, e8), zero);
-    return _mm_castsi128_ps(_mm_unpacklo_epi16(zero, e16));
-}
-
 // 4 rows x 2*NCP columns, two columns per ymm accumulator: lanes 0-3 = column 2cp, lanes 4-7 = column 2cp+1.
 // Pairing columns (rather than two row groups) keeps the register set at 8 weight + NCP accumulator + 2 int32
 // temporaries, so 8 columns per weight pass fit in the 16 xmm/ymm registers and the nibble unpack is amortised over
@@ -6716,7 +6758,11 @@ static void gemm_mxfp4_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT 
                     acc[cp] = _mm256_add_ps(acc[cp], _mm256_mul_ps(fi, _mm256_mul_ps(dx, dy)));
                 }
             }
-            MXFP4_R4_SNB_UNROLL
+            // Scalarize all eight activation pointers when the tile is full.
+            // A partial unroll puts yp[] on the stack and reloads it every pair.
+#if defined(__GNUC__)
+            _Pragma("GCC unroll 8")
+#endif
             for (int c = 0; c < 2 * NCP; ++c) {
                 yp[c] += GGML_MXFP4_R4_SNB_ACT_PAIR;
                 MXFP4_R4_SNB_OPAQUE(yp[c]);
