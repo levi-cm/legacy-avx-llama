@@ -1930,10 +1930,34 @@ static std::vector<llama_numa_profile_node> numa_load_nodes(int n, const char * 
     return nodes;
 }
 
-static uint64_t numa_load_verify(const llama_model_loader & ml, const llama_model_params & params,
-                                 const llama_hparams & hparams, llm_arch arch, int n,
-                                 std::vector<uint64_t> & used, std::vector<uint64_t> & avail) {
+static void numa_load_verify(const llama_model_loader & ml, const llama_model_params & params,
+                             llama_model & model, int n) {
+    const auto & hparams = model.hparams;
+    const auto arch = model.arch;
     auto nodes = numa_load_nodes(n, params.numa_plan_profile, params.numa_plan_dry_run);
+    const llama_model * target = params.numa_plan_target;
+    uint64_t target_kv = 0;
+    std::vector<uint64_t> target_remaining;
+    if (target) {
+        if (target->numa_plan_avail.size() != nodes.size() || target->numa_plan_used.size() != nodes.size()) {
+            throw std::runtime_error("NUMA plan: draft and target must use the same node topology");
+        }
+        if (params.numa_plan_target_ctx && llama_get_model(params.numa_plan_target_ctx) != target) {
+            throw std::runtime_error("NUMA plan: draft's target context belongs to a different model");
+        }
+        target_kv = params.numa_plan_target_ctx ? numa_kv_bytes_per_node(llama_get_memory(params.numa_plan_target_ctx))
+                                                : target->numa_plan_kv_reserve;
+        for (int i = 0; i < n; ++i) {
+            const uint64_t after_weights = target->numa_plan_avail[i] - target->numa_plan_used[i];
+            if (target_kv > after_weights) {
+                throw std::runtime_error("NUMA plan: target cache exceeds its node budget");
+            }
+            target_remaining.push_back(after_weights - target_kv);
+        }
+    }
+    const char * trace = std::getenv("GGML_NUMA_TRACE");
+    const bool tracing = trace && std::atoi(trace) != 0;
+    std::ostringstream trace_lines;
     std::vector<llama_numa_load_item> items;
     for (const auto & entry : ml.ctx_map) {
         const auto buft = entry.first.buft;
@@ -1971,13 +1995,12 @@ static uint64_t numa_load_verify(const llama_model_loader & ml, const llama_mode
                             ((padded / stripe + 2 + n - 1) / n) * stripe);
                 }
             }
-            if (const char * trace = std::getenv("GGML_NUMA_TRACE"); trace && std::atoi(trace) != 0) {
-                std::ostringstream line;
-                line << "numa-plan tensor: " << ggml_backend_buft_name(buft) << " " << t->name;
+            if (tracing) {
+                trace_lines << "numa-plan tensor: " << ggml_backend_buft_name(buft) << " " << t->name;
                 for (uint64_t bytes : item.node_bytes) {
-                    line << " " << bytes;
+                    trace_lines << " " << bytes;
                 }
-                std::fprintf(stderr, "%s\n", line.str().c_str());
+                trace_lines << "\n";
             }
             items.push_back(std::move(item));
         }
@@ -1988,7 +2011,10 @@ static uint64_t numa_load_verify(const llama_model_loader & ml, const llama_mode
     // bounded by a full context, plus the compressed KV source layers and indexer.
     // This is an estimate (state and allocation overhead use the D20 margin).
     uint64_t kv_per_token = 0;
-    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+    uint64_t mtp_per_token = 0;
+    const uint32_t n_trunk = hparams.n_layer();
+    const uint32_t n_layers = params.numa_plan_mtp && arch == LLM_ARCH_GLM_DSA ? hparams.n_layer_all : n_trunk;
+    for (uint32_t il = 0; il < n_layers; ++il) {
         if (!hparams.has_kv(il)) {
             continue;
         }
@@ -2006,19 +2032,47 @@ static uint64_t numa_load_verify(const llama_model_loader & ml, const llama_mode
         } else {
             const uint64_t mla = hparams.is_mla() ?
                 uint64_t(hparams.n_embd_head_k_mla()) + hparams.n_embd_head_v_mla() : 0;
-            kv_per_token += 4 * std::max(k + v, mla);
+            const uint64_t layer_bytes = 4 * std::max(k + v, mla);
+            if (il >= n_trunk) {
+                // Embedded GLM NextN runs dense MLA in a second context. Its weights are already in items.
+                mtp_per_token += layer_bytes;
+                continue;
+            }
+            kv_per_token += layer_bytes;
             if (arch == LLM_ARCH_GLM_DSA) {
                 kv_per_token += 4ULL * hparams.indexer_head_size; // every layer is a conservative bound
             }
         }
     }
-    const uint64_t kv = kv_per_token && ctx > UINT64_MAX / kv_per_token ?
-                        UINT64_MAX : ctx * kv_per_token;
+    const auto reserve = [ctx](uint64_t bytes_per_token) {
+        return bytes_per_token && ctx > UINT64_MAX / bytes_per_token ? UINT64_MAX : ctx * bytes_per_token;
+    };
+    const uint64_t kv = reserve(kv_per_token + mtp_per_token);
+    const uint64_t mtp_kv = reserve(mtp_per_token);
     // Task 076: the KV caches (and DSV4 compressor state) are replicated per node (CPU_NUMA_KV, #57),
     // so every node holds one full copy: the whole estimate is reserved on each node. With
     // GGML_NUMA_REPL_KV=0 the single copy is interleaved and the same reserve is conservative.
     // The context compares its actual per-node KV bytes with this reserve (llama_context).
-    const auto budget = llama_numa_load_check(nodes, items, kv);
+    const auto budget = llama_numa_load_check(nodes, items, kv, target_remaining);
+    if (!budget.feasible && target && !ml.interleave_dense && !std::getenv("GGML_NUMA_REPL_MAX_MIB") &&
+            budget.by_placement[LLAMA_NUMA_PLACE_REPLICATE][0] != 0) {
+        std::fprintf(stderr, "NUMA draft: dense replicas exceed the budget; replanning with interleaved dense weights\n");
+        throw llama_model_loader::retry_interleaved_dense{};
+    }
+    if (mtp_kv) {
+        std::fprintf(stderr, "NUMA plan: embedded MTP weights included once; trunk KV=%" PRIu64
+                " MTP KV=%" PRIu64 " bytes per node\n", reserve(kv_per_token), mtp_kv);
+    }
+    if (target) {
+        for (int i = 0; i < n; ++i) {
+            std::fprintf(stderr, "NUMA draft node %d: target weights=%" PRIu64 " kv=%" PRIu64
+                    "; draft weights=%" PRIu64 " kv=%" PRIu64 " available=%" PRIu64 "\n",
+                    i, target->numa_plan_used[i], target_kv, budget.used[i], kv, budget.available[i]);
+        }
+    }
+    if (tracing) {
+        std::fputs(trace_lines.str().c_str(), stderr); // omit the discarded replica probe on a retry
+    }
     const std::string summary = llama_numa_load_summary(nodes, budget);
     std::fprintf(stderr, "%s", summary.c_str());
     std::fprintf(stderr, "NUMA plan: KV reserve=%" PRIu64 " bytes per node (%s; F32 estimate at n_ctx=%" PRIu64 ")\n",
@@ -2040,12 +2094,10 @@ static uint64_t numa_load_verify(const llama_model_loader & ml, const llama_mode
         std::fprintf(stderr, "%s\n", error);
         throw std::runtime_error(error);
     }
-    used = budget.used;
-    avail.clear();
-    for (const auto & node : nodes) {
-        avail.push_back(node.mem_bytes - (node.mem_bytes / 20 + (node.mem_bytes % 20 != 0))); // D20 5 % margin
-    }
-    return kv;
+    model.numa_plan_used = budget.used;
+    model.numa_plan_avail = budget.available;
+    model.numa_plan_kv_reserve = reserve(kv_per_token);
+    model.numa_plan_mtp_kv_reserve = mtp_kv;
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -2230,7 +2282,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     load_prec_policy(ml);
 
     if (plan_numa && (!ml.no_alloc || params.numa_plan_dry_run)) {
-        numa_plan_kv_reserve = numa_load_verify(ml, params, hparams, arch, numa_nodes, numa_plan_used, numa_plan_avail);
+        numa_load_verify(ml, params, *this, numa_nodes);
         if (params.numa_plan_dry_run) {
             return true; // no mmap, no weight allocation, no tensor reads
         }
@@ -3937,6 +3989,9 @@ llama_model_params llama_model_default_params() {
         /*.numa_plan_dry_run           =*/ false,
         /*.numa_plan_profile           =*/ nullptr,
         /*.numa_plan_n_ctx             =*/ 0,
+        /*.numa_plan_mtp               =*/ false,
+        /*.numa_plan_target            =*/ nullptr,
+        /*.numa_plan_target_ctx        =*/ nullptr,
     };
 
     return result;

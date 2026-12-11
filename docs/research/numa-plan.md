@@ -610,3 +610,23 @@ The load-time KV estimate is not exact: on the tiny DSV4.1 model at `--ctx-size 
 337,408 B per node (cache padding / extra DSV4 caches dominate at tiny contexts). That is why the binding check is
 the context's exact one; `scripts/numa-load-check.sh` has a fixture where the load plan fits with the estimate but
 the exact KV copy does not, and the context refuses before allocating the caches.
+
+### Speculative decoding
+
+Pass the same speculative options to `--numa-plan-dry-run` as to the server. With
+`--spec-type draft-dspark -md DRAFT.gguf`, the second plan shows both models' weight
+and KV charges on each node. The draft's available RAM is the smaller of the fresh
+post-margin RAM reading and the original budget left after the target's weights and KV.
+The live load uses the target's measured cache size. A dry run uses the target's
+load-time estimate. As with a single model, context creation checks exact cache sizes.
+
+The loader first tries dense replicas and row-sharded experts for the draft. If a node
+is over budget, it retries the draft metadata with single-copy interleaved dense weights,
+preserving supported repacked layouts and the target's placement. An explicit
+`GGML_NUMA_REPL_MAX_MIB` keeps the caller's cap policy. If the selected placement
+still exceeds a node's budget, the load fails before allocating draft weights.
+
+With `--spec-type draft-mtp` on an embedded GLM NextN block, the model has one weight
+plan and two cache charges. The MTP cache covers the NextN layer's MLA state. The DSA
+indexer belongs to the trunk. When the MTP context starts, it checks its measured cache
+size alongside the live trunk cache against that same weight plan.

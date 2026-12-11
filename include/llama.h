@@ -368,6 +368,11 @@ extern "C" {
         bool numa_plan_dry_run; // compute the NUMA allocation plan without allocating weight data
         const char * numa_plan_profile; // optional topology profile (borrowed for model load)
         uint32_t numa_plan_n_ctx; // requested context for KV reservation (0 = model default)
+        bool numa_plan_mtp; // reserve a separate KV cache for GLM's embedded NextN context
+        // Optional target of a speculative draft load, borrowed for the duration of the load.
+        // A metadata-only plan uses the target's KV estimate in the absence of a live context.
+        const struct llama_model   * numa_plan_target;
+        const struct llama_context * numa_plan_target_ctx;
     };
 
     struct llama_sampler_seq_config {

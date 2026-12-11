@@ -109,7 +109,7 @@ for nodes in 2 4; do
     if GGML_NUMA_FAKE_NODES=$nodes GGML_NUMA_TRACE=1 GGML_NUMA_REPACK=1 \
          GGML_NUMA_SHARD_EXPERTS=1 GGML_NUMA_REPL_EXPERTS=0 GGML_NUMA_REPL_MAX_MIB=4096 \
          GGML_BARRIER_FAKE_NODES=$nodes GGML_BARRIER=hier \
-         run "$MODE" "$test_exe" -m "$MODEL" -t 2 --numa replicate --n-max 16 --steps 16 --prompt 2 --one-batch \
+         run "$MODE" "$test_exe" -m "$MODEL" -t 2 --numa replicate --layer-inp 1,2,3 --n-max 16 --steps 16 --prompt 2 --one-batch \
          > "$log" 2>&1; then
         :
     else

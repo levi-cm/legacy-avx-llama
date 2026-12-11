@@ -314,12 +314,17 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
-        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params,
+        bool interleave_dense = false) {
+    // A caller-supplied stream can point at a GGUF embedded at a nonzero offset.
+    fpos_t gguf_start{};
+    const bool saved_pos = file && params.numa_plan_target && !interleave_dense && fgetpos(file, &gguf_start) == 0;
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
 
         ml.lazy.mode = params.lazy_mode;
+        ml.interleave_dense = interleave_dense;
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
@@ -370,6 +375,13 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         }
 
         return {0, model_ptr.release()};
+    } catch (const llama_model_loader::retry_interleaved_dense &) {
+        // The metadata and tensor contexts from the replica probe have been destroyed.
+        if (file && (!saved_pos || fsetpos(file, &gguf_start) != 0)) {
+            LLAMA_LOG_ERROR("%s: cannot seek back to the draft GGUF to replan its placement\n", __func__);
+            return {-1, nullptr};
+        }
+        return llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params, true);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
         return {-1, nullptr};

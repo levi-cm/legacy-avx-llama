@@ -1387,6 +1387,13 @@ static void test_load_budget() {
     CHECK(!llama_numa_load_check(nodes, items, 200000).feasible);
     CHECK(!llama_numa_load_check({}, items, 0).feasible);
     CHECK(!llama_numa_load_check({{0, 100000}}, items, 0).feasible);
+    // A fresh free-RAM reading may already reflect the target. Cap it independently at the
+    // original plan's remaining capacity. Test both limiting nodes and the last byte of KV.
+    const auto draft = llama_numa_load_check(nodes, items, 10000, {100000, 29192});
+    CHECK(draft.feasible && draft.available[0] == 95000 && draft.available[1] == 29192);
+    CHECK(!llama_numa_load_check(nodes, items, 10000, {100000, 29191}).feasible);
+    CHECK(!llama_numa_load_check(nodes, {}, 10000, {100000, 9999}).feasible);
+    CHECK(!llama_numa_load_check(nodes, items, 0, {100000}).feasible);
     const auto overflow = llama_numa_load_check(nodes, {
         {"a", LLAMA_NUMA_PLACE_REPLICATE, {UINT64_MAX, UINT64_MAX}},
         {"b", LLAMA_NUMA_PLACE_REPLICATE, {1, 1}}}, 0);
