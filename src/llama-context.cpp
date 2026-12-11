@@ -548,25 +548,41 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
-        numa_load_interleave interleave(model.no_alloc() ? 0 : ggml_backend_cpu_numa_repl_n_replicas());
-        memory.reset(model.create_memory(params_mem, cparams));
-
-        // task 076: plan = execution for the KV caches. The load plan reserved one KV copy per node; the
-        // CPU_NUMA_KV replica buffers hold exactly one copy per node, so their size is the per-node KV bytes.
-        ggml_backend_buffer_type_t kv_buft = ggml_backend_cpu_numa_kv_buffer_type();
-        if (memory && kv_buft && model.numa_plan_kv_reserve > 0) {
+        // task 076: plan = execution for the KV caches. Under the NUMA load plan every node holds one full KV
+        // copy (CPU_NUMA_KV; with GGML_NUMA_REPL_KV=0 the single interleaved copy is charged in full, as at load).
+        // Measure the exact cache bytes without allocating (no_alloc memory) and repeat the plan's per-node check
+        // (planned weights + KV <= RAM after the 5 % margin) before the caches are allocated.
+        if (!model.no_alloc() && !model.numa_plan_avail.empty()) {
+            llama_memory_params params_probe = params_mem;
+            params_probe.no_alloc = true;
+            std::unique_ptr<llama_memory_i> probe(model.create_memory(params_probe, cparams));
             uint64_t kv_node = 0;
-            for (const auto & [buft, size] : memory->memory_breakdown()) {
-                if (buft == kv_buft) {
-                    kv_node += size;
+            if (probe) {
+                for (const auto & [buft, size] : probe->memory_breakdown()) {
+                    kv_node += size; // CPU_NUMA_KV: one replica = the bytes on each node
                 }
             }
-            const bool over = kv_node > model.numa_plan_kv_reserve;
-            llama_log_internal(over ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO,
-                "%s: NUMA plan: KV actual=%" PRIu64 " bytes per node (CPU_NUMA_KV, x%d), reserved=%" PRIu64 "%s\n",
-                __func__, kv_node, ggml_backend_cpu_numa_repl_n_replicas(), model.numa_plan_kv_reserve,
-                over ? " - EXCEEDS the load plan's reserve (larger context than planned?)" : "");
+            bool fits = true;
+            uint64_t worst = 0;
+            for (size_t i = 0; i < model.numa_plan_avail.size() && i < model.numa_plan_used.size(); ++i) {
+                const uint64_t need = model.numa_plan_used[i] + kv_node;
+                fits = fits && need <= model.numa_plan_avail[i];
+                worst = std::max(worst, need);
+            }
+            LLAMA_LOG_INFO("%s: NUMA plan: KV actual=%" PRIu64 " bytes per node (%s, x%d), load-time estimate=%" PRIu64
+                ", largest node weights+KV=%" PRIu64 " bytes: %s\n", __func__, kv_node,
+                ggml_backend_cpu_numa_kv_buffer_type() ? "CPU_NUMA_KV" : "single copy, charged in full",
+                ggml_backend_cpu_numa_repl_n_replicas(), model.numa_plan_kv_reserve, worst, fits ? "fits" : "DOES NOT FIT");
+            if (!fits) {
+                const char * error = "NUMA plan: the KV caches do not fit next to the planned weights on every node; "
+                                     "use a smaller context (or GGML_NUMA_REPL_KV=0 for a single interleaved copy)";
+                std::fprintf(stderr, "%s\n", error); // the common logger is asynchronous (see numa_load_verify)
+                throw std::runtime_error(error);
+            }
         }
+
+        numa_load_interleave interleave(model.no_alloc() ? 0 : ggml_backend_cpu_numa_repl_n_replicas());
+        memory.reset(model.create_memory(params_mem, cparams));
     }
 
     // init backends
