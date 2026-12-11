@@ -31,3 +31,19 @@
     checked; upstream uses `std::find` = `std::string ==`, which stops at the first differing byte);
     `tools/server/server.cpp` `server_hostnames_loopback_only` treats `127.x` as loopback only as a dotted IPv4
     literal (a host *name* such as `127.example.com` used to pass as loopback). Upstream candidates, both small.
+
+## Upstream scan 2 (task 090, 2026-12-11)
+
+Reviewed all seven commits in `d317870..64812a72bed8cc8b4c7430771c0d69cac7f813ad`.
+The range has no changes for DeepSeek V4.1, GLM-DSA, KV caches, speculative decoding,
+MXFP4/MXFP8, or the CPU kernels. MXFP8 PR **ggml-org/llama.cpp#33316** was still open.
+
+| Commit | Area | Relevance to this fork | Decision |
+|---|---|---|---|
+| `2fff9e6` | Vulkan graph allocator | Vulkan was removed. | Skip. |
+| `0a78c1a` | Router | An asynchronous unload can leave the stopped child occupying its slot when the next load arrives. | Pick `?wait=1` / `?wait=true`. Capture the child under the lock used to request the stop, so concurrent replacement cannot make the wait track a stale port. |
+| `7bc9394` | Cohere Transcribe 2.0 | Adds a supported class of GGUF, with a new audio encoder, decoder cross-attention and conversion path. | Defer to a dedicated port. The shared server changes force one slot and disable prompt-prefix reuse for existing encoder-decoder models such as T5. The ASR response changes also strip leading whitespace for existing transcription models. Validate those paths alongside the new architecture. |
+| `e43fe3b` | macOS release CI | Upstream release workflows were removed. | Skip. |
+| `ad4b0a3` | LFM3 audio codebook lookup | Fixes a view of weights that Hexagon can store in a tiled layout. On this fork, the mtmd CPU buffer uses the ordinary contiguous layout, where the flat index `code + codebook * n_vocab` selects the same row. | Skip. |
+| `5303dd9` | Bilge vocabulary and conversion | Bilge GGUFs need the `bilge` pre-tokenizer. It keeps Turkish suffixes intact and preserves the Llama 3 digit grouping. | Pick. |
+| `64812a7` | LFM2 graph outputs | Unpooled LFM2 embedding contexts lose logits even for models with an LM head. | Pick. Keep both outputs for plain LFM2 and skip the LM head for pooled or dense-projected embeddings. |
