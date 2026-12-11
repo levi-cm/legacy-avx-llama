@@ -138,6 +138,7 @@ SMOKE=(llama-cli llama-bench llama-server)   # tools that accept --version
 MODEL_TESTS=(test-spec-batch-invariance test-engram-mxfp8)
 TINY_DIR=${LAVX_TINY_DIR:-C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/models/tiny}
 SPEC_MODEL="$TINY_DIR/tiny-deepseek41-f32-mxfp4-moe.gguf"
+NUMA_SPEC_SOURCE="$TINY_DIR/tiny-deepseek41-f32.gguf"
 
 TARGETS=("${TOOLS[@]}" "${TESTS[@]}" "${MODEL_TESTS[@]}")
 if [ "$QUICK" = 1 ]; then
@@ -342,6 +343,28 @@ if [ "$QUICK" = 0 ]; then
     else
         record "test:test-engram-mxfp8" SKIP 0 "no tiny model ($ENGRAM_BASE)"
         say "test:test-engram-mxfp8 SKIP (no tiny model, set LAVX_TINY_DIR)"
+    fi
+    # Task 071 reuses the model-test binary with one mixed R4 fixture generated
+    # in the gate output directory. Each fake topology has a fresh process.
+    if [ "${#ORACLE[@]}" -eq 0 ]; then
+        record "test:numa-spec-invariance" SKIP 0 "no oracle"
+        say "test:numa-spec-invariance SKIP (no oracle)"
+    elif [ ! -f "$NUMA_SPEC_SOURCE" ]; then
+        record "test:numa-spec-invariance" SKIP 0 "no tiny model ($NUMA_SPEC_SOURCE)"
+        say "test:numa-spec-invariance SKIP (no tiny F32 model, set LAVX_TINY_DIR)"
+    else
+        MODE=--qemu
+        [ "$PLATFORM" != windows ] || MODE=--sde
+        run_logged "$OUT/test-numa-spec-invariance.log" "$TEST_TIMEOUT" \
+            bash scripts/numa-spec-invariance.sh "$BIN" "$TINY_DIR" "$OUT/numa-spec" "$MODE"
+        if [ "$RC" -eq 0 ]; then
+            record "test:numa-spec-invariance" PASS "$MS" "n=1..16, 2/4 fake nodes, R4 matrix"
+            say "test:numa-spec-invariance PASS ($(ms_human "$MS"))"
+        else
+            record "test:numa-spec-invariance" FAIL "$MS" "exit $RC, see test-numa-spec-invariance.log"
+            say "test:numa-spec-invariance FAIL (exit $RC) — see $OUT/test-numa-spec-invariance.log"
+            tail -10 "$OUT/test-numa-spec-invariance.log"
+        fi
     fi
     for t in "${SMOKE[@]}"; do
         run_test "$t" --version
