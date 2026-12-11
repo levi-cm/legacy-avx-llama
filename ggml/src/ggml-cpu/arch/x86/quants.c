@@ -501,10 +501,155 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
+#if defined(__AVX__) && !defined(__AVX2__)
+// AVX1 (Sandy Bridge) packing of src1 for every K-quant matmul: 256-bit float for the abs-max, the
+// scale and the multiply, 128-bit integer for the packing and the bsums.
+//
+// Bit-identical to quantize_row_q8_K_ref:
+//  * the reference takes the *first* element attaining the abs-max and negates it into the scale
+//    (`iscale = -127.f/max`), so what matters is that value's sign, not just the magnitude;
+//  * the rounding of the reference is nearest_int() = round-half-to-even, which is exactly what
+//    cvtps2dq does under the default MXCSR rounding mode (no code in this repo changes it);
+//  * `d = 1/iscale` and the per-16 bsums are computed the same way (integer sums are exact);
+//  * an all-zero block keeps the bsums untouched, like the reference does.
+// Inf/NaN inputs are outside the contract (the reference's nearest_int() decodes the mantissa bits
+// of the NaN, cvtps2dq returns INT_MIN); the AVX q8_0/q8_1 paths in this file behave the same way.
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+
+    block_q8_K * GGML_RESTRICT yb = (block_q8_K *) y;
+
+    const int64_t nb = k / QK_K;
+
+    const __m256  vsign_bit = _mm256_set1_ps(-0.0f);
+    const __m128i vones8     = _mm_set1_epi8(1);
+    const __m128i vones16    = _mm_set1_epi16(1);
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float * GGML_RESTRICT xb = x + i*QK_K;
+
+        // pass 1: the largest and the smallest value of the block (4 independent chains, maxps/minps
+        // have latency 3 on SNB), which gives both the abs-max and its sign
+        __m256 vmax0 = _mm256_setzero_ps();
+        __m256 vmax1 = vmax0, vmax2 = vmax0, vmax3 = vmax0;
+        __m256 vmin0 = vmax0;
+        __m256 vmin1 = vmin0, vmin2 = vmin0, vmin3 = vmin0;
+        for (int j = 0; j < QK_K; j += 32) {
+            const __m256 v0 = _mm256_loadu_ps(xb + j +  0);
+            const __m256 v1 = _mm256_loadu_ps(xb + j +  8);
+            const __m256 v2 = _mm256_loadu_ps(xb + j + 16);
+            const __m256 v3 = _mm256_loadu_ps(xb + j + 24);
+            vmax0 = _mm256_max_ps(vmax0, v0);
+            vmax1 = _mm256_max_ps(vmax1, v1);
+            vmax2 = _mm256_max_ps(vmax2, v2);
+            vmax3 = _mm256_max_ps(vmax3, v3);
+            vmin0 = _mm256_min_ps(vmin0, v0);
+            vmin1 = _mm256_min_ps(vmin1, v1);
+            vmin2 = _mm256_min_ps(vmin2, v2);
+            vmin3 = _mm256_min_ps(vmin3, v3);
+        }
+        const __m256 vmaxb = _mm256_max_ps(_mm256_max_ps(vmax0, vmax1), _mm256_max_ps(vmax2, vmax3));
+        const __m256 vminb = _mm256_min_ps(_mm256_min_ps(vmin0, vmin1), _mm256_min_ps(vmin2, vmin3));
+
+        float lmax[8];
+        float lmin[8];
+        _mm256_storeu_ps(lmax, vmaxb);
+        _mm256_storeu_ps(lmin, vminb);
+
+        float vhi = lmax[0];
+        float vlo = lmin[0];
+        for (int l = 1; l < 8; ++l) {
+            vhi = MAX(vhi, lmax[l]);
+            vlo = MIN(vlo, lmin[l]);
+        }
+
+        // the reference's `max` is the signed value of the first element with |x| == amax, and only
+        // its sign survives (iscale = -127/max). vhi >= 0 wins, else -vlo, else both signs attain
+        // the abs-max and the first occurrence has to be searched for exactly.
+        float amax;
+        float maxv;
+        if (vhi > -vlo) {
+            amax = vhi;
+            maxv = vhi;
+        } else if (-vlo > vhi) {
+            amax = -vlo;
+            maxv = vlo;
+        } else if (vhi == 0.0f) {
+            amax = 0.0f;
+            maxv = 0.0f;
+        } else {
+            amax = vhi;
+            maxv = vhi;
+            const __m256 vamax = _mm256_set1_ps(amax);
+            for (int j = 0; j < QK_K; j += 8) {
+                const __m256 v  = _mm256_loadu_ps(xb + j);
+                const __m256 av = _mm256_andnot_ps(vsign_bit, v);
+                int m = _mm256_movemask_ps(_mm256_cmp_ps(av, vamax, _CMP_EQ_OQ));
+                if (m) {
+                    int l = 0;
+                    for (; !((m >> l) & 1); ++l) {
+                    }
+                    maxv = xb[j + l];
+                    break;
+                }
+            }
+        }
+
+        if (!amax) {
+            yb[i].d = 0;
+            memset(yb[i].qs, 0, QK_K);
+            continue;
+        }
+
+        const float iscale = -127.f/maxv;
+        const __m256 vmul = _mm256_set1_ps(iscale);
+
+        // pass 2: scale + round + pack, 16 values at a time so that each group of 16 gets its bsum
+        __m128i vsat = _mm_setzero_si128();
+        for (int j = 0; j < QK_K; j += 16) {
+            const __m256 a = _mm256_mul_ps(_mm256_loadu_ps(xb + j + 0), vmul);
+            const __m256 b = _mm256_mul_ps(_mm256_loadu_ps(xb + j + 8), vmul);
+
+            // cvtps2dq = round-half-to-even = nearest_int(); the values are in [-127, 127] so the
+            // saturating packs below never clip (and MIN(127, v) of the reference cannot trigger)
+            const __m256i ia = _mm256_cvtps_epi32(a);
+            const __m256i ib = _mm256_cvtps_epi32(b);
+
+            const __m128i s16a = _mm_packs_epi32(_mm256_castsi256_si128(ia), _mm256_extractf128_si256(ia, 1));
+            const __m128i s16b = _mm_packs_epi32(_mm256_castsi256_si128(ib), _mm256_extractf128_si256(ib, 1));
+            const __m128i q8   = _mm_packs_epi16(s16a, s16b);
+
+            _mm_storeu_si128((__m128i *)(yb[i].qs + j), q8);
+
+            // a q8 of -128 is unreachable for finite input (|iscale*x| <= 127); it can only come
+            // from a cvtps2dq saturation on inf/NaN, i.e. this block is outside the contract
+            vsat = _mm_or_si128(vsat, _mm_cmpeq_epi8(q8, _mm_set1_epi8(-128)));
+
+            // sum of the 16 int8 of this group: exact, |sum| <= 16*127, so the summation order (and
+            // the int16/int32 intermediates) cannot change the result
+            const __m128i pair = _mm_maddubs_epi16(vones8, q8);   // 8 x (q[2k] + q[2k+1])
+            __m128i       s32  = _mm_madd_epi16(vones16, pair);   // 4 x partial sums
+            s32 = _mm_add_epi32(s32, _mm_srli_si128(s32, 8));
+            s32 = _mm_add_epi32(s32, _mm_srli_si128(s32, 4));
+            yb[i].bsums[j/16] = (int16_t) _mm_cvtsi128_si32(s32);
+        }
+
+        if (_mm_movemask_epi8(vsat)) {
+            // not representable by this path (denormal-scale max, inf or NaN data): the reference's
+            // nearest_int() decodes mantissa bits where cvtps2dq saturates, so defer to it
+            quantize_row_q8_K_ref(xb, &yb[i], QK_K);
+            continue;
+        }
+
+        yb[i].d = 1/iscale;
+    }
+}
+#else
 // placeholder implementation for Apple targets
 void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q8_K_ref(x, y, k);
 }
+#endif
 
 //===================================== Dot products =================================
 
