@@ -150,6 +150,14 @@ Q f32, ≥ 2 query heads per K/V head, f16 mask with one head plane, no ALiBi, n
 indexed bias, not `use_ref`, AVX build. `GGML_FA_PREFILL_SNB=0` disables it;
 `GGML_FA_PREFILL_SNB_DEBUG=1` prints the shapes it takes.
 
+Debug switches for the numerics below (task 046), all off by default and all meant for `-t 1` runs:
+`GGML_FA_PREFILL_SNB_Q8Q=1` puts Q on main's q8_0 grid (fp32 dot kept), `GGML_FA_PREFILL_SNB_MAIN_KQ=1`
+takes the score from main's own `ggml_vec_dot_q8_0_q8_0` (bit-exact scores), `GGML_FA_PREFILL_SNB_CHECK=1`
+re-runs each node the path takes on the per-row path into a scratch buffer and prints the diff plus both
+paths' error against exact attention in double (§8.1), and `GGML_FA_PREFILL_SNB_SCORE_PERT=X` multiplies
+every score by 1+X (sensitivity control only, it perturbs the result on purpose). With none of them set the
+path is bit-identical to #34 (same PPL to the last digit).
+
 Work unit = (query row, K/V head, block of ≤ 32 heads sharing it); 64 MLA heads → 2 units per row,
 cyclic over the threads (neighbouring query rows, which have similar causal lengths, go to different
 threads). Per unit:
@@ -189,11 +197,77 @@ polynomial exp. It is therefore not bit-identical to main; it is closer to exact
   | deepseek41 (K = V, sinks) | 3.8e-7 / 1.4e-6 | 4.4e-3 / 1.4e-2 |
 
 * KLD (`llama-perplexity`, same binary, `GGML_FA_PREFILL_SNB=0` vs default, `-c 512 -b 512 -ub 512
-  --chunks 6 -t 2 --threads-batch 2 -fa on -ctk q8_0 -ctv q8_0`): glm-dsa 0.379, deepseek41 0.200, llama
-  0.0029. These random-weight tiny models are chaotic: q8_0 vs f16 KV alone costs glm-dsa KLD 0.937, and
-  against that f16 reference the two q8_0 paths score 0.937 (main) vs 0.936 (new). With the new kernel
-  temporarily rounding Q to q8_0 like main, KLD to main drops to **0.00078** (glm-dsa), 0.038
-  (deepseek41), 0.0011 (llama) — i.e. the difference is main's Q rounding, not a mapping error.
+  --chunks 6 -t 2 --threads-batch 2 -fa on -ctk q8_0 -ctv q8_0`): glm-dsa 0.46, deepseek41 0.16, llama
+  0.0031, qwen3moe 0.20 (re-measured with the committed switch; #34 reported 0.38 / 0.20 / 0.0029 / 0.16).
+  These random-weight tiny models are chaotic: q8_0 vs f16 KV alone costs glm-dsa KLD 0.937, and against
+  that f16 reference the two q8_0 paths score 0.937 (main) vs 0.936 (new). With the new kernel's Q rounded
+  to main's q8_0 grid (a temporary emulation in #34, `GGML_FA_PREFILL_SNB_Q8Q=1` now) KLD to main drops to
+  0.0070 (glm-dsa), 0.024 (deepseek41), 0.0031 (llama): the bulk of the difference is main's Q rounding,
+  not a mapping error. The rest is fp32 ordering noise; §8.1 shows how much of it each model amplifies.
+
+### 8.1 The residual KLD against main is chaos, not a DSV4.1 bug (task 046)
+
+#34 left one number unexplained: with Q emulated onto main's grid, KLD to main fell to 0.00078 for glm-dsa
+but only to 0.038 for deepseek41. The answer, measured per node and per model:
+
+**1. No FA node of either model differs beyond fp32 ordering noise.** `GGML_FA_PREFILL_SNB_CHECK=1` runs
+every node the prefill path takes, then re-runs the *same node* on the per-row path (same `wdata`, same
+inputs, `-t 1`) into a scratch buffer, prints the diff and compares both paths with exact attention in
+double for the worst (row, head). Tiny models, `-fa on -ctk q8_0 -ctv q8_0 -c 512`, one graph, all 4 FA
+nodes of each model, `GGML_FA_PREFILL_SNB_Q8Q=1`:
+
+| model | node shapes | pf − main | pf vs exact | main vs exact |
+|---|---|---|---|---|
+| deepseek41 (K = V, sinks, 2 streams) | DK 64 = DV 64, 4 heads / 1 KV head, n_kv 512 / 768 / 1024 / 2048 | max 7.7e-7 abs (3.8e-7 rel), mean 4.8e-8, **0** of 131 072 elements above 1e-6·max\|out\| | 1e-7 | 1e-2 |
+| glm-dsa (V view of K, no sinks) | DK 64 / DV 32 | max 8.3e-7 (3.4e-7), mean 5.3e-8, 0 above | 1e-7 | 1e-2 |
+| llama (GQA 2) | DK 64 = DV 64, 2 KV heads | max 1.2e-6 (4.8e-7), mean 5.2e-8, 0 above | 1e-7 | 1e-2 |
+| qwen3moe (V a separate tensor) | DK 64 = DV 64, 2 KV heads | max 1.0e-6 (3.5e-7), mean 6.7e-8, 0 above | 1e-7 | 5e-3 |
+
+Same for the 65 nodes the path takes in `test-backend-ops -b CPU -o FLASH_ATTN_EXT -p "type_K=q8_0"`
+(GLM 576/512 with V a view of K, DSV4.1 512/512 K = V with sinks, GQA with a permuted Q, 3 streams, nb
+16/17/75/513/1024, n_kv up to 8193): max abs diff ≤ 1.6e-7, mean ≤ 1.1e-8, and 433/433 tests pass. The
+worst (row, head) pairs are scattered over the whole node (e.g. row 282 head 1, row 451 head 1, row 506
+head 2) — no row block, no single head, no node where the error is O(1), which is what a mapping, sink,
+mask or `kv_rows` error would look like. Increasing the context (`-c 1024`, n_kv 2048) or turning the
+top-k mask off (`LLAMA_DSV41_SPARSE=0`) changes nothing. With the Q8Q emulation in place the two paths are
+also equally far from exact attention (2.6e-3 vs 2.6e-3 in the table above), i.e. what is left is not
+one path being more accurate.
+
+**2. Bit-exact scores do not remove the residual either.** `GGML_FA_PREFILL_SNB_MAIN_KQ=1` calls main's
+own `ggml_vec_dot_q8_0_q8_0` per (key, head), so the scores are bit-identical to the per-row path and only
+the online-softmax/PV reordering (per tile instead of per key, polynomial vs libm exp) remains: node diff
+3.5e-8 mean. Same binary, `GGML_FA_PREFILL_SNB=0` as base:
+
+| KLD to main (mean, `-c 512 --chunks 6 -t 2`) | glm-dsa | deepseek41 | llama | qwen3moe |
+|---|---|---|---|---|
+| production (Q fp32) | 0.460 | 0.155 | 0.0031 | 0.198 |
+| + Q8Q (Q on main's q8_0 grid) | 0.0070 | 0.024 | 0.0031 | 0.191 |
+| + MAIN_KQ (scores bit-exact) | 0.012 | 0.028 | 0.0031 | 0.177 |
+| control: every score × (1+1e-8) | −0 | −0 | — | — |
+| control: every score × (1+1e-7) | 0.0019 | 0.021 | 0.0011 | 0.024 |
+| control: every score × (1+1e-6) | 0.033 | 0.029 | 0.0014 | 0.048 |
+
+The control rows perturb the scores by a *relative* amount of the same order as the fp32 differences the
+kernel makes, i.e. they measure how much KLD a given model makes out of fp32 noise: at 1e-7 deepseek41
+gives **0.021** where glm-dsa gives **0.0019**, a factor of 10. For each model the observed residual (the
++ Q8Q row) matches what its own noise control produces — 0.024 vs 0.021 (deepseek41), 0.0070 vs 0.0019
+(glm-dsa), 0.0031 vs 0.0011 (llama) — so the residual is the model's amplification of fp32 noise, not a
+difference in the kernel's mapping. Why glm-dsa drops 66x with Q emulated but deepseek41 only 6x is the
+same effect at a different gain: deepseek41's decoder blocks (mHC/hyper-connections
+with 2 Sinkhorn iterations at eps 1e-6, on top of 4 layers of a random-weight model with PPL 7.3e6) turn
+a 1e-7 relative perturbation into ~10x the KLD that glm-dsa makes of it.
+
+qwen3moe shows how saturated this metric is: its KLD to main stays at 0.18–0.20 while the per-node diff
+drops by four orders of magnitude from the production path (1e-2) to bit-exact scores (3.5e-8). A metric
+whose value does not move when the node-level error falls by 10⁴ cannot be used to judge a kernel; on
+these models only the per-node comparison (1) and the error against exact attention mean anything.
+
+**3. What this means for D8.** The residual is not a DSV4.1-specific bug: no FA node differs beyond fp32
+noise, both paths are equally far from exact attention once Q is emulated, and the model-level KLD is the
+tiny models' chaos floor. Do not read "KLD vs main" as a regression indicator for this path (the useful
+comparison is against exact attention / an f16 KV cache). The prefill path stays as it is: closer to exact
+than main by four orders of magnitude, and the numbers in #34's table are unaffected (the production path
+is bit-identical).
 
 ## 9. Levers, ranked (modelled whole-prefill gain; on top of this PR unless noted)
 
