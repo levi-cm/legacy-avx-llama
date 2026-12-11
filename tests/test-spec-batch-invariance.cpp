@@ -41,6 +41,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <string>
@@ -57,11 +59,9 @@ int pin_expert_zero(const char * source, const char * dest) {
         fprintf(stderr, "fixture source and destination must differ\n");
         return 2;
     }
-    ggml_context * data = nullptr;
     std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(
-        gguf_init_from_file(source, {false, &data}), gguf_free);
-    std::unique_ptr<ggml_context, decltype(&ggml_free)> tensors(data, ggml_free);
-    if (!meta || !tensors) {
+        gguf_init_from_file(source, {true, nullptr}), gguf_free);
+    if (!meta) {
         return 2;
     }
     const int64_t arch = gguf_find_key(meta.get(), "general.architecture");
@@ -75,26 +75,43 @@ int pin_expert_zero(const char * source, const char * dest) {
         fprintf(stderr, "expected the four-layer top-1 tiny DSV4.1 fixture\n");
         return 2;
     }
+    struct patch {
+        size_t offset;
+        std::vector<float> values;
+    };
+    std::vector<patch> patches;
     for (int i = 0; i < 4; ++i) {
         const std::string prefix = "blk." + std::to_string(i);
-        auto * gate = ggml_get_tensor(data, (prefix + ".ffn_gate_inp.weight").c_str());
-        auto * bias = ggml_get_tensor(data, (prefix + ".exp_probs_b.bias").c_str());
-        if (!gate || !bias || gate->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 ||
-            gate->ne[0] != 256 || gate->ne[1] != 8 || ggml_nelements(gate) != 256 * 8 ||
-            ggml_nelements(bias) != 8) {
+        const int64_t gate = gguf_find_tensor(meta.get(), (prefix + ".ffn_gate_inp.weight").c_str());
+        const int64_t bias = gguf_find_tensor(meta.get(), (prefix + ".exp_probs_b.bias").c_str());
+        if (gate < 0 || bias < 0 ||
+            gguf_get_tensor_type(meta.get(), gate) != GGML_TYPE_F32 ||
+            gguf_get_tensor_type(meta.get(), bias) != GGML_TYPE_F32 ||
+            gguf_get_tensor_ne(meta.get(), gate)[0] != 256 ||
+            gguf_get_tensor_ne(meta.get(), gate)[1] != 8 ||
+            gguf_get_tensor_size(meta.get(), gate) != 256 * 8 * sizeof(float) ||
+            gguf_get_tensor_size(meta.get(), bias) != 8 * sizeof(float)) {
             fprintf(stderr, "unexpected synthetic router shape/type at layer %d\n", i);
             return 2;
         }
         // Equal unbiased router scores, strict unique top-1 after adding the bias.
-        memset(gate->data, 0, ggml_nbytes(gate));
-        memset(bias->data, 0, ggml_nbytes(bias));
-        static_cast<float *>(bias->data)[0] = 1.0f;
+        const size_t base = gguf_get_data_offset(meta.get());
+        patches.push_back({base + gguf_get_tensor_offset(meta.get(), gate), std::vector<float>(256 * 8, 0.0f)});
+        patches.push_back({base + gguf_get_tensor_offset(meta.get(), bias), std::vector<float>(8, 0.0f)});
+        patches.back().values[0] = 1.0f;
     }
-    for (int64_t i = 0; i < gguf_get_n_tensors(meta.get()); ++i) {
-        const char * name = gguf_get_tensor_name(meta.get(), i);
-        gguf_set_tensor_data(meta.get(), name, ggml_get_tensor(data, name)->data);
+    std::error_code ec;
+    if (!std::filesystem::copy_file(source, dest, std::filesystem::copy_options::overwrite_existing, ec)) {
+        fprintf(stderr, "failed to copy fixture: %s\n", ec.message().c_str());
+        return 2;
     }
-    if (!gguf_write_to_file(meta.get(), dest, false)) {
+    std::fstream out(dest, std::ios::binary | std::ios::in | std::ios::out);
+    for (const auto & p : patches) {
+        out.seekp((std::streamoff) p.offset);
+        out.write(reinterpret_cast<const char *>(p.values.data()), (std::streamsize) (p.values.size() * sizeof(float)));
+    }
+    out.close();
+    if (!out) {
         fprintf(stderr, "failed to write pinned-router fixture\n");
         return 2;
     }
