@@ -16727,6 +16727,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 17, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 3));
 
+    // task 039: prompt-processing FA on shared q8_0 K/V rows (CPU fa-prefill-snb.h, >= 17 query rows):
+    // GLM-5.3 MLA 576/512 with V a view of K, DSV4.1 512/512 with K = V, sparse top-k masks, GQA with
+    // permuted Q, streams, sinks; nb = 16 stays on the per-row path (spec-decoding verify batches)
+    for (int nb : { 16, 17, 75 }) {
+        for (bool sinks : { false, true }) {
+            const ggml_type q8 = GGML_TYPE_Q8_0;
+            test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 512, nb, true, sinks, 0, 0, GGML_PREC_F32, q8, q8, {0, 1, 2, 3}, true, true));
+            test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {64, 1}, 2048, nb, true, sinks, 0, 0, GGML_PREC_F32, q8, q8, {0, 1, 2, 3}, true, true, 257));
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 1024, nb, true, sinks, 0, 0, GGML_PREC_F32, q8, q8, {0, 1, 2, 3}, true, true, 160));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 512, nb, true, sinks, 0, 0, GGML_PREC_F32, q8, q8, {0, 2, 1, 3}));
+            test_cases.emplace_back(new test_flash_attn_ext(64, 64, 2, {4, 3}, 256, nb, true, sinks, 0, 0, GGML_PREC_F32, q8, q8));
+        }
+    }
+    // the same shapes with the options the path does not take (alibi, softcap, per-head masks): per-row path
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 2, {4, 1}, 256, 32, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 2, {4, 1}, 256, 32, true, false, 0, 10.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 2, {4, 1}, 256, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 0, 2));
+
     // mixed quant and Q1_0 test cases
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));

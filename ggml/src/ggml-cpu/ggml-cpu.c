@@ -16,6 +16,7 @@
 #include "common.h"
 #include "ggml-barrier.h"
 #include "tiled/tiled.h"
+#include "fa-prefill-snb.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -3784,7 +3785,10 @@ struct ggml_cplan ggml_graph_plan(
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
-                        cur += MAX(prefill, decode);
+                        // task 039: SNB prefill path for shared q8_0 K/V rows (fa-prefill-snb.h)
+                        const size_t pf_snb = sizeof(float)*ggml_fa_pf_wsize(DK, DV)*n_tasks;
+
+                        cur += MAX(MAX(prefill, decode), pf_snb);
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
