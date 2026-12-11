@@ -140,9 +140,9 @@ ran on the Athlon X4. All numbers assume L1 hits.
 | old `ggml_vec_dot_q4_K_q8_K` AVX1 loop, clang -O2, 1 row | 256 | 50.50 | 0.1973 | **5.07** | 50.4 | 45.0 |
 | first revision, 4.75 bpw, n = 1 (reference) | 1024 | 112.00 | 0.1094 | 9.14 | 112 | 112.0 |
 | **new, 4.5 bpw, n = 1** | 1024 | **130.00** | **0.1270** | **7.88** | 123.6 | 117.0 |
-| new, n = 2 | 4 rows × 2 cols | 215.50 | 0.1052 | 9.50 | 197.0 | 197.0 |
-| new, n = 3 | 4 rows × 3 cols | 298.25 | 0.0971 | 10.30 | 277.0 | 277.0 |
-| new, n = 4 | 4 rows × 4 cols | 384.75 | 0.0939 | 10.65 | 357.0 | 357.0 |
+| new, n = 2 | 4 rows × 2 cols | 215.50 | 0.1052 | 9.50 | 204.8 | 197.0 |
+| new, n = 3 | 4 rows × 3 cols | 298.25 | 0.0971 | 10.30 | 283.0 | 277.0 |
+| new, n = 4 | 4 rows × 4 cols | 384.75 | 0.0939 | 10.65 | 362.4 | 357.0 |
 
 * **n = 1 vs the old plain loop: 1.55× fewer cycles per weight** (5.07 → 7.88 weights/cycle). Part of the
   plain path's cost is not in the loop at all: one function call and one horizontal sum per (row, column), and
