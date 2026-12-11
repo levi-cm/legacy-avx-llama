@@ -12,7 +12,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
    model dir `.dev/models/`).
 3. **Builds on PCAlina** (Windows, MSVC): only via `bash scripts/snb-build.sh <build-dir> <targets...>`
    from your worktree, with `<build-dir>` = `.dev/build-snb` inside your worktree. The script holds a
-   machine-wide lock (≤2 compiles at once, `-j4`). It may wait for a slot. Do code reading and analysis
+   machine-wide lock (**D35: 1 compile at a time**, `-j4`). It may wait for the slot. Do code reading and analysis
    while you wait, don't start other compilers in parallel. Build only the targets you need.
    Linux cross builds: `C:\rust\zig\zig.exe cc -target x86_64-linux-gnu -march=sandybridge` (counts
    as a compile: hold a slot by running it through the same lock, or keep it to single files).
@@ -21,7 +21,8 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
    GGUFs or real models well under 1B (100–500M preferred). Always wrap long commands in `timeout`.
    Kill every process you started before you finish.
    **Run lock:** every test / SDE / model run goes through
-   `bash scripts/oracle-run.sh [--sde] [--timeout SEC] -- <prog> [args]` (machine-wide: ≤ 4 runs at once;
+   `bash scripts/oracle-run.sh [--sde] [--timeout SEC] -- <prog> [args]` (machine-wide: **D35: 2 runs at once**; never point
+   `SNB_RUN_SLOT_ROOT` at a private dir to get around it;
    `--sde` = under SDE `-snb`). Example: `bash scripts/oracle-run.sh --sde -- .dev/build-snb/bin/test-backend-ops.exe -b CPU -o MUL_MAT -p "type_a=mxfp4"`.
 5. **Never (D30):** download or run big models (DSV4.1 Flash, GLM-5.3, anything > 1B); optimize
    disk→RAM streaming / mmap paging / partial offload; claim speed from PCAlina timings. Target speed
@@ -56,6 +57,8 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 9. **Git/PR.** Commit in small logical commits with clear messages. Never run interactive git (an editor blocks your lane
    forever): always `git commit -m ...`, `git merge --no-edit`, `GIT_EDITOR=true git rebase --continue`. Push your branch to `origin` (credentials: the repo-local gh helper, account levi-cm) and open a PR
    against `main` with `gh pr create`. **Do not merge.** The orchestrator runs the gate, reviews and merges.
+   **D35 (PCAlina load cap):** lanes do not run the full `scripts/gate.sh`; run the targeted tests for your change
+   (and `tbo.sh` filtered to your ops) through `oracle-run.sh`. The orchestrator runs one full gate at a time.
    Never push to any other remote, never change repo visibility.
 10. **PR body = report.** Sections: Summary · Files · Commands run (exact, with trimmed output and exit
    codes) · Oracle results (SDE/QEMU, scan, tests, KLD if numerics) · Budget/model numbers if any ·
@@ -73,7 +76,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | shared real model (SmolLM2-135M-Instruct, Q8_0 + F16) | `.dev/models/real/` (URL + sha256 in `scripts/tiny-models/real-models.json`) |
 | KLD harness (ref build vs test build) | `scripts/kld.sh`; fixed corpus `scripts/tiny-models/kld-text.txt`; details + noise floor in `scripts/tiny-models/README.md` |
 | build slots | `.dev/build-slots/` (managed by `scripts/snb-build.sh`) |
-| run slots | `.dev/run-slots/` (managed by `scripts/oracle-run.sh`, 4 slots) |
+| run slots | `.dev/run-slots/` (managed by `scripts/oracle-run.sh`, 2 slots under D35; `slot3`/`slot4` are reserve files) |
 | Athlon ssh helpers | `.dev/ssh/athlon.sh`, `.dev/ssh/athlon-cp.sh` |
 
 Quick checks that need no big download (all `-t 1`, seconds each):

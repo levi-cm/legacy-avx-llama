@@ -4,13 +4,16 @@
 #   scripts/oracle-run.sh [--sde] [--timeout SEC] -- <prog> [args...]
 #
 # --sde wraps the command in Intel SDE -snb (the ISA oracle). Default timeout 1800 s.
-# At most SNB_RUN_SLOTS (default 4) commands run at once across all lanes; others wait.
+# At most SNB_RUN_SLOTS (default 2, D35: 1 compile x 4 + 2 runs x 1-2 threads <= ~8 of 12 cores) commands
+# run at once across all lanes; others wait. Older copies of this script default to 4 slots: the
+# orchestrator keeps plain FILES named slot3 and slot4 in the slot root, which they can neither take nor
+# expire. Do not point SNB_RUN_SLOT_ROOT at a private directory to get around the shared limit.
 # Slots older than SNB_RUN_STALE_MIN (default 120) minutes are treated as stale.
 # Exit code = the command's exit code (124 = timeout), 4 = no slot within SNB_RUN_WAIT_MIN (default 120).
 set -u
 SDE='C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/sde-external-10.13.1-2026-07-28-win/sde.exe'
 SLOT_ROOT=${SNB_RUN_SLOT_ROOT:-C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/run-slots}
-N=${SNB_RUN_SLOTS:-4}
+N=${SNB_RUN_SLOTS:-2}
 STALE_MIN=${SNB_RUN_STALE_MIN:-120}
 WAIT_MIN=${SNB_RUN_WAIT_MIN:-120}
 USE_SDE=0
