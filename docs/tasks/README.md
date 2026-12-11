@@ -138,7 +138,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | merged #36 |
 | 039 | long-prefill | M3 | — Opus lane | merged #34 |
 | 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | merged #42 |
-| 041 | fa-decode-kv-split | M3 | (026) | open |
+| 041 | fa-decode-kv-split | M3 | (026) | merged #66 |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
 | 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
 | 045 | iq4-q4_0-pp-gemm | M3 | (035) | merged #39 |
@@ -168,7 +168,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | open |
 | 075 | mmid-edge-review | review | (008…060, 034) — Codex | merged #59 |
 | 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | merged #62 |
-| 077 | graph-reference-review | review | (all graph/fusion work) — Opus | open |
+| 077 | graph-reference-review | review | (all graph/fusion work) — Opus | PR #67 (gating) |
 | 078 | server-lan-review | review | (011, 013, 036, 042) — Opus | merged #64 |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode

@@ -5,6 +5,12 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **041 merged (#66)**: FA decode on shared q8_0 K/V (#28's heads-as-columns kernel) — head block from the L1 budget only
+  (8 on the target, was 2 at 32 threads → every shared row dotted 32×); work unit = (batch, KV head, head block, KV chunk) with
+  per-chunk M/S/VKQ partials and one AVX1 LSE merge after a barrier. Split only when head blocks don't fill the threads
+  (`max_units < nth`, a function of shape + thread count, not n_q → batch-invariant), on an absolute 512-row grid; 1–2-thread runs are
+  bit-identical to before. Orchestrator truth check (decode path, ubatch 1, SmolLM2-135M Q8_0, forced `GGML_FA_HC_CHUNKS=8` vs
+  default): 0.00305 vs 0.00303 mean KLD vs F32 (ratio 1.007) → shipped. #56: ≈ +4 % GLM-5.3 TG @128K. Gate on #66 + main PASS.
 - 2026-12-11 · **078 merged (#64)**, server LAN review (Opus, D27): API key enforced on 52 of 55 routes (only `/health`, `/v1/health`,
   web UI statics open; unknown paths and the `/v1/realtime` WebSocket need it), checked before the body is read; key only in the env
   (not argv, `/props`, `/slots`, `/models`; log shows the last 4 chars). **Fixed:** key compare is now constant-time over every key
@@ -417,7 +423,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 038 op-profile-for-kit | pi | #36 | **merged** |
 | 039 long-prefill (Opus) | claude | #34 | **merged** |
 | 040 numa-aware-repack (Opus) | claude | #42 | **merged** |
-| 041 fa-decode-kv-split | – | – | starting |
+| 041 fa-decode-kv-split | pi | #66 | **merged** |
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
 | 045 iq4-q4_0-pp-gemm | pi | #39 | **merged** |
@@ -428,7 +434,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
 | 055 kv-placement (Opus) | claude | #57 | closed, landed via #62 |
 | 076 numa-plan-kv-engram (Opus) | claude | #62 | **merged** |
-| 077 graph-reference-review (Opus) | claude | – | running (retry after start failure) |
+| 077 graph-reference-review (Opus) | claude | #67 | gating (GLM indexer k-norm eps fix) |
 | 078 server-lan-review (Opus) | claude | #64 | **merged** |
 | 056 numa-review (Opus) | claude | #63 | **merged** |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
