@@ -5,6 +5,14 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **067 merged (#53)**: `--numa replicate` now plans placement at load (dense replicas, packed when the layout supports
+  it; expert row-shards; single-copy tables interleaved; x1 fallback), using the real allocation sizes, and **refuses before any
+  allocation** when a node's planned bytes exceed its free RAM − 5 % − a KV reserve. Weights are resident under the plan (lazy off).
+  `--numa-plan-dry-run` prints the plan; env switches override and log. Dry-run DSV4.1 d26 131 GB/node, GLM-5.3 q4k 112 GB/node
+  (of ≈ 243 GB). Logits byte-identical vs the old env policy (fake 1/2/4, SDE, QEMU `-numa` smoke). Orchestrator fixed the #52 test
+  expectation for the resident Engram table (60f69c1). Gate on #53 + main PASS (585/585 SDE). #57 (055) reconciles via task 076.
+- 2026-12-11 · `src/CMakeLists.txt`: `POSITION_INDEPENDENT_CODE` for the numa-plan / tune-profile static cores (af04dfe): Linux
+  shared-library builds failed to link (lane 055). Not re-verified on Linux yet (Athlon busy with 029).
 - 2026-12-11 · **073 merged (#56)**: `docs/research/perf-budget-v2.md` + cost model matched to main (#42/#49/#31/#35/#47/#50/#51/#45).
   **Modelled (D30): DSV4.1 d26 8.43 t/s TG @128K/32T (91 % of the 9.31 byte ideal), GLM-5.3 q4k 3.79 t/s (75 %, was 2.40 before
   #49); cold PP @128K: 62.1 / 13.6 t/s → TTFT 35 min / 2.7 h.** 64 threads (HT) is slower in the model (FA head split). Next levers:
@@ -379,7 +387,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 050 dsv41-drift (Opus) | claude | #43 | **merged** (not a bug) |
 | 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
 | 055 kv-placement (Opus) | claude | #57 | done; conflicts with #53 → task 076 reconciles |
-| 076 numa-plan-kv-engram (Opus) | – | – | spec; after #53 |
+| 076 numa-plan-kv-engram (Opus) | claude | – | running |
 | 056 numa-review (Opus) | – | – | starting |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
@@ -390,8 +398,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 064 perf-budget-audit (Codex) | codex | #48 | **merged** |
 | 065 kernel-margin-audit (Codex) | codex | #45 | **merged** |
 | 066 rmsnorm-quant-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
-| 067 numa-plan-at-load (Sol) | codex | #53 | re-gating with test fix |
-| 068 q4k-pp-gemm (Sol) | codex | – | starting |
+| 067 numa-plan-at-load (Sol) | codex | #53 | **merged** |
+| 068 q4k-pp-gemm (Sol) | codex | #58 | gating after 075 (orchestrator added the 075 MMID rule, 8bde286) |
 | 069 q6k-numa-opt-in (Sol) | codex | #54 | **merged** |
 | 070 indexer-tg-tiling (Sol) | codex | #55 | closed unmerged (< 1 %) |
 | 071 numa-spec-invariance (Sol) | codex | – | starting |
