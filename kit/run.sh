@@ -590,7 +590,20 @@ stage_tune() {
     local schema=""
     schema=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema"))' \
         "$OUT/profile.json" 2>/dev/null)
-    st OK "report/profile.json written (schema ${schema:-?})"
+    # task 033: also write it where the engine and kit/serve.sh pick it up automatically
+    # (--tune-profile / LLAMA_TUNE_PROFILE; ignored by git)
+    if cp "$OUT/profile.json" "$KIT_DIR/profile.json" 2>/dev/null; then
+        logf "copied the profile to $KIT_DIR/profile.json (engine default location)"
+    else
+        logf "warning: cannot write $KIT_DIR/profile.json; pass --tune-profile yourself"
+    fi
+    local tuning=""
+    tuning=$("$PY" -c 'import json,sys
+p = json.load(open(sys.argv[1])).get("tuning") or {}
+print("tuning:", ", ".join(f"{k}={p[k]}" for k in ("threads_per_node","ht_tg","ht_pp","numa_mode","barrier","prefetch_bytes") if k in p))' \
+        "$OUT/profile.json" 2>/dev/null)
+    [ -n "$tuning" ] && logf "$tuning"
+    st OK "report/profile.json written (schema ${schema:-?}${tuning:+; ${tuning#tuning: }})"
 }
 
 stage_bench() {
@@ -702,6 +715,29 @@ stage_bench() {
 stage_server() {
     local env_file=$ROOT/kit/server.env
     local host ip_fallback=0
+    # task 033: when the tune stage measured a thread count, the server env starts from it
+    # (threads_per_node x nodes for TG, and the PP number); otherwise nproc
+    local prof_threads="" prof_batch="" pt=""
+    if [ -f "$KIT_DIR/profile.json" ] && [ -n "$PY" ]; then
+        pt=$("$PY" - "$KIT_DIR/profile.json" <<'PYEOF' 2>/dev/null
+import json, sys
+p = json.load(open(sys.argv[1]))
+t = p.get("tuning") or {}
+n = len(p.get("topology", {}).get("nodes", [])) or 1
+tpn = t.get("threads_per_node") or 0
+if not tpn:
+    print("")
+else:
+    per = 2 * tpn if t.get("ht_pp") == 1 else tpn
+    print("%d %d" % (tpn * n, per * n))
+PYEOF
+)
+        if [ -n "$pt" ]; then
+            prof_threads=${pt%% *}
+            prof_batch=${pt##* }
+            logf "server env: threads from the machine profile (TG $prof_threads, PP $prof_batch)"
+        fi
+    fi
     host=$(primary_ip)
     if [ -z "$host" ]; then host="127.0.0.1"; ip_fallback=1; fi
 
@@ -713,7 +749,8 @@ stage_server() {
         "LLAMA_HOST=$host"
         "LLAMA_PORT=8080"
         "LLAMA_CTX=131072"   # D2: 128K-256K must stay fast; KV is small (DSV4.1 ~890 B/token)
-        "LLAMA_THREADS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)"
+        "LLAMA_THREADS=${prof_threads:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}"
+        "LLAMA_THREADS_BATCH=${prof_batch}"
         'LLAMA_EXTRA_ARGS="-ctk q8_0 -ctv q8_0"'
         # Task 036 proposal (not applied here, needs an owner decision on slot count vs context):
         #   LLAMA_CTX=393216  (3 slots x 131072, or 786432 for 256K per stream) with `-np 3` in
