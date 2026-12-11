@@ -6019,6 +6019,31 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
     }
 };
 
+struct test_dsv4_hc_mix : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    test_dsv4_hc_mix(int64_t n_embd, int64_t n_tokens) : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    std::string vars() override { return VARS_TO_STR2(n_embd, n_tokens); }
+
+    double max_nmse_err(ggml_backend_t) override { return 1e-9; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * fn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc*n_embd, 24);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24);
+        ggml_set_name(x, "x");
+        ggml_set_name(fn, "fn");
+        ggml_set_name(scale, "scale");
+        ggml_set_name(base, "base");
+        out = ggml_dsv4_hc_mix(ctx, x, fn, scale, base, 1e-6f, 1e-6f, 20);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_hc;
@@ -13727,6 +13752,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 20));
+
+    // DSV4_HC_MIX: cover the split-dot path, non-vector tails, and independent prompt tokens.
+    for (int64_t n_tokens : {1, 2, 7, 64}) {
+        test_cases.emplace_back(new test_dsv4_hc_mix(33, n_tokens));
+        test_cases.emplace_back(new test_dsv4_hc_mix(128, n_tokens));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_mix(5120, 1));
     // production n_iter (DeepSeek-V4 uses 20) across batch sizes that cross
     // subgroup and workgroup boundaries; 1 = single-token decode
     for (int64_t n_tokens : {1, 256, 336, 512, 513, 1024, 2048}) {
