@@ -79,6 +79,10 @@ scripts/kld.sh --ref-bin .dev/build-ref/bin --test-bin .dev/build-ref/bin \
 # numerics of the SNB build vs the scalar reference build (float path: expect ~0)
 scripts/kld.sh --ref-bin .dev/build-ref/bin --test-bin .dev/build-snb/bin \
     --model ../.dev/models/tiny/tiny-deepseek41-f32.gguf --mode numerics
+# prompt-prefix reuse end to end (append, checkpoint, cache-ram, slot file, --cache-reuse);
+# ~2 min per model, servers on loopback, 5/5 cases must pass (task 049)
+scripts/oracle-run.sh -- python scripts/prefix-cache-check.py \
+    --model ../.dev/models/tiny/tiny-deepseek41-f32-q8_0.gguf
 ```
 
 The model dir is shared, so lanes must not write there except through the generator
