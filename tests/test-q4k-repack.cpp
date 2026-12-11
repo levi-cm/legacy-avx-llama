@@ -263,6 +263,68 @@ static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m,
 }
 
 // shapes the repack must refuse (row count not a multiple of 4): the loader then keeps them in the plain buffer
+
+// Batch invariance (D1 spec decoding, #27 GGML_CPU_BATCH_INVARIANT_N): a matmul with m > 1 columns must give the same
+// result per column as m = 1, bit for bit, or greedy speculative verification diverges from plain decoding. The
+// repacked GEMV computes every output element as an independent dot product over the 256-blocks, so this must hold
+// for any column count (the 1..4 / > 4 column chunking only changes which call does the work).
+static bool check_batch_invariance(test_ctx & tc, int64_t k, int64_t n, int64_t m) {
+    ggml_init_params ip = { 16 * ggml_tensor_overhead() + 4 * ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);  // weights (repack buffer)
+    ggml_context * ctx   = ggml_init(ip);  // activations, outputs, graph
+    ggml_tensor * w   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q4_K, k, n);
+    ggml_tensor * x1  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+    ggml_tensor * xm  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+    ggml_tensor * op1 = ggml_mul_mat(ctx, w, x1);
+    ggml_tensor * opm = ggml_mul_mat(ctx, w, xm);
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, tc.repack_buft);
+    ggml_backend_buffer_t buf   = ggml_backend_alloc_ctx_tensors(ctx, tc.backend);
+
+    bool ok = w->extra != nullptr;
+    if (ok) {
+        const std::vector<uint8_t> wq = random_q4_K(k, n);
+        ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
+        const std::vector<float> v = random_f32(k);
+        std::vector<float> xmv(k * m);
+        for (int64_t c = 0; c < m; ++c) {
+            memcpy(xmv.data() + c * k, v.data(), k * sizeof(float));  // identical columns
+        }
+        ggml_backend_tensor_set(x1, v.data(),    0, v.size() * sizeof(float));
+        ggml_backend_tensor_set(xm, xmv.data(),  0, xmv.size() * sizeof(float));
+
+        auto compute = [&](ggml_tensor * op) {
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, op);
+            GGML_ASSERT(ggml_backend_graph_compute(tc.backend, gf) == GGML_STATUS_SUCCESS);
+            std::vector<float> out(ggml_nelements(op));
+            ggml_backend_tensor_get(op, out.data(), 0, out.size() * sizeof(float));
+            return out;
+        };
+        const std::vector<float> o1 = compute(op1);
+        const std::vector<float> om = compute(opm);
+        int64_t n_diff = 0;
+        for (int64_t c = 0; c < m; ++c) {
+            for (int64_t r = 0; r < n; ++r) {
+                if (om[c * n + r] != o1[r]) {
+                    n_diff++;
+                }
+            }
+        }
+        ok = n_diff == 0;
+        printf("  %-72s m=1 vs m=%lld: %lld of %lld differ  %s\n",
+               ("batch invariant k=" + std::to_string(k) + " n=" + std::to_string(n)).c_str(), (long long) m,
+               (long long) n_diff, (long long) (m * n), ok ? "OK" : "FAIL");
+    } else {
+        printf("  %-72s FAIL (not repacked)\n", "batch invariant");
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx);
+    ggml_free(ctx_w);
+    return ok;
+}
+
 static bool check_unsupported(test_ctx & tc, int64_t k, int64_t n) {
     ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx_w = ggml_init(ip);
@@ -344,6 +406,12 @@ int main(int argc, char ** argv) {
     tally(run_case(tc, true, 256, 64, 9, 1, 8, 2, 1, false, true));
     tally(run_case(tc, true, 512, 36, 9, 1, 8, 2, 2, false, true));
     tally(run_case(tc, true, 1024, 128, 7, 1, 16, 4, 1, false, true));
+
+    // spec-decoding batch invariance: m = 1..17 must match m = 1 bit for bit (the > 4 column chunking too)
+    tally(check_batch_invariance(tc, 1536, 576, 2));
+    tally(check_batch_invariance(tc, 1536, 576, 9));
+    tally(check_batch_invariance(tc, 1024, 128, 16));
+    tally(check_batch_invariance(tc, 768, 36, 17));
 
     tally(check_unsupported(tc, 256, 6));
     tally(check_unsupported(tc, 512, 2));
