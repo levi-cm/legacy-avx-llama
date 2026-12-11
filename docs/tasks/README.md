@@ -144,7 +144,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 051 | expert-prefetch | M2 | (029) — Opus | merged #40 (no code) |
 | 055 | kv-placement | M2 | (018, 029, 041) — Opus | open |
 | 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | open |
-| 058 | upstream-scan | B | — Opus | open |
+| 058 | upstream-scan | B | — Opus | merged #41 |
 | 059 | mhc-mix-fusion | M2 | (050, 013/020) — Opus | spec, after 050 |
 | 060 | r4-shard-opt-in | M2 | (040, 029, 025, 033) | spec, after 040 |
 | 061 | tbo-subset-trim | infra | (011, 023) — Codex | open |
