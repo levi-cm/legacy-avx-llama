@@ -84,3 +84,10 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
+
+Repacked kernels (task 023): `test-backend-ops -b CPU --repack -o MUL_MAT,MUL_MAT_ID -p 'type_a=mxfp4'`
+(env `GGML_TEST_REPACK=1`) allocates the MUL_MAT/MUL_MAT_ID src0 weights in the CPU extra (repack) buffer
+types, like the model loader, and compares them against the plain buffer + `use_ref` reference. The run prints
+how many cases really ran repacked and why the others did not, and fails when a type with a repack path got no
+repacked case. `GGML_TEST_REPACK_VERBOSE=1` prints the decision per node. Wire it into `scripts/tbo.sh` when
+task 007 lands.
