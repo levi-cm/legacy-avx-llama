@@ -151,31 +151,70 @@ weights = 0.563 cycles/weight, still under the budget), and the NUMA/fusion work
 work on the same core. It also means the Q8_0 GEMV will not become the p0 bottleneck once the
 MXFP4 kernel (task 008) and the fusion pass land.
 
-## 6. n > 4 (PP) fallback [verified]
+## 6. n > 4 (PP) [verified]
 
-`MUL_MAT` with more than 4 columns streams the same weights once and dequantizes 4 rows at a time
-into an 8 KB fp32 tile (k-chunk 512), then does a plain fp32 dot per column, reusing the tile for
-every column. That keeps DRAM traffic at one read of the weights (it never re-reads a block per
-column group), runs at ~10 MAC/cycle (fp32 8 MAC/cycle + 0.002 uops/MAC of dequant when ncols is
-large), i.e. not slower than the baseline Q8_0 PP path (~6-7 MAC/cycle), and it uses the exact F32
-activations instead of quantizing them to Q8_0. A real SNB Q8_0 GEMM (int8, `paddw`-chained) is the
+`MUL_MAT` with more than 4 columns runs the **same int8 arithmetic, one column at a time**: for a
+row group the weights are fetched once from DRAM and then reused from L1 (nb x 144 B, 23 KB at
+k = 5120) for every further column, the activation side is the same Q8_0_A4 pack, and the
+accumulator is one `__m128` (one lane per row) per column. So PP keeps the baseline's numerics
+(int8 x int8, same per-block scales, same `from_float` activations) instead of, say, dequantizing
+the weights to fp32 and using exact F32 activations — the latter was implemented first and measured:
+it moved the mean KLD on SmolLM2-135M-Q8_0 to **0.0034** (activation quantization removed, i.e. a
+quality change), which this kernel does not do (see §7 and the PR).
+
+Cost per (column, block): 16 loads + 8 `pabsb` + 8 `psignb` + 8 `pmaddubsw` + 8 `pmaddwd` +
+7 `vpaddd` + cvt/2x mul/add ~ 59 uops per 128 weight-uses = 0.46 uops/weight-use, i.e. ~8.7 MAC
+per cycle per core — not slower than the baseline Q8_0 PP path (~6-7 MAC/cycle), and it reads every
+weight byte once from DRAM. A proper SNB int8 GEMM (multi-column blocking, `paddw`-chained) is the
 Wave C "PP GEMM" task, not this one.
+
+Scratch: the Q8_0_A4 pack costs 132 B per block per column (4x the 34 B of a plain Q8_0 row), so the
+work buffer is ~4x upstream's for a big batch (43 MB at ncols = 2048, k = 5120). It is one
+allocation per graph; a leaner PP activation layout is a follow-up.
 
 ## 7. Numerics [verified]
 
 * Weight quants and scales: **identical values** — the repack is a permutation plus an exact fp16 ->
-  fp32 widening (`tests/test-q8-0-tg-snb.cpp` checks every byte of every repacked block against the
-  source `block_q8_0`).
+  fp32 widening. `tests/test-q8-0-tg-snb.cpp` checks every byte of every repacked block against the
+  source `block_q8_0`, and `GGML_CPU_SNB_Q8_0_TRACE=1` re-checks the first 4 rows of every tensor
+  **at load, against the bytes the loader hands to `set_tensor`** (all 211 Q8_0 tensors of
+  SmolLM2-135M-Q8_0: 0 mismatches).
 * Activation quants: produced by the same `from_float`, so bit-identical to the baseline; the block
-  scale is fp32 (baseline: fp16), which is strictly more accurate and bit-identical when the fp16
-  value is exact.
-* Summation order: the block dot is exact in int32 and is multiplied by `dx·dy` **once per block**
-  in fp32; the baseline splits it into 4 int32 lanes, multiplies each by `dx·dy` and folds 8 lanes at
-  the end. Measured on the test's random matrices: the new kernel deviates from the baseline's
-  rounding by **mean 4e-8, max 2e-7 relative** (magnitude-scaled), and from the exact double
-  reference by ≤ 2e-6 (the fp32 accumulation of nb block terms). The PP fallback deviates from the
-  exact double reference by ≤ 2e-6 as well.
-* Model level: see the PR body (mean KLD vs the same binary with `GGML_CPU_DISABLE_SNB_Q8_0=1`).
+  scale is kept as fp32 (baseline: fp16). It is the same value (exact widening), so this is not a
+  precision change.
+* Summation order: the block dot is exact in int32 and multiplied by `dx·dy` **once per block** in
+  fp32; the baseline splits it into 4 int32 lanes, multiplies each by `dx·dy` and folds 8 lanes at
+  the end. Measured: **max 2.4e-8 relative** (magnitude-scaled), i.e. one fp32 ulp.
+* Op level, through the shipped path (`ggml-cpu.dll` + `CPU_SNB_Q8_0`, compared with the plain CPU
+  buffer in the same process, every row and column of 11 shapes incl. all SmolLM2-135M shapes,
+  n = 1, 2, 8, and a `view` of the weight): **max 7.7e-8** relative.
+* Model level (`llama-perplexity --kl-divergence`, same binary, `GGML_CPU_DISABLE_SNB_Q8_0=1`):
+
+  | model | mode | mean KLD | max KLD |
+  |---|---|---|---|
+  | SmolLM2-135M-Instruct-Q8_0 | TG (`-b 1 -ub 1`) | **1e-6** | 4.2e-5 |
+  | SmolLM2-135M-Instruct-Q8_0 | PP (`-b 512 -ub 512`) | **0.000000** | 4.5e-5 |
+  | tiny-llama / deepseek41 / glm-dsa / qwen3moe `-f32-q8_0` | `-c 64 --chunks 2` | **0.00000**, 100 % same top-p | — |
+  | control: baseline vs itself | | 1e-6 | 4.2e-5 |
+
+  i.e. the repacked path is indistinguishable from the plain path at the resolution of the KLD
+  harness (the 1e-6/4e-5 floor comes from the uint16 log-prob file).
+
+### 7.1 Two integration traps that cost the most time here
+
+1. **Tied embeddings.** llama.cpp shares one tensor between the token embedding (`GET_ROWS`) and the
+   output projection (`MUL_MAT`) and, for the output role, reads it through a **`view`**. A `view`
+   does not copy `extra` from its source, so an `is_this_my_buffer(t)` test that looks at
+   `t->extra` silently sends the op back to the plain path — which then reads the R4 layout as
+   `block_q8_0` and produces *garbage that still looks plausible* (mean KLD 0.005, 0.08 nats per
+   log-prob, top-1 unchanged). `snb_q8_0_is_ours()` therefore follows `view_src`, `GET_ROWS` is
+   implemented for the R4 layout (`snb_q8_0_dequant_row`, bit-exact), and any op on a repacked
+   tensor that this file cannot compute is a hard `GGML_ABORT` instead of a silent fallback.
+2. **Views beyond offset 0 cannot work** with a group-major layout: `view_offs` is computed with the
+   tensor's plain `nb[1]` (34 B per 32 values), while a row group here is 144 B per 4 rows, so the
+   byte offsets do not line up. Only `view_offs == 0` (same rows from the start) is supported;
+   anything else aborts (and `supports_op` refuses it). A `view_offs`-aware `nb[1]` would need a
+   different layout (row-major), which would lose the 4-row interleave.
 
 ## 8. What is not verified here
 

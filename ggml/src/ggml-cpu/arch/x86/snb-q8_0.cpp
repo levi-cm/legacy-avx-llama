@@ -30,10 +30,27 @@
 #include "snb-q8_0.h"
 #include "snb-q8_0-gemv.h"
 
+#include <cmath>
 #include <cstdlib>
+#include <vector>
 #include <cstring>
 
 #if defined(__AVX__) && !defined(__AVX2__)
+
+// A repacked tensor can also be reached through a view (a view has no `extra` of its own), so the
+// "is this ours" test has to follow view_src -- otherwise the plain path would read the R4 layout as
+// block_q8_0 and produce silent garbage. This was a real bug: with tied embeddings the output
+// projection is ggml_mul_mat() on a view of the repacked token_embd tensor.
+static bool snb_q8_0_is_ours(const ggml_tensor * t) {
+    if (t == nullptr || t->buffer == nullptr || t->buffer->buft != ggml_backend_cpu_snb_q8_0_buffer_type()) {
+        return false;
+    }
+    if (t->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    const ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
+    return base->extra != nullptr;
+}
 
 namespace {
 
@@ -42,15 +59,16 @@ namespace {
 class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
   public:
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) override {
+        if (op->op == GGML_OP_GET_ROWS) {
+            size = 0;   // dequantizes straight into dst
+            return true;
+        }
         if (op->op != GGML_OP_MUL_MAT || op->src[0]->type != GGML_TYPE_Q8_0) {
             return false;
         }
         const int64_t k     = op->src[0]->ne[0];
         const int64_t ncols = op->src[1]->ne[1];
-        if (ncols > 4) {
-            size = 0;   // PP fallback dequantizes into a stack tile
-            return true;
-        }
+        // Activation pack (Q8_0_A4) for every column, plus one quantizer scratch per thread.
         size = (size_t) ncols * snb_q8_0_act_col_stride(k) +
                (size_t) n_threads * snb_q8_0_act_scratch_bytes(k);
         return true;
@@ -60,7 +78,40 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
 
+        if (op->op == GGML_OP_GET_ROWS) {
+            // Tied embeddings: llama.cpp shares one tensor between GET_ROWS (input embedding) and
+            // the output MUL_MAT, so the repacked tensor is read by both ops (see the header).
+            if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            ggml_tensor * dst = op;   // for GGML_TENSOR_BINARY_OP_LOCALS
+            GGML_TENSOR_BINARY_OP_LOCALS
+            GGML_ASSERT(ne0 == ne00);
+            GGML_ASSERT(nb00 == sizeof(block_q8_0));
+            GGML_ASSERT(nb01 == ggml_row_size(GGML_TYPE_Q8_0, ne00));
+
+            const int64_t nr = ggml_nelements(src1);
+            const int     ith = params->ith;
+            const int     nth = params->nth;
+            for (int64_t i = ith; i < nr; i += nth) {
+                const int64_t i12 = i / (ne11 * ne10);
+                const int64_t i11 = (i - i12 * ne11 * ne10) / ne10;
+                const int64_t i10 = (i - i12 * ne11 * ne10 - i11 * ne10);
+                const int64_t row = *(const int32_t *) ((const char *) src1->data + i10 * nb10 + i11 * nb11 + i12 * nb12);
+                GGML_ASSERT(row >= 0 && row < ne01);
+                snb_q8_0_dequant_row(ne00, (const uint8_t *) src0->data, row,
+                                     (float *) ((char *) op->data + i10 * nb1 + i11 * nb2 + i12 * nb3));
+            }
+            return true;
+        }
         if (op->op != GGML_OP_MUL_MAT || src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32) {
+            // A repacked tensor can only be read by the kernels in this file: if some other op reaches
+            // it, the plain path would read the R4 layout as block_q8_0 (silent garbage). Fail loudly.
+            if (snb_q8_0_is_ours(op->src[0])) {
+                GGML_ABORT("[snb-q8-0] op %s on repacked tensor %s (src0 %s, src1 %s, dst %s) is not handled",
+                           ggml_op_name(op->op), src0->name, ggml_type_name(src0->type),
+                           ggml_type_name(src1->type), ggml_type_name(op->type));
+            }
             return false;
         }
 
@@ -75,6 +126,10 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
         const int64_t ncols = ne11;   // activation columns (tokens)
 
         GGML_ASSERT(k % SNB_Q8_0_QK == 0);
+        if (src0->view_src != nullptr && src0->view_offs != 0) {
+            GGML_ABORT("[snb-q8-0] MUL_MAT on a row view of a repacked tensor (view_offs=%zu, %s) is not supported",
+                       src0->view_offs, src0->name);
+        }
         GGML_ASSERT(ne0 == nrows && ne1 == ncols && ne2 == ne12 && ne3 == ne13);
         GGML_ASSERT(nb00 == sizeof(block_q8_0));   // ggml_type_size(Q8_0): d + 32 quants
         GGML_ASSERT(nb01 == ggml_row_size(GGML_TYPE_Q8_0, k));
@@ -90,31 +145,31 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
 
         const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
 
+        for (int64_t i13 = 0; i13 < ne13; ++i13) {
         for (int64_t i12 = 0; i12 < ne12; ++i12) {
-            const float * x   = (const float *) ((const char *) src1->data + i12 * nb12);
-            float *       out = (float *)       ((char *)       op->data   + i12 * nb2);
+            const float * x   = (const float *) ((const char *) src1->data + i13 * nb13 + i12 * nb12);
+            float *       out = (float *)       ((char *)       op->data   + i13 * nb3  + i12 * nb2);
+
+            uint8_t * act     = (uint8_t *) params->wdata;
+            uint8_t * scratch = act + (size_t) ncols * act_stride +
+                                (size_t) ith * snb_q8_0_act_scratch_bytes(k);
+
+            for (int64_t c = ith; c < ncols; c += nth) {
+                snb_q8_0_pack_act(k, (const float *) ((const char *) x + c * nb11),
+                                  act + (size_t) c * act_stride, scratch, from_float);
+            }
+            ggml_barrier(params->threadpool);
 
             if (ncols <= 4) {
-                uint8_t * act     = (uint8_t *) params->wdata;
-                uint8_t * scratch = act + (size_t) ncols * act_stride +
-                                    (size_t) ith * snb_q8_0_act_scratch_bytes(k);
-
-                for (int64_t c = ith; c < ncols; c += nth) {
-                    snb_q8_0_pack_act(k, (const float *) ((const char *) x + c * nb11),
-                                      act + (size_t) c * act_stride, scratch, from_float);
-                }
-                ggml_barrier(params->threadpool);
-
-                const uint8_t * act_col[4] = {
-                    act, act + act_stride, act + 2 * act_stride, act + 3 * act_stride,
-                };
-                snb_q8_0_gemv(k, nrows, (int) ncols, w, act_col, act_stride, out, dst_col,
+                snb_q8_0_gemv(k, nrows, (int) ncols, w, act, act_stride, out, dst_col,
                               row_begin, row_end);
-
-                ggml_barrier(params->threadpool);
             } else {
-                snb_q8_0_gemm_f32(k, nrows, ncols, w, x, nb11, out, dst_col, row_begin, row_end);
+                snb_q8_0_gemm_q8(k, nrows, ncols, w, act, act_stride, out, dst_col,
+                                 row_begin, row_end);
             }
+
+            ggml_barrier(params->threadpool);
+        }
         }
 
         return true;
@@ -128,14 +183,25 @@ snb_q8_0_tensor_traits & snb_q8_0_traits() {
 
 class snb_q8_0_extra_buffer_type : public ggml::cpu::extra_buffer_type {
     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
-        if (op->op != GGML_OP_MUL_MAT) {
-            // GGML_OP_MUL_MAT_ID deliberately unsupported: Q8_0 experts stay on the plain path.
-            return false;
-        }
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
 
-        if (!src0->buffer || src0->buffer->buft != ggml_backend_cpu_snb_q8_0_buffer_type()) {
+        if (!snb_q8_0_is_ours(src0)) {
+            return false;
+        }
+        if (src0->view_src != nullptr && src0->view_offs != 0) {
+            // Q8_0_R4 is group-major, so a view that starts at a row offset cannot be addressed with
+            // the tensor's own nb[1] (the plain Q8_0 row size). A view at offset 0 (same rows from
+            // the start) is fine; anything else is refused here and rejected loudly in compute.
+            return false;
+        }
+        if (op->op == GGML_OP_GET_ROWS) {
+            // a tied token embedding is also the output projection: GET_ROWS must keep working
+            return src0->type == GGML_TYPE_Q8_0 && ggml_n_dims(src0) == 2 &&
+                   src1->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32;
+        }
+        if (op->op != GGML_OP_MUL_MAT) {
+            // GGML_OP_MUL_MAT_ID deliberately unsupported: Q8_0 experts stay on the plain path.
             return false;
         }
         if (src0->type != GGML_TYPE_Q8_0 || ggml_n_dims(src0) != 2) {
@@ -160,9 +226,8 @@ class snb_q8_0_extra_buffer_type : public ggml::cpu::extra_buffer_type {
     }
 
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
-        if (op->op == GGML_OP_MUL_MAT && op->src[0]->buffer &&
-            op->src[0]->buffer->buft == ggml_backend_cpu_snb_q8_0_buffer_type() &&
-            op->src[0]->type == GGML_TYPE_Q8_0) {
+        // only for tensors this buffer type actually repacked (`extra` set in init_tensor)
+        if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_GET_ROWS) && snb_q8_0_is_ours(op->src[0])) {
             return &snb_q8_0_traits();
         }
         return nullptr;
@@ -171,9 +236,29 @@ class snb_q8_0_extra_buffer_type : public ggml::cpu::extra_buffer_type {
 
 }  // namespace
 
+static bool snb_q8_0_tensor_enabled(const ggml_tensor * tensor) {
+    if (tensor->type != GGML_TYPE_Q8_0 || ggml_n_dims(tensor) != 2) {
+        return false;
+    }
+    // debugging aid: GGML_CPU_SNB_Q8_0_SKIP=<substring> leaves matching tensors on the plain path
+    static const char * skip = getenv("GGML_CPU_SNB_Q8_0_SKIP");
+    if (skip != nullptr && skip[0] != '\0' && tensor->name[0] != '\0' && strstr(tensor->name, skip) != nullptr) {
+        return false;
+    }
+    return true;
+}
+
 static enum ggml_status ggml_backend_cpu_snb_q8_0_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     // The layout needs (k, nrows) only, so there is no per-tensor state; `extra` marks "repack".
-    tensor->extra = (tensor->type == GGML_TYPE_Q8_0 && ggml_n_dims(tensor) == 2) ? &snb_q8_0_traits() : nullptr;
+    tensor->extra = snb_q8_0_tensor_enabled(tensor) ? &snb_q8_0_traits() : nullptr;
+
+    static const char * trace = getenv("GGML_CPU_SNB_Q8_0_TRACE");
+    if (trace != nullptr) {
+        GGML_LOG_INFO("[snb-q8-0] %-40s %s ne=[%lld, %lld] bytes=%zu -> %zu %s\n", tensor->name,
+                      ggml_type_name(tensor->type), (long long) tensor->ne[0], (long long) tensor->ne[1],
+                      ggml_nbytes(tensor), ggml_backend_buft_get_alloc_size(buffer->buft, tensor),
+                      tensor->extra ? "repacked" : "plain copy");
+    }
     GGML_UNUSED(buffer);
     return GGML_STATUS_SUCCESS;
 }
@@ -186,6 +271,38 @@ static void ggml_backend_cpu_snb_q8_0_buffer_set_tensor(ggml_backend_buffer_t bu
 
     if (tensor->extra != nullptr) {
         snb_q8_0_repack(tensor->ne[0], tensor->ne[1], data, tensor->data);
+
+        // debug: check the repack against the bytes the loader just gave us (first 4 rows)
+        static const char * trace = getenv("GGML_CPU_SNB_Q8_0_TRACE");
+        if (trace != nullptr) {
+            const int64_t k     = tensor->ne[0];
+            const int64_t nb    = k / SNB_Q8_0_QK;
+            const size_t  srow  = (size_t) nb * 34;
+            int64_t       nbad  = 0;
+            std::vector<float> row((size_t) k);
+            std::vector<float> want((size_t) k);
+            const int64_t nchk = tensor->ne[1] < 4 ? tensor->ne[1] : 4;
+            for (int64_t r = 0; r < nchk; ++r) {
+                snb_q8_0_dequant_row(k, (const uint8_t *) tensor->data, r, row.data());
+                const uint8_t * src = (const uint8_t *) data + (size_t) r * srow;
+                for (int64_t b = 0; b < nb; ++b) {
+                    uint16_t h;
+                    memcpy(&h, src + 34 * b, 2);
+                    float dt[4];
+                    _mm_storeu_ps(dt, ggml_snb_f16_to_f32_x4(&h));
+                    const float d = dt[0];
+                    for (int j = 0; j < 32; ++j) {
+                        const float w = (float) (int8_t) src[34 * b + 2 + j] * d;
+                        if (row[(size_t) (32 * b + j)] != w) {
+                            nbad++;
+                        }
+                    }
+                }
+            }
+            GGML_LOG_INFO("[snb-q8-0] set %-32s k=%lld rows=%lld self-check: %s (%lld mismatches)%s", tensor->name,
+                          (long long) k, (long long) tensor->ne[1], nbad == 0 ? "OK" : "MISMATCH",
+                          (long long) nbad, "\n");
+        }
     } else {
         memcpy(tensor->data, data, size);
     }
