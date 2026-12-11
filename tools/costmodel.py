@@ -340,6 +340,7 @@ class Model:
     notes: list[str] = field(default_factory=list)
     topk: int = 0                 # routed experts used per token
     n_experts: int = 0            # routed experts in the model
+    moe_inter: int = 0            # routed expert intermediate size (SwiGLU width; task 032 cross-node term)
     attn_macs_per_position: float = 0.0   # QK + PV MACs per attended position, per layer
     extra: dict = field(default_factory=dict)
 
@@ -471,7 +472,7 @@ def ds_v41_from_config(cfg: dict, source: str, key: str = "dsv41") -> Model:
                  nl, nl, 0, h, vocab, comps, kv, native,
                  engram_table_rows=float(sum(engram_rows)),
                  engram_table_row_elems=float(engram_hd), notes=notes,
-                 topk=topk, n_experts=n_routed,
+                 topk=topk, n_experts=n_routed, moe_inter=moe_i,
                  attn_macs_per_position=float(heads * (kv_lat + kv_lat)))
 
 
@@ -545,7 +546,7 @@ def glm53_from_config(cfg: dict, source: str, key: str = "glm53") -> Model:
     ]
     return Model(key, "GLM-5.3", cfg.get("model_type", "glm_moe_dsa"), source, nl,
                  moe_layers, dense_layers, h, vocab, comps, kv, native, notes=notes,
-                 topk=topk, n_experts=n_routed,
+                 topk=topk, n_experts=n_routed, moe_inter=moe_i,
                  attn_macs_per_position=float(heads * (kv_lora + rope + kv_lora)))
 
 
@@ -593,7 +594,7 @@ def generic_hf_from_config(cfg: dict, source: str, key: str = "generic") -> Mode
     notes = [f"generic HF arch {cfg.get('model_type')!r}: GQA attention, dense KV, no sparse index"]
     return Model(key, cfg.get("model_type", "generic"), cfg.get("model_type", "generic"), source,
                  nl, moe_layers, dense_layers, h, vocab, comps, kv, native, notes=notes,
-                 topk=topk, n_experts=n_routed,
+                 topk=topk, n_experts=n_routed, moe_inter=moe_i,
                  attn_macs_per_position=float(heads * (head_dim + head_dim)))
 
 
@@ -771,6 +772,7 @@ def gguf_from_header(path: Path, key: str = "gguf") -> Model:
 
     m = Model(key, arch, arch, f"gguf:{path.name}", n_layers, moe_layers, dense_layers, h,
               vocab, comps, kv, native, notes=notes, topk=n_used, n_experts=n_expert,
+              moe_inter=int(meta("expert_feed_forward_length", 0) or 0),
               attn_macs_per_position=float(n_heads * (k_dim + v_dim)))
     m.extra = {"n_expert": n_expert, "n_used": n_used, "n_heads": n_heads,
                "n_kv_heads": n_kv_heads, "head_dim": k_dim, "tensors": len(reader.tensors)}
@@ -1485,6 +1487,22 @@ def max_load_per_layer(n_experts: int, topk: int, nodes: int, replicas: int,
     return mc_max_load(n_experts, topk, nodes, r, policy, prior, zipf, samples, seed)
 
 
+def swiglu_act_bytes(cost: Cost) -> float:
+    """fp32 SwiGLU activation per token over all MoE layers: what `down` reads per layer (top-k x moe_inter x 4 B).
+
+    Task 032 (`expert_rows`): node k computes rows R_k of gate/up, so it produces 1/N of each SwiGLU vector;
+    `down` (split by its output rows) reads the whole vector on every node -> (N-1)/N of it crosses QPI per node.
+    """
+    m = cost.model
+    inter = m.moe_inter
+    if not inter and m.topk and m.hidden:
+        c = m.comp("experts")
+        layers = m.n_moe_layers or m.n_layers
+        if c is not None and layers:
+            inter = int(c.params / (layers * m.topk * 3 * m.hidden))
+    return float((m.n_moe_layers or m.n_layers) * (m.topk or 0) * inter * 4)
+
+
 def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]:
     nodes = int(target["machine"]["nodes"])
     bw_node = float(target["memory"]["bw_local_per_socket_gbps"]) * 1e9
@@ -1505,7 +1523,8 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
 
     out = []
     for pl in placements:
-        syncs_per_layer = {"ideal": 0, "replicate": 2, "shard": 3, "naive": 2, "repl_dense": 2}[pl]
+        syncs_per_layer = {"ideal": 0, "replicate": 2, "shard": 3, "naive": 2, "repl_dense": 2,
+                           "expert_rows": 2}[pl]
         barrier = syncs_per_layer * L * barrier_us * 1e-6      # seconds
         qpi_bytes = 0.0
         if pl == "ideal":
@@ -1549,6 +1568,23 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
                       f"{(nodes - 1)}/{nodes} of {E / 1e9:.2f} GB expert bytes remote; "
                       f"overlap model (local DRAM vs remote serving, max); no-overlap bound "
                       f"{1.0 / (t_serial + barrier):.2f} t/s")
+        elif pl == "expert_rows":
+            # task 032: dense replicated (as repl_dense) + routed experts x1 row-sharded by node: node k holds
+            # rows R_k of every expert and its threads compute exactly those -> every weight byte is read from
+            # local DRAM and the split is balanced by construction (same bytes/node as `replicate`, x1 RAM).
+            # Cross-node: the activation broadcasts of `replicate` plus the SwiGLU vector `down` reads on every
+            # node ((N-1)/N of it remote). The nodes read in parallel over their own links, so the QPI time is
+            # the per-node share; the serialized total is in the detail line.
+            per_node = tot / nodes
+            t_mem = per_node / bw_node
+            act = swiglu_act_bytes(cost)
+            base_qpi = syncs_per_layer * L * 2 * hidden * 4
+            qpi_bytes = base_qpi + act * (nodes - 1)
+            t_qpi_rows = (base_qpi + act * (nodes - 1) / nodes) / qpi_bw
+            detail = (f"dense replicated x{nodes} + experts x1 row-sharded by node (node k: rows R_k of every "
+                      f"expert), all reads local, balanced; SwiGLU {act / 1e6:.2f} MB/token, "
+                      f"{act * (nodes - 1) / 1e6:.2f} MB/token cross-socket (serialized QPI bound "
+                      f"{1.0 / (t_mem + barrier + qpi_bytes / qpi_bw):.2f} t/s)")
         elif pl == "naive":
             # pages interleaved over all nodes: 1/nodes local, rest remote
             remote_total = tot * (nodes - 1) / nodes
@@ -1563,7 +1599,9 @@ def tg_placements(cost: Cost, target: dict, placements: list[str]) -> list[dict]
         else:
             raise SystemExit(f"unknown placement {pl!r}")
         t_qpi = qpi_bytes / qpi_bw if qpi_bytes else 0.0
-        t_total = t_mem + barrier + (t_qpi if pl in ("replicate", "shard") else 0.0)
+        if pl == "expert_rows":
+            t_qpi = t_qpi_rows
+        t_total = t_mem + barrier + (t_qpi if pl in ("replicate", "shard", "expert_rows") else 0.0)
         tps = 1.0 / t_total if t_total else float("inf")
         out.append({
             "placement": pl,
@@ -1828,12 +1866,25 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
     D = B - E
     topk = cost.model.topk or 1
     per_expert = E / topk
-    est = max_load_per_layer(cost.model.n_experts or topk, topk, nodes, replicas, policy,
-                             prior, zipf, samples, seed)
+    if policy == "rows":
+        # task 032: experts x1 row-sharded by node - every node computes 1/N of the rows of every active
+        # expert from local DRAM: E[max] = topk / N exactly, no routing, no imbalance
+        if replicas != 1:
+            raise SystemExit("routing 'rows' (experts row-sharded by node) is an x1 placement: replicas must be 1")
+        est = LoadEstimate(topk / nodes, method="divisible")
+    else:
+        est = max_load_per_layer(cost.model.n_experts or topk, topk, nodes, replicas, policy,
+                                 prior, zipf, samples, seed)
     per_node = (D + K) / nodes + est.mean * per_expert
     qpi_bytes = (2 * L * 2 * hidden * 4) + L * nodes * hidden * 4
     t_mem = per_node / bw_node
     t_qpi = qpi_bytes / qpi_bw
+    if policy == "rows":
+        # no expert all-reduce (each node's rows are complete outputs); instead `down` reads the SwiGLU vector
+        # on every node, (N-1)/N of it remote, in parallel over the nodes' links (see swiglu_act_bytes)
+        act = swiglu_act_bytes(cost)
+        qpi_bytes = (2 * L * 2 * hidden * 4) + act * (nodes - 1)
+        t_qpi = ((2 * L * 2 * hidden * 4) + act * (nodes - 1) / nodes) / qpi_bw
     t_sync = (sync.ms / 1e3) if (sync is not None and sync.modelled) else 0.0
     t_total = t_mem + t_qpi + t_sync
     compute_tps = comp["compute_tps"] if comp else None
@@ -1857,7 +1908,7 @@ def tg_placement_v2(cost: Cost, target: dict, sync: SyncBudget | None, comp: dic
     ram_per_node = (dense_store + replicas * expert_store / nodes + table / nodes
                     + kv_store / nodes)
     return {
-        "placement": "repl-dense",
+        "placement": "expert-rows" if policy == "rows" else "repl-dense",
         "expert_replicas": replicas,
         "routing": policy,
         "prior": prior if prior == "uniform" else f"zipf s={zipf:g}",
@@ -1917,6 +1968,8 @@ def scenario_table(spec: dict, target: dict, sync: dict, comp: dict, *,
             cost.profile_name = preset
             for r in replicas:
                 for pol in routing:
+                    if pol == "rows" and r != 1:
+                        continue  # row-sharded experts are an x1 placement
                     base = None
                     for bar in barriers:
                         for sc in scales:
@@ -1957,7 +2010,8 @@ def render_scenarios(rows: list[dict], target: dict) -> str:
     w = out.append
     w("## Scenario table (task 021 item 4)")
     w("")
-    w("TG t/s for {replicate dense + routed experts x r} x {owner, least-loaded} x "
+    w("TG t/s for {replicate dense + routed experts x r} x {owner, least-loaded, rows (x1 row-sharded "
+      "by node, task 032)} x "
       "{flat barrier, hierarchical barrier} x {fp16-scale LUT, fp32 repacked scales}. "
       "`bound` is from the hier+fp32 column (best kernel); `sync` is the flat-barrier share "
       "of the token. `*` = fastest configuration whose RAM/node fits (see scenarios.json for "
@@ -1981,7 +2035,7 @@ def render_scenarios(rows: list[dict], target: dict) -> str:
             seen[(row["expert_replicas"], row["routing"], row["barrier"], row["scales"])] = row
         lookup = seen
         rvals = sorted({r["expert_replicas"] for r in group})
-        pols = [p for p in ("owner", "least-loaded") if any(r["routing"] == p for r in group)]
+        pols = [p for p in ("owner", "least-loaded", "rows") if any(r["routing"] == p for r in group)]
         for r in rvals:
             for pol in pols:
                 ref = lookup.get((r, pol, "hier", "fp32")) or lookup.get((r, pol, "flat", "lut"))
@@ -2021,7 +2075,8 @@ def render_scenarios(rows: list[dict], target: dict) -> str:
             w(f"- {n}")
         for row in group:
             if row.get("recommended"):
-                w(f"- **RECOMMENDED**: experts x{row['expert_replicas']}, {row['routing']}, "
+                w(f"- **RECOMMENDED**: experts x{row['expert_replicas']}, "
+                  f"{'row-sharded by node' if row['routing'] == 'rows' else row['routing']}, "
                   f"{row['barrier']} barrier, {row['scales']} scales -> "
                   f"**{row['tg_tps']:.2f} TG t/s**, {row['total_ms']:.1f} ms/token, "
                   f"{row['ram_per_node_bytes'] / GB:,.0f} GB RAM/node, bound {row['bound']}")
@@ -2238,17 +2293,21 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
         w("| r | routing | E[max] node load/layer | method | experts B/node | mem t/s | "
           f"+hier | +flat({threads} thr) | bound | RAM/node | fits |")
         w("|---:|---|---:|---|---:|---:|---:|---:|---|---:|:--:|")
+        # task 032: `rows` = experts x1 row-sharded by node (every node computes R_k of every expert)
+        def pols_for(r: int) -> list[str]:
+            return list(routing) + (["rows"] if r == 1 else [])
+
         for r in replicas:
-            for pol in routing:
+            for pol in pols_for(r):
                 for mode in ("none", "hier", "flat"):
                     rows[(r, pol, mode)] = tg_placement_v2(
                         cost, target, sb[mode], cp, replicas=r, policy=pol, samples=samples,
                         seed=seed, ram_budget_bytes=budget_node)
-        best = min((rows[(r, p, barrier)] for r in replicas for p in routing
+        best = min((rows[(r, p, barrier)] for r in replicas for p in pols_for(r)
                     if rows[(r, p, barrier)]["ram_fits"]), key=lambda x: -x["tg_tps"],
                    default=None)
         for r in replicas:
-            for pol in routing:
+            for pol in pols_for(r):
                 a = rows[(r, pol, "hier")]
                 mark = "*" if best is not None and a is best else ""
                 w(f"| {r}{mark} | {pol} | {a['e_max_per_layer']:.2f} | {a['e_max_method']} | "
@@ -2260,7 +2319,9 @@ def render_v2(cost: Cost, target: dict, sync: dict, comp: dict, *,
         w(f"E[max] is the expectation of the busiest node's *expert count* per layer; bytes/node = "
           f"(dense + KV)/{nodes} + E[max] x (top-{topk} expert bytes). `owner` = every expert on its "
           f"primary node (replication unused), `least-loaded` = least-loaded holder, greedy; "
-          f"`local-first` = the token's home node takes the experts it holds. `*` = best feasible "
+          f"`local-first` = the token's home node takes the experts it holds; `rows` (task 032) = "
+          f"experts x1, node k holds and computes rows R_k of every expert (E[max] = top-k/{nodes} by "
+          f"construction, `down` reads the SwiGLU vector across nodes). `*` = best feasible "
           f"(hier barrier, `{scales}` scales); RAM budget {budget_node / GB:,.0f} GB/node.")
         w("")
         if best is not None:
@@ -2637,6 +2698,19 @@ def selftest_v2(target: dict, structural: list[tuple[str, bool]]) -> int:
                            cps["compute_tps"] >= cpl["compute_tps"]))
         structural.append((f"{key}: compute is not the bind at this profile",
                            cps["compute_tps"] > 2 * rr[1]["tg_tps"]))
+        # task 032: experts x1 row-sharded by node = r=4 least-loaded bytes/node at r=1 RAM, beats x2 least-loaded
+        rows_pl = tg_placement_v2(cost, target, sb_none, cps, replicas=1, policy="rows")
+        own1 = tg_placement_v2(cost, target, sb_none, cps, replicas=1, policy="owner")
+        structural.append((f"{key}: rows bytes/node == r=4 least-loaded (all local, balanced)",
+                           abs(rows_pl["bytes_per_node"] - rr[2]["bytes_per_node"]) < 1e-6 * rr[2]["bytes_per_node"]))
+        structural.append((f"{key}: rows RAM/node == r=1 (x1 experts)",
+                           abs(rows_pl["ram_per_node_bytes"] - own1["ram_per_node_bytes"]) < 1.0))
+        structural.append((f"{key}: rows TG > r=2 least-loaded TG", rows_pl["tg_tps"] > rr[1]["tg_tps"]))
+        v1r = {p["placement"]: p for p in tg_placements(cost, target, ["replicate", "expert_rows"])}
+        structural.append((f"{key}: v1 expert_rows bytes/node == v1 replicate",
+                           abs(v1r["expert_rows"]["bytes_per_node"] - v1r["replicate"]["bytes_per_node"]) < 1.0))
+        structural.append((f"{key}: SwiGLU activation 1-5 MB/token (top-k x moe_inter x 4 B x MoE layers)",
+                           1e6 <= swiglu_act_bytes(cost) <= 5e6))
     return fails
 
 
@@ -2910,7 +2984,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expert-replicas", default="all",
                     help="copies of every routed expert, on r distinct nodes (1, 2, 4, or 'all' "
                          "to show every r; default all)")
-    ap.add_argument("--routing", default="owner", choices=list(ROUTING_POLICIES),
+    ap.add_argument("--routing", default="owner", choices=list(ROUTING_POLICIES) + ["rows"],
                     help="which holder computes an active expert (default owner)")
     ap.add_argument("--prior", default="uniform", choices=["uniform", "zipf"],
                     help="routing prior for E[max] (default uniform)")
