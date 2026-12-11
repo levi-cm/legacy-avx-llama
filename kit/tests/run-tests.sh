@@ -151,6 +151,12 @@ if grep -qE "^\[dry-run\] (timeout -k 30 [0-9]+ )?$PFX .*llama-cli -m $TMP/tiny.
 else
     bad "tiny llama-cli smoke does not use --tiny-model through the prefix"
 fi
+if grep -qE "llama-cli -m $TMP/tiny.gguf .* -st -p " "$TMP/dryrun-prefix.log" \
+        && ! grep -q -- '-no-cnv' "$TMP/dryrun-prefix.log"; then
+    ok "tiny llama-cli smoke uses -st (this tree's llama-cli has no -no-cnv)"
+else
+    bad "tiny llama-cli smoke uses an unsupported conversation flag"
+fi
 if grep -qE "^\[dry-run\] timeout -k 30 900 numactl --interleave=all $PFX .*llama-bench" \
         "$TMP/dryrun-prefix.log"; then
     ok "numactl wraps the prefixed llama-bench (timeout -> numactl -> prefix -> binary)"
