@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Read a ggml-cpu op profile and compare it with the target cost model (task 038, M5 hook).
+"""Compare a field-kit report or a single ggml-cpu profile with the target cost model.
+
+    python tools/costmodel/calibrate.py report --output measured-target.json
+    python tools/costmodel.py --target measured-target.json --m1-budget
 
 The profile comes from a real run on the target box:
 
@@ -31,8 +34,11 @@ Stdlib only, like tools/costmodel.py.
 import argparse
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+
+from kit_calibration import kit_report
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -77,6 +83,49 @@ def fmt_table(header, rows):
     for row in rows:
         out.append("| " + " | ".join(str(c).ljust(widths[i]) for i, c in enumerate(row)) + " |")
     return out
+
+
+def directory_report(args):
+    prior = load_json(args.target)
+    result, target = kit_report(args.profile, prior, SCHEMA)
+    if args.output:
+        if result["diagnostics"]:
+            raise ValueError("structure only: " + "; ".join(result["diagnostics"]))
+        if not (result["constants"] or target["calibration"]["op_rates"]):
+            raise ValueError("report contains no usable calibration measurements")
+        # A new file keeps the shipped target and all original kit evidence intact.
+        data = json.dumps(target, indent=2, allow_nan=False) + "\n"
+        with Path(args.output).open("x", encoding="utf-8") as f:
+            f.write(data)
+    if args.json:
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
+    if result["diagnostics"]:
+        print("Structure only: " + "; ".join(result["diagnostics"]))
+    if result["constants"]:
+        print("\n".join(fmt_table(["target constant", "prior", "fitted"], [
+            [key, f"{v['prior']:.5g}", f"{v['fitted']:.5g}"]
+            for key, v in result["constants"].items()])))
+    if result["retained"]:
+        print("No matching measurement; retained prior: " + ", ".join(result["retained"]))
+    for name in result["summary_only_runs"]:
+        print(f"{name}: listed in REPORT.md; raw op profile absent")
+    for name, run in result["runs"].items():
+        print(f"\n{name}: {run['graphs']} graphs, {run['threads']} threads, "
+              f"{run['nodes']} NUMA nodes, {run['barrier']} barrier")
+        if run.get("skipped"):
+            print(run["skipped"])
+        if run["rows"]:
+            print("\n".join(fmt_table(
+                ["op", "prior ms", "fitted BW model ms", "measured span ms", "residual ms",
+                 "effective GB/s", "us/node"],
+                [[r["op"], f"{r['prior_ms']:.4f}", f"{r['model_ms']:.4f}",
+                  f"{r['measured_ms']:.4f}", f"{r['residual_ms']:+.4f}",
+                  "-" if r["effective_gbps"] is None else f"{r['effective_gbps']:.3f}",
+                  "-" if r["us_per_node"] is None else f"{r['us_per_node']:.3f}"]
+                 for r in run["rows"]])))
+    if args.output:
+        print(f"Calibrated target written to {args.output}")
 
 
 def by_cls(model_json):
@@ -393,7 +442,8 @@ def selftest():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("profile", nargs="?", help="profile JSON written by LLAMA_PROFILE_OUT")
+    ap.add_argument("profile", nargs="?", help="unpacked kit report directory or LLAMA_PROFILE_OUT JSON")
+    ap.add_argument("--output", metavar="NEW.json", help="write a new target.json from a kit directory")
     ap.add_argument("--target", default=TARGET_JSON,
                     help="target.json (default: next to this script)")
     ap.add_argument("--nodes", type=int, default=0,
@@ -417,7 +467,19 @@ def main(argv=None):
     if args.selftest:
         return selftest()
     if not args.profile:
-        ap.error("a profile JSON is required (or --selftest)")
+        ap.error("a kit report directory or profile JSON is required (or --selftest)")
+
+    if os.path.isdir(args.profile):
+        if any((args.nodes, args.bw_gbs, args.barrier_us, args.model, args.profile_key, args.ctx,
+                args.costmodel_args)):
+            ap.error("model/NUMA overrides apply to single op-profile files")
+        try:
+            directory_report(args)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            ap.error(str(exc))
+        return 0
+    if args.output:
+        ap.error("--output requires a kit report directory")
 
     prof = load_json(args.profile)
     if prof.get("schema") != SCHEMA:
