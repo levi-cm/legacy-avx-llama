@@ -136,12 +136,21 @@ ms_human() {  # ms -> "12.3s"
 }
 
 # ---------------------------------------------------------------- build targets
-TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize)
+TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize llama-snb-tune llama-eval-callback)
 TESTS=(test-quantize-fns test-tiled-mulmat test-backend-ops test-moe-cache-ops
-       test-backend-tensor test-sleep test-gguf)
+       test-backend-tensor test-sleep test-gguf
+       test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-q4k-repack test-iq4-q4_0-repack
+       test-snb-tiny-ops test-numa-plan test-numa-repl test-barrier-hier test-src1-pack-reuse test-numa-shard test-numa-repack test-numa-kv test-q8-0-tg-snb
+       test-fa-q8_0-hc test-fa-prefill-snb test-tune-profile test-mla-kshift test-q6_K-repack)
 SMOKE=(llama-cli llama-bench llama-server)   # tools that accept --version
 
-TARGETS=("${TOOLS[@]}" "${TESTS[@]}")
+# model-backed tests (need a tiny same-arch GGUF, D29): speculative verification batch == n = 1 decode (task 031)
+MODEL_TESTS=(test-spec-batch-invariance test-engram-mxfp8)
+TINY_DIR=${LAVX_TINY_DIR:-C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/models/tiny}
+SPEC_MODEL="$TINY_DIR/tiny-deepseek41-f32-mxfp4-moe.gguf"
+NUMA_SPEC_SOURCE="$TINY_DIR/tiny-deepseek41-f32.gguf"
+
+TARGETS=("${TOOLS[@]}" "${TESTS[@]}" "${MODEL_TESTS[@]}")
 if [ "$QUICK" = 1 ]; then
     TARGETS=(test-quantize-fns)
     TESTS=(test-quantize-fns)
@@ -168,7 +177,7 @@ else
         {
             "${NICE[@]}" cmake -S . -B "$BUILD_DIR" "${GEN[@]}" -DCMAKE_BUILD_TYPE=Release \
                 -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_SSE42=ON -DGGML_AVX2=OFF \
-                -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_AVX512=OFF \
+                -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_AVX512=OFF -DGGML_OPENMP=OFF \
                 -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=ON \
                 -DCMAKE_C_FLAGS=-march=sandybridge -DCMAKE_CXX_FLAGS=-march=sandybridge
             "${NICE[@]}" cmake --build "$BUILD_DIR" -j "$JOBS" --target "${TARGETS[@]}"
@@ -322,11 +331,31 @@ run_test() {  # run_test <binary-name> [args...]
         return
     fi
     local log="$OUT/test-$name.log"
+    # per-test arguments the test cannot know itself (fixture directories)
+    local -a test_args=()
+    case "$name" in
+        test-tune-profile) test_args=(tools/snb-tune/tests/fixtures/profiles) ;;
+    esac
+    # test-backend-ops: only `-b CPU` compares the CPU kernels against the CPU reference path (use_ref);
+    # scripts/tbo.sh runs the ISA-true filtered subset under SDE (it adds SDE itself), see task 007.
+    if [ "$name" = test-backend-ops ] && [ "$PLATFORM" = windows ] && [ -f "$ROOT/scripts/tbo.sh" ]; then
+        run_logged "$log" "$(( TEST_TIMEOUT > 2400 ? TEST_TIMEOUT : 2400 ))" bash "$ROOT/scripts/tbo.sh" --sde-subset --budget 1800 --bin "$exe" --sde "${ORACLE[0]}"             --log-dir "$OUT/tbo"
+        local rc=$RC ms=$MS
+        if [ "$rc" -eq 0 ]; then
+            record "test:$name" PASS "$ms" "tbo.sh --sde-subset exit 0"
+            say "test:$name ${C_GRN}PASS${C_OFF} (tbo.sh --sde-subset, $(ms_human "$ms"))"
+        else
+            record "test:$name" FAIL "$ms" "tbo.sh --sde-subset exit $rc"
+            say "test:$name ${C_RED}FAIL${C_OFF} (tbo.sh --sde-subset exit $rc) — see $log"
+            tail -8 "$log" | sed 's/^/      /'
+        fi
+        return
+    fi
     local target="$exe"
     if [ "$PLATFORM" = windows ] && command -v cygpath >/dev/null 2>&1; then
         target=$(cygpath -w "$exe")   # SDE is a Windows binary: needs a Windows path
     fi
-    run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "$@"
+    run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "${test_args[@]}" "$@"
     local rc=$RC ms=$MS
     # test-backend-ops compares backends against the CPU backend; with only the CPU
     # backend it skips all work, so exit 0 there does not test anything.
@@ -355,9 +384,103 @@ for t in "${TESTS[@]}"; do
 done
 
 if [ "$QUICK" = 0 ]; then
+    if [ -f "$SPEC_MODEL" ]; then
+        run_test test-spec-batch-invariance -m "$SPEC_MODEL" -t 1 --n-max 5 --steps 16
+    else
+        record "test:test-spec-batch-invariance" SKIP 0 "no tiny model ($SPEC_MODEL)"
+        say "test:test-spec-batch-invariance ${C_DIM}SKIP (no tiny model, set LAVX_TINY_DIR)${C_OFF}"
+    fi
+    ENGRAM_BASE="$TINY_DIR/tiny-deepseek41-f32.gguf"
+    if [ -f "$ENGRAM_BASE" ]; then
+        run_logged "$OUT/engram-fixtures.log" "$STEP_TIMEOUT" "${PYTHON:-python}" scripts/tiny-models/gen_engram_tiny.py --base "$ENGRAM_BASE" --out "$OUT/engram"
+        if [ "$RC" -eq 0 ]; then
+            GGML_NUMA_FAKE_NODES=2 GGML_NUMA_TRACE=1 run_test test-engram-mxfp8 "$ENGRAM_BASE" "$OUT/engram"
+        else
+            record "test:test-engram-mxfp8" FAIL "$MS" "fixture generation exit $RC"
+        fi
+    else
+        record "test:test-engram-mxfp8" SKIP 0 "no tiny model ($ENGRAM_BASE)"
+        say "test:test-engram-mxfp8 SKIP (no tiny model, set LAVX_TINY_DIR)"
+    fi
+    # graph nodes vs the published reference formulas, tiny DSV4.1 / GLM-5.3 (task 077), under the ISA oracle
+    if [ -f "$TINY_DIR/tiny-deepseek41-f32.gguf" ] && [ -f "$TINY_DIR/tiny-glm-dsa-f32.gguf" ]; then
+        run_logged "$OUT/graph-ref-check.log" "$(( STEP_TIMEOUT > 1800 ? STEP_TIMEOUT : 1800 ))"             bash scripts/graph-ref-check.sh --bin "$BIN" --tiny "$TINY_DIR" --out "$OUT/graph-ref" --oracle "${ORACLE[*]}" --gate-controls
+        if [ "$RC" -eq 0 ]; then
+            record "test:graph-ref-check" PASS "$MS" "$(grep -c ' PASS (' "$OUT/graph-ref-check.log") variants, $(grep -c ' caught (' "$OUT/graph-ref-check.log") planted faults caught"
+            say "test:graph-ref-check ${C_GRN}PASS${C_OFF} ($(ms_human "$MS"))"
+        else
+            record "test:graph-ref-check" FAIL "$MS" "exit $RC"
+            say "test:graph-ref-check ${C_RED}FAIL${C_OFF} (exit $RC) — see $OUT/graph-ref-check.log"
+            grep -E 'FAIL|NOT CAUGHT' "$OUT/graph-ref-check.log" | head -8 | sed 's/^/      /'
+        fi
+    else
+        record "test:graph-ref-check" SKIP 0 "no tiny deepseek41/glm-dsa model in $TINY_DIR"
+        say "test:graph-ref-check ${C_DIM}SKIP (no tiny models, set LAVX_TINY_DIR)${C_OFF}"
+    fi
+    # Task 071 reuses the model-test binary with one mixed R4 fixture generated
+    # in the gate output directory. Each fake topology has a fresh process.
+    if [ "${#ORACLE[@]}" -eq 0 ]; then
+        record "test:numa-spec-invariance" SKIP 0 "no oracle"
+        say "test:numa-spec-invariance SKIP (no oracle)"
+    elif [ ! -f "$NUMA_SPEC_SOURCE" ]; then
+        record "test:numa-spec-invariance" SKIP 0 "no tiny model ($NUMA_SPEC_SOURCE)"
+        say "test:numa-spec-invariance SKIP (no tiny F32 model, set LAVX_TINY_DIR)"
+    else
+        MODE=--qemu
+        [ "$PLATFORM" != windows ] || MODE=--sde
+        run_logged "$OUT/test-numa-spec-invariance.log" "$TEST_TIMEOUT" \
+            bash scripts/numa-spec-invariance.sh "$BIN" "$TINY_DIR" "$OUT/numa-spec" "$MODE"
+        if [ "$RC" -eq 0 ]; then
+            record "test:numa-spec-invariance" PASS "$MS" "n=1..16, 2/4 fake nodes, R4 matrix"
+            say "test:numa-spec-invariance PASS ($(ms_human "$MS"))"
+        else
+            record "test:numa-spec-invariance" FAIL "$MS" "exit $RC, see test-numa-spec-invariance.log"
+            say "test:numa-spec-invariance FAIL (exit $RC) — see $OUT/test-numa-spec-invariance.log"
+            tail -10 "$OUT/test-numa-spec-invariance.log"
+        fi
+    fi
     for t in "${SMOKE[@]}"; do
         run_test "$t" --version
     done
+    # task 078 (D27): llama-server on loopback under the ISA oracle, key from the environment like
+    # kit/serve.sh: every route needs the key (except /health), no key in logs/props, request
+    # bounds, no non-loopback bind without a key
+    LAN_MODEL="$TINY_DIR/tiny-llama-f32-q8_0.gguf"
+    LAN_BIN="$BIN/llama-server"; [ -f "$LAN_BIN" ] || LAN_BIN="$BIN/llama-server.exe"
+    if [ ! -f "$LAN_BIN" ]; then
+        record "server-lan-check" SKIP 0 "llama-server not built"
+    elif [ ! -f "$LAN_MODEL" ]; then
+        record "server-lan-check" SKIP 0 "no tiny model ($LAN_MODEL)"
+        say "server-lan-check ${C_DIM}SKIP (no tiny model, set LAVX_TINY_DIR)${C_OFF}"
+    elif [ "${#ORACLE[@]}" -eq 0 ]; then
+        record "server-lan-check" SKIP 0 "no oracle"
+    else
+        run_logged "$OUT/server-lan-check.log" "$STEP_TIMEOUT" "${PYTHON:-python}" scripts/server-lan-check.py \
+            --bin "$LAN_BIN" --model "$LAN_MODEL" --oracle "${ORACLE[*]}" --log-dir "$OUT/server-lan-check"
+        if [ "$RC" -eq 0 ]; then
+            record "server-lan-check" PASS "$MS" "$(grep -c '^ok' "$OUT/server-lan-check.log") checks"
+            say "server-lan-check ${C_GRN}PASS${C_OFF} ($(ms_human "$MS"))"
+        else
+            record "server-lan-check" FAIL "$MS" "exit $RC"
+            say "server-lan-check ${C_RED}FAIL${C_OFF} (exit $RC) — see $OUT/server-lan-check.log"
+            grep '^FAIL' "$OUT/server-lan-check.log" | head -8 | sed 's/^/      /'
+        fi
+    fi
+fi
+
+# Linux-only code paths (mbind / MPOL / move_pages / affinity) never compile in the MSVC build: syntax-check them for
+# x86_64-linux-gnu with zig on Windows hosts (issue #68: #62 + #63 broke the Linux build unnoticed). Linux hosts build them.
+if [ "$PLATFORM" = windows ]; then
+    run_logged "$OUT/linux-syntax-check.log" "$STEP_TIMEOUT" bash scripts/linux-syntax-check.sh
+    case $RC in
+        0) record "linux-syntax-check" PASS "$MS" "$(tail -1 "$OUT/linux-syntax-check.log")"
+           say "linux-syntax-check ${C_GRN}PASS${C_OFF} ($(ms_human "$MS"))" ;;
+        2) record "linux-syntax-check" SKIP 0 "no zig"
+           say "linux-syntax-check ${C_DIM}SKIP (no zig; set LAVX_ZIG)${C_OFF}" ;;
+        *) record "linux-syntax-check" FAIL "$MS" "exit $RC"
+           say "linux-syntax-check ${C_RED}FAIL${C_OFF} — see $OUT/linux-syntax-check.log"
+           grep -A3 '^FAIL' "$OUT/linux-syntax-check.log" | head -12 | sed 's/^/      /' ;;
+    esac
 fi
 
 # ---------------------------------------------------------------- 4. summary

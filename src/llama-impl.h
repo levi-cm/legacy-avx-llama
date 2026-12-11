@@ -77,6 +77,10 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
 // Prefetch the host pages needed to gather these rows.
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
 
+// task 055 (`--numa replicate`): the CPU backend's per-node KV replica buffer type (CPU_NUMA_KV) when buft is the
+// plain CPU buffer type and KV replication is on, else buft unchanged
+struct ggml_backend_buffer_type * llama_numa_kv_buft(struct ggml_backend_buffer_type * buft);
+
 struct time_meas {
     time_meas(int64_t & t_acc, bool disable = false);
     ~time_meas();

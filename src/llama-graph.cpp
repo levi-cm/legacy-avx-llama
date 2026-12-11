@@ -2654,7 +2654,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         switch (type_op) {
             case LLM_FFN_SILU:
-                if (gate_exps) {
+                // has_gate, not gate_exps: a merged gate_up_exps tensor must get the same clamp (task 022 finding)
+                if (has_gate) {
                     if (il >= 0) {
                         const float limit = hparams.swiglu_clamp_exp[il];
                         constexpr float eps = 1e-6f;

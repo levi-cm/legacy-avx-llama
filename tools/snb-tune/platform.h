@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 #if defined(_MSC_VER)
 #include <immintrin.h>
@@ -17,6 +18,18 @@ double now_seconds(void);
 
 // Pins the calling thread to one logical CPU. Returns false if the OS refused.
 bool pin_current_thread(int cpu);
+
+// task 056: how many pin_current_thread() calls the OS refused (a refused pin leaves the thread
+// floating, so that measurement is not the CPU/node it claims to be).
+int pin_failures(void);
+
+// task 056: CPUs of `cpus` outside the affinity this process started with (taskset, numactl -C/-N,
+// cgroup cpuset): pins to them fail. Empty on Windows / when the affinity cannot be read.
+std::vector<int> cpus_outside_affinity(const std::vector<int> & cpus);
+
+// Restores the affinity the process started with (after a pin_current_thread() for a first-touch
+// fill). Returns false when nothing was pinned or the OS refused.
+bool unpin_current_thread(void);
 
 // Binds an anonymous memory range to a NUMA node.
 // Returns 0 on success, >0 on OS error (errno / GetLastError), -1 if the

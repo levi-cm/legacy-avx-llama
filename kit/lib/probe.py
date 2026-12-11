@@ -412,12 +412,39 @@ def parse_osrelease(text):
             "pretty_name": unquote(d.get("PRETTY_NAME"))}
 
 
+def cpu_list_len(text):
+    """'0-7,32-39' -> 16; None when it does not parse."""
+    if not text:
+        return None
+    n = 0
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        a, _, b = part.partition("-")
+        try:
+            n += (int(b) - int(a) + 1) if b else 1
+        except ValueError:
+            return None
+    return n
+
+
+def parse_allowed(text):
+    """/proc/self/status Cpus_allowed_list / Mems_allowed_list (task 056)."""
+    res = {}
+    for line in text.splitlines():
+        m = re.match(r"(Cpus|Mems)_allowed_list:\s*(\S+)", line.strip())
+        if m:
+            res["cpus" if m.group(1) == "Cpus" else "mems"] = m.group(2)
+    return res
+
+
 # --------------------------------------------------------------------------- warnings ----
 def warning(wid, severity, what, fix):
     return {"id": wid, "severity": severity, "what": what, "fix": fix}
 
 
-def evaluate(probe, raw):
+def evaluate(probe, raw, emulated=False):
     """Known-bad settings from docs/research/target-hardware.md §2.4 and §5."""
     w = []
     isa = probe["isa"]
@@ -427,10 +454,20 @@ def evaluate(probe, raw):
     mem = probe["memory"]
 
     if not isa["avx"]:
-        w.append(warning(
-            "isa_no_avx", "fail",
-            "CPU reports no AVX: this build uses AVX1 and will die with SIGILL on it.",
-            "Run the kit on the 4x Xeon E5-4650 box (Sandy Bridge or newer with AVX)."))
+        if emulated:
+            # Rehearsal run: kit/run.sh --exec-prefix executes every built binary through an
+            # emulator, so this box does not need AVX itself. Still reported, as info.
+            w.append(warning(
+                "isa_no_avx", "info",
+                "CPU reports no AVX, but this run executes the built binaries through the "
+                "kit's exec prefix (test mode), so the box itself does not need AVX.",
+                "No action for this rehearsal; a field report must come from a box that runs "
+                "the binaries natively."))
+        else:
+            w.append(warning(
+                "isa_no_avx", "fail",
+                "CPU reports no AVX: this build uses AVX1 and will die with SIGILL on it.",
+                "Run the kit on the 4x Xeon E5-4650 box (Sandy Bridge or newer with AVX)."))
     elif isa["avx2"] or isa["fma"] or isa["f16c"] or isa["avx512f"]:
         w.append(warning(
             "isa_not_snb", "info",
@@ -530,6 +567,33 @@ def evaluate(probe, raw):
             "THP defrag is %r; madvise is the useful setting." % knobs.get("thp_defrag"),
             "echo madvise > /sys/kernel/mm/transparent_hugepage/defrag"))
 
+    # task 056: a restricted shell (taskset / numactl / cgroup cpuset) silently shrinks the engine to the
+    # allowed nodes and makes the tune stage's per-node pins fail
+    n_allowed = cpu_list_len(knobs.get("cpus_allowed"))
+    n_cpus = cpu.get("cpus")
+    if n_allowed is not None and n_cpus and n_allowed < n_cpus:
+        w.append(warning(
+            "affinity_restricted", "warn",
+            "This shell may use only %d of %d CPUs (Cpus_allowed_list %s): the engine uses only the "
+            "allowed nodes and the tune stage's per-node measurements are unreliable."
+            % (n_allowed, n_cpus, knobs.get("cpus_allowed")),
+            "Run the kit without taskset/numactl, outside a restricted cgroup/container."))
+    n_mems = cpu_list_len(knobs.get("mems_allowed"))
+    if n_mems is not None and nodes and n_mems < nodes:
+        w.append(warning(
+            "mems_restricted", "warn",
+            "Memory is restricted to node(s) %s of %d (cgroup cpuset or numactl --membind): "
+            "per-node weight placement (mbind) to the other nodes fails."
+            % (knobs.get("mems_allowed"), nodes),
+            "Run the kit outside the restricted cgroup/container and without numactl --membind."))
+    mmc = knobs.get("max_map_count")
+    if isinstance(mmc, int) and mmc < 16384:
+        w.append(warning(
+            "max_map_count_low", "warn",
+            "vm.max_map_count=%d: node-sharded experts use one mapping per (tensor, node); "
+            "a big MoE needs a few thousand plus the model mmap." % mmc,
+            "sysctl -w vm.max_map_count=262144"))
+
     zr = knobs.get("zone_reclaim_mode")
     if isinstance(zr, int) and zr != 0:
         w.append(warning(
@@ -615,7 +679,7 @@ def evaluate(probe, raw):
 
 
 # ----------------------------------------------------------------------------- main ------
-def build(raw):
+def build(raw, emulated=False):
     lscpu = parse_lscpu(read(raw, "lscpu.txt"))
     flags = parse_flags(read(raw, "cpuinfo-flags.txt"))
     numa = parse_numactl(read(raw, "numactl-H.txt")) or parse_sysfs_numa(read(raw, "sysfs-numa.txt"))
@@ -628,6 +692,8 @@ def build(raw):
     cstates = parse_cstates(read(raw, "cstates.txt"))
     hugepages = parse_hugepages(read(raw, "hugepages.txt"))
     zone = read(raw, "zone-reclaim.txt").strip()
+    allowed = parse_allowed(read(raw, "self-allowed.txt"))
+    max_map = to_int(read(raw, "max-map-count.txt").strip())
     thp_enabled = parse_bracket_choice(read(raw, "thp-enabled.txt"))
     thp_defrag = parse_bracket_choice(read(raw, "thp-defrag.txt"))
     gov = parse_governors(read(raw, "cpufreq.txt"))
@@ -669,6 +735,9 @@ def build(raw):
         "cpufreq_driver": (read(raw, "cpufreq-driver.txt").strip() or None),
         "cstates": cstates,
         "zone_reclaim_mode": to_int(zone),
+        "cpus_allowed": allowed.get("cpus"),
+        "mems_allowed": allowed.get("mems"),
+        "max_map_count": max_map,
         "modules": read(raw, "modules.txt").strip() or None,
     }
 
@@ -685,7 +754,8 @@ def build(raw):
         "processors": parse_processors(raw),
         "disk": parse_df(read(raw, "df.txt")),
     }
-    probe["warnings"] = evaluate(probe, raw)
+    probe["warnings"] = evaluate(probe, raw, emulated)
+    probe["emulated"] = bool(emulated)
     sev = [x["severity"] for x in probe["warnings"]]
     probe["checks"] = {"blockers": sev.count("fail"), "warnings": sev.count("warn"),
                        "infos": sev.count("info")}
@@ -803,6 +873,9 @@ def main(argv=None):
     ap.add_argument("--md", help="write the human probe summary here")
     ap.add_argument("--status", help="write a one-line stage status file here")
     ap.add_argument("--kit-version", default="0.0.0")
+    ap.add_argument("--emulated", action="store_true",
+                    help="binaries run through an emulator prefix (kit --exec-prefix): a "
+                         "missing AVX on this box is info, not a blocker")
     ap.add_argument("--schema-only", action="store_true",
                     help="print probe.json to stdout and nothing else")
     args = ap.parse_args(argv)
@@ -810,7 +883,7 @@ def main(argv=None):
     if not os.path.isdir(args.raw):
         sys.stderr.write("probe: raw dir not found: %s\n" % args.raw)
         return 2
-    probe = build(args.raw)
+    probe = build(args.raw, emulated=args.emulated)
     probe["kit_version"] = args.kit_version
     probe["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     probe["python"] = platform.python_version()

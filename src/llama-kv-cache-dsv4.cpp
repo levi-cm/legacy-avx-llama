@@ -979,6 +979,9 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
             dev_name = ggml_backend_dev_name(dev);
         }
 
+        // task 055: with `--numa replicate` a CPU cache gets one replica per NUMA node (CPU_NUMA_KV)
+        buft = llama_numa_kv_buft(buft);
+
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
         ggml_context * ctx = ctx_for_buft(buft);
@@ -1571,8 +1574,8 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_update(llama_context * lctx, 
 }
 
 bool llama_kv_cache_dsv4::get_can_shift() const {
-    // Compressed row metadata uses block-derived positions. Keep shifting
-    // disabled until DSV4 compressed-cache shift semantics are wired.
+    // Compressed rows mix multiple token positions and their metadata uses
+    // block-derived positions; a per-token delta RoPE cannot move them exactly.
     return false;
 }
 

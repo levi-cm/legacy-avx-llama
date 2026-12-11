@@ -1,0 +1,81 @@
+{
+  "_doc": "Prompt-processing (prefill) constants for tools/costmodel.py --prefill (task 039). Cycles are per SNB core at the all-core clock of target.json; every value names its source. 'assumed': true marks static estimates that have no uiCA/llvm-mca number yet. D30: nothing here comes from timing a dev machine.",
+  "ubatch": 512,
+  "keep_window_extra": 0,
+  "weights": {
+    "q8_0": {
+      "mac_per_cycle": 4.62,
+      "assumed": false,
+      "source": "Task 065 (#45) uiCA 27.71 cycles per 128 MAC.column (earlier #39 28.86): main's Q8_0_R4 PP path (task 020, snb-q8_0-gemv.h snb_q8_0_gemm_q8: one column at a time, the 4 fp16 block scales re-converted per column), gcc 14 -O3 -march=sandybridge, task 039. Before #32 (llamafile tinyBLAS_Q0_AVX gemm<4,2>): 53.00 per 256 = 4.83."
+    },
+    "mxfp4": {
+      "cycles_per_1024_mac_col": {"1": 133.0, "2": 108.0, "3": 104.3, "4": 103.0, "gemm4": 103.2, "gemm8": 101.0},
+      "assumed": false,
+      "source": "uiCA -arch SNB, gcc 14 -O3: R4 GEMV n=1..4 (docs/research/kernel-mxfp4-tg.md: 7.7 w/cycle at n=1, 54.00/78.25/103.00 cycles per 256 x n) and R4 GEMM NCP=4 202.00 cycles per 2048 MAC.col (kernel-mxfp4-pp.md sec. 6); gemm4 = clang NCP=2 105.25 scaled by the gcc/clang ratio of NCP=4 (assumed)"
+    },
+    "q4_k": {
+      "mac_per_cycle": 8.92,
+      "unpack_cycles_per_weight": 0.0,
+      "assumed": false,
+      "source": "Task 065 (#45) GCC uiCA 459.25 cycles / 4096 MAC for Q4_K R4 four-column chunks; no per-call weight unpack. Earlier plain tiled kernel was an assumed 7.5 MAC/c."
+    },
+    "q6_k": {
+      "mac_per_cycle": 6.3,
+      "unpack_cycles_per_weight": 0.0,
+      "assumed": false,
+      "source": "Task 034 (#31), Q6_K R4 two-row x four-column PP kernel; GLM lm_head uses the one-column 4.27 w/c rate instead."
+    },
+    "f32": {
+      "mac_per_cycle": 6.0,
+      "assumed": true,
+      "source": "fp32/bf16 GEMM, 75 % of the 7.9 MAC/cycle llvm-mca fp32 microkernel (ik-llamacpp-cpu.md 5.0); router/gate, mHC, compressor at native dtype"
+    }
+  },
+  "attention": {
+    "old": {
+      "kq_cycles_per_64_mac": 12.41,
+      "v_dequant_cycles_per_32": 16.0,
+      "v_mad_cycles_per_32": 12.0,
+      "mask_cycles_per_key": 3.0,
+      "exp_cycles_per_key": 25.0,
+      "loop_cycles_per_key": 10.0,
+      "q_quant_cycles_per_value": 0.5,
+      "assumed_fields": ["exp_cycles_per_key", "loop_cycles_per_key", "q_quant_cycles_per_value"],
+      "source": "per (query row, head) path of ggml_compute_forward_flash_attn_ext_f16_one_chunk on a q8_0 cache (the tiled path needs f32/f16 K/V). uiCA -arch SNB, gcc 14 -O3: q8_0 vec_dot AVX1 loop 12.41 cycles per 2 blocks; dequantize_row_q8_0 16.00 per block; ggml_vec_mad_f32 12.00 per 32 floats; mask walk 3.00 per key with the fp16 table in L1 (it is a 256 KB table: L1 is optimistic). Scalar expf and per-key bookkeeping are assumed (task 039)."
+    },
+    "new": {
+      "kq_mac_per_cycle": 7.36,
+      "pv_mac_per_cycle": 8.0,
+      "dequant_cycles_per_value": 0.375,
+      "mask_cycles_per_8_keys": 3.33,
+      "softmax_cycles_per_head_key": 2.5,
+      "qt_cycles_per_value": 1.0,
+      "heads_per_unit": 32,
+      "assumed_fields": ["softmax_cycles_per_head_key", "qt_cycles_per_value"],
+      "source": "fa-prefill-snb.h (task 039), uiCA -arch SNB, gcc 14 -O3: KQ block 8.69 cycles per 64 MAC (16 heads x 4 keys), PV block 8.00 per 64 MAC (2 heads x 32 dims), q8_0 row dequant 3.00 per 8 values (once per unit, shared by its heads), mask scan 3.33 per 8 keys (once per unit). Softmax (vectorised over heads, polynomial exp) and the Q transpose are assumed."
+    }
+  },
+  "indexer": {
+    "mac_per_cycle": 7.0,
+    "assumed": false,
+    "source": "fused lightning indexer, tiled prefill path (task 048): llvm-mca -mcpu=sandybridge on gcc 14 -O3 -march=sandybridge output, Athlon ~/lavx-scratch/048 (deleted). One tile pass (1 head x 2 query rows x 4 K rows in the lanes, n_embd 128) = 16 j steps x 8.0 cycles + 17.6 cycles for the ReLU/weight reduce = 145.6 cycles per 1024 MAC; the 4-row K block is converted once per 8-query-row tile (f16 13.5, q8_0 59 cycles per row) -> 131072 MAC per 18691..18873 cycles. 6.1 MAC/cycle without the aligned 256-bit K-row load (gcc -march=sandybridge splits unaligned ymm loads into 2 x 128 bit + vinsertf128). The decode row path (#16) stays at 5.48: 747 cycles per 128-wide K row for 32 heads (4096 MAC), one query row, no K reuse across query rows."
+  },
+  "top_k": {
+    "cycles_per_element": 6.0,
+    "assumed": true,
+    "source": "std::partial_sort with k << n (ggml_compute_forward_top_k_f32): index init + one compare against the heap top per element, + k log k heap work"
+  },
+  "graph_bytes": {
+    "dsv41_mask_bytes_per_comp_row": 6.0,
+    "glm_mask_bytes_per_cell": 4.0,
+    "score_bytes_per_element": 12.0,
+    "source": "materialized f16 masks (top-k mask + concat, DSV4.1; top_k_mask per layer, GLM) and the f32 indexer score tensor (write + top-k read + mask add), per query row and layer; DRAM-resident at >= 8K (assumed)"
+  },
+  "qpi": {
+    "activation_bytes_per_token_layer_per_hidden": 32,
+    "remote_fraction": 0.75,
+    "gbps_total": 48.0,
+    "assumed": true,
+    "source": "design B (#18) + row-sharded experts (032): every matmul input is gathered from the 4 nodes' output rows; ~8 fp32 activations of hidden size per layer, 3/4 remote, 4 x ~12 GB/s (target-hardware.md 1.)"
+  }
+}

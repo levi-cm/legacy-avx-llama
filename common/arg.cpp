@@ -923,6 +923,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
 
+    // task 033: fill the gaps from the machine profile *after* the batch pool inherited the CPU
+    // parameters (mask/prio/poll) from the generation pool - a profile that only supplies a batch
+    // thread count must not cost the user's -C/-Cr/--poll/--prio batch inheritance.
+    common_apply_tune_profile(params);
+
     postprocess_cpu_params(params.speculative.draft.cpuparams,       &params.cpuparams);
     postprocess_cpu_params(params.speculative.draft.cpuparams_batch, &params.cpuparams_batch);
 
@@ -1524,6 +1529,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-t", "--threads"}, "N",
         string_format("number of CPU threads to use during generation (default: %d); on the target the field kit's machine profile sets this, so leave it unset there", params.cpuparams.n_threads),
         [](common_params & params, int value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_THREADS; // task 033: explicit wins over the profile
             params.cpuparams.n_threads = value;
             if (params.cpuparams.n_threads <= 0) {
                 params.cpuparams.n_threads = std::thread::hardware_concurrency();
@@ -1534,6 +1540,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-tb", "--threads-batch"}, "N",
         "number of threads to use during batch and prompt processing (default: same as --threads); the field kit's machine profile sets this on the target",
         [](common_params & params, int value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_THREADS_BATCH;
             params.cpuparams_batch.n_threads = value;
             if (params.cpuparams_batch.n_threads <= 0) {
                 params.cpuparams_batch.n_threads = std::thread::hardware_concurrency();
@@ -1544,6 +1551,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-C", "--cpu-mask"}, "M",
         "CPU affinity mask: arbitrarily long hex. Complements cpu-range (default: \"\")",
         [](common_params & params, const std::string & mask) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.cpuparams.mask_valid = true;
             if (!parse_cpu_mask(mask, params.cpuparams.cpumask)) {
                 throw std::invalid_argument("invalid cpumask");
@@ -1554,6 +1562,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-Cr", "--cpu-range"}, "lo-hi",
         "range of CPUs for affinity. Complements --cpu-mask",
         [](common_params & params, const std::string & range) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.cpuparams.mask_valid = true;
             if (!parse_cpu_range(range, params.cpuparams.cpumask)) {
                 throw std::invalid_argument("invalid range");
@@ -1564,6 +1573,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cpu-strict"}, "<0|1>",
         string_format("use strict CPU placement (default: %u)\n", (unsigned) params.cpuparams.strict_cpu),
         [](common_params & params, const std::string & value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPU_STRICT;
             params.cpuparams.strict_cpu = std::stoul(value);
         }
     ));
@@ -1588,6 +1598,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-Cb", "--cpu-mask-batch"}, "M",
         "CPU affinity mask: arbitrarily long hex. Complements cpu-range-batch (default: same as --cpu-mask)",
         [](common_params & params, const std::string & mask) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK; // batch placement is an explicit request too
             params.cpuparams_batch.mask_valid = true;
             if (!parse_cpu_mask(mask, params.cpuparams_batch.cpumask)) {
                 throw std::invalid_argument("invalid cpumask");
@@ -1598,6 +1609,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-Crb", "--cpu-range-batch"}, "lo-hi",
         "ranges of CPUs for affinity. Complements --cpu-mask-batch",
         [](common_params & params, const std::string & range) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.cpuparams_batch.mask_valid = true;
             if (!parse_cpu_range(range, params.cpuparams_batch.cpumask)) {
                 throw std::invalid_argument("invalid range");
@@ -1608,6 +1620,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cpu-strict-batch"}, "<0|1>",
         "use strict CPU placement (default: same as --cpu-strict)",
         [](common_params & params, int value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPU_STRICT;  // also a placement request
             params.cpuparams_batch.strict_cpu = value;
         }
     ));
@@ -2728,15 +2741,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "- distribute: spread execution evenly over all nodes\n"
         "- isolate: only spawn threads on CPUs on the node that execution started on\n"
         "- numactl: use the CPU map provided by numactl\n"
+        "- replicate: distribute + load-time placement plan: one copy of the dense weights and of the\n"
+        "  KV cache per NUMA node, routed experts and the Engram table row-sharded by node, embeddings /\n"
+        "  output head single-copy interleaved, all weights resident; checks per-node free RAM first\n"
+        "  (GGML_NUMA_REPL_EXPERTS=1 / GGML_NUMA_REPL_KV=0 / GGML_NUMA_ROWS=0 / GGML_NUMA_REPL_MAX_MIB\n"
+        "  change that; GGML_NUMA_FAKE_NODES=N fakes N nodes for testing)\n"
         "if run without this previously, it is recommended to drop the system page cache before using this\n"
         "see https://github.com/ggml-org/llama.cpp/issues/1437",
         [](common_params & params, const std::string & value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_NUMA; // an explicit --numa always wins
             /**/ if (value == "distribute" || value == "") { params.numa = GGML_NUMA_STRATEGY_DISTRIBUTE; }
             else if (value == "isolate") { params.numa = GGML_NUMA_STRATEGY_ISOLATE; }
             else if (value == "numactl") { params.numa = GGML_NUMA_STRATEGY_NUMACTL; }
+            else if (value == "replicate") { params.numa = GGML_NUMA_STRATEGY_REPLICATE; }
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_NUMA"));
+    add_opt(common_arg(
+        {"--numa-plan-dry-run"},
+        "print the NUMA load plan and exit before weight allocation (implies --numa replicate)",
+        [](common_params & params) {
+            params.numa_plan_dry_run = true;
+            params.numa = GGML_NUMA_STRATEGY_REPLICATE;
+            params.tune_user_flags |= COMMON_TUNE_FLAG_NUMA;
+        }
+    ));
+    add_opt(common_arg(
+        {"-tp", "--tune-profile"}, "FILE",
+        "machine profile written by llama-snb-tune (tools/snb-tune/PROFILE.md). Fills -t/-tb, the\n"
+        "NUMA strategy, the threadpool barrier and the MXFP4 GEMV prefetch distance for the settings\n"
+        "you did not pass explicitly, and logs what it applied. Environment: LLAMA_TUNE_PROFILE.\n"
+        "When neither is set, kit/profile.json (next to the binary or in the working directory) is\n"
+        "used if it exists",
+        [](common_params & params, const std::string & value) {
+            params.tune_profile = value;
+        }
+    ).set_env("LLAMA_ARG_TUNE_PROFILE"));
+    add_opt(common_arg(
+        {"--no-tune-profile"},
+        "do not apply a machine profile, not even the one at the kit's default location",
+        [](common_params & params) {
+            params.no_tune_profile = true;
+        }
+    ).set_env("LLAMA_ARG_NO_TUNE_PROFILE"));
     add_opt(common_arg(
         {"-dev", "--device"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading (none = don't offload)\n"
@@ -4124,6 +4171,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-cpu-mask", "-Cd", "--cpu-mask-draft"}, "M",
         "Draft model CPU affinity mask. Complements cpu-range-draft (default: same as --cpu-mask)",
         [](common_params & params, const std::string & mask) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.speculative.draft.cpuparams.mask_valid = true;
             if (!parse_cpu_mask(mask, params.speculative.draft.cpuparams.cpumask)) {
                 throw std::invalid_argument("invalid cpumask");
@@ -4134,6 +4182,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-cpu-range", "-Crd", "--cpu-range-draft"}, "lo-hi",
         "Ranges of CPUs for affinity. Complements --cpu-mask-draft",
         [](common_params & params, const std::string & range) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.speculative.draft.cpuparams.mask_valid = true;
             if (!parse_cpu_range(range, params.speculative.draft.cpuparams.cpumask)) {
                 throw std::invalid_argument("invalid range");
@@ -4144,6 +4193,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-cpu-strict", "--cpu-strict-draft"}, "<0|1>",
         "Use strict CPU placement for draft model (default: same as --cpu-strict)",
         [](common_params & params, int value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPU_STRICT;
             params.speculative.draft.cpuparams.strict_cpu = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -4168,6 +4218,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-cpu-mask-batch", "-Cbd", "--cpu-mask-batch-draft"}, "M",
         "Draft model CPU affinity mask. Complements cpu-range-draft (default: same as --cpu-mask)",
         [](common_params & params, const std::string & mask) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.speculative.draft.cpuparams_batch.mask_valid = true;
             if (!parse_cpu_mask(mask, params.speculative.draft.cpuparams_batch.cpumask)) {
                 throw std::invalid_argument("invalid cpumask");

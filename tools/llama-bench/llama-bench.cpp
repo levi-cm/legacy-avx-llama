@@ -22,6 +22,7 @@
 #include "arg.h"
 #include "build-info.h"
 #include "common.h"
+#include "../src/llama-tune-profile.h"
 #include "download.h"
 #include "fit.h"
 #include "ggml.h"
@@ -368,6 +369,8 @@ struct cmd_params {
     std::vector<size_t>              fit_params_target;
     std::vector<uint32_t>            fit_params_min_ctx;
     ggml_numa_strategy               numa;
+    std::string                      tune_profile;      // task 033: --tune-profile FILE
+    bool                             no_tune_profile;   // task 033: --no-tune-profile
     int                              reps;
     ggml_sched_priority              prio;
     int                              delay;
@@ -414,6 +417,8 @@ static const cmd_params cmd_params_defaults = {
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
     /* numa                 */ GGML_NUMA_STRATEGY_DISABLED,
+    /* tune_profile         */ "",
+    /* no_tune_profile      */ false,
     /* reps                 */ 5,
     /* prio                 */ GGML_SCHED_PRIO_NORMAL,
     /* delay                */ 0,
@@ -430,7 +435,10 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("options:\n");
     printf("  -h, --help\n");
     printf("  --version                                   show version and build info\n");
-    printf("  --numa <distribute|isolate|numactl>         numa mode (default: disabled)\n");
+    printf("  --numa <distribute|isolate|numactl|replicate>  numa mode (default: disabled)\n");
+    printf("  -tp, --tune-profile <file>                  machine profile from llama-snb-tune: fills -t and\n");
+    printf("                                              --numa (and the barrier/prefetch env) when not given\n");
+    printf("  --no-tune-profile                           ignore machine profiles (incl. kit/profile.json)\n");
     printf("  -r, --repetitions <n>                       number of times to repeat each test (default: %d)\n", cmd_params_defaults.reps);
     printf("  --prio <-1|0|1|2|3>                         process/thread priority (default: %d)\n", cmd_params_defaults.prio);
     printf("  --delay <0...N> (seconds)                   delay between each test (default: %d)\n", cmd_params_defaults.delay);
@@ -829,10 +837,20 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     params.numa = GGML_NUMA_STRATEGY_ISOLATE;
                 } else if (value == "numactl") {
                     params.numa = GGML_NUMA_STRATEGY_NUMACTL;
+                } else if (value == "replicate") {
+                    params.numa = GGML_NUMA_STRATEGY_REPLICATE;
                 } else {
                     invalid_param = true;
                     break;
                 }
+            } else if (arg == "-tp" || arg == "--tune-profile") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.tune_profile = argv[i];
+            } else if (arg == "--no-tune-profile") {
+                params.no_tune_profile = true;
             } else if (arg == "-fa" || arg == "--flash-attn") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1157,6 +1175,52 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.repack.empty()) {
         params.repack = cmd_params_defaults.repack;
     }
+    // task 033: the machine profile fills -t / --numa / the barrier and prefetch env, unless the
+    // user passed those explicitly (llama-bench uses one thread count for TG and PP)
+    if (!params.no_tune_profile) {
+        std::string tune_path = params.tune_profile;
+        std::string tune_src;
+        if (tune_path.empty()) {
+            tune_path = common_tune_env_profile_path();
+            tune_src  = tune_path.empty() ? std::string() : " (from the environment)";
+        }
+        if (tune_path.empty()) {
+            tune_path = common_tune_default_profile_path();
+            tune_src  = tune_path.empty() ? std::string() : " (found at the kit's default location)";
+        }
+        llama_tune_profile profile;
+        if (!tune_path.empty() && llama_tune_profile_load(tune_path, profile)) {
+            llama_tune_user user;
+            user.n_threads    = params.n_threads.empty() ? -1 : params.n_threads.front();
+            user.numa_set     = params.numa != GGML_NUMA_STRATEGY_DISABLED;
+            user.cpumask_set  = !params.cpu_mask.empty();
+            user.barrier_set  = getenv("GGML_BARRIER") != nullptr && *getenv("GGML_BARRIER") != '\0';
+            user.prefetch_set = getenv("GGML_MXFP4_SNB_PREFETCH") != nullptr && *getenv("GGML_MXFP4_SNB_PREFETCH") != '\0';
+            user.logical_cpus = common_tune_logical_cpus();
+            const llama_tune_plan plan = llama_tune_plan_compute(profile, user);
+
+            fprintf(stderr, "%s: machine profile %s%s\n", __func__, tune_path.c_str(), tune_src.c_str());
+            for (const std::string & line : plan.notes) {
+                fprintf(stderr, "tune-profile: %s\n", line.c_str());
+            }
+            if (plan.n_threads > 0 && params.n_threads.empty()) {
+                params.n_threads.push_back(plan.n_threads);
+            }
+            if (!plan.numa.empty() && params.numa == GGML_NUMA_STRATEGY_DISABLED) {
+                /**/ if (plan.numa == "replicate")  { params.numa = GGML_NUMA_STRATEGY_REPLICATE;  }
+                else if (plan.numa == "distribute") { params.numa = GGML_NUMA_STRATEGY_DISTRIBUTE; }
+                else if (plan.numa == "isolate")    { params.numa = GGML_NUMA_STRATEGY_ISOLATE;    }
+                else if (plan.numa == "numactl")    { params.numa = GGML_NUMA_STRATEGY_NUMACTL;    }
+            }
+            for (const llama_tune_env & e : plan.env) {
+                common_setenv(e.name.c_str(), e.value.c_str());
+            }
+        } else if (!tune_path.empty()) {
+            fprintf(stderr, "%s: ignoring machine profile %s: %s\n", __func__, tune_path.c_str(),
+                    profile.error.c_str());
+        }
+    }
+
     if (params.n_threads.empty()) {
         params.n_threads = cmd_params_defaults.n_threads;
     }

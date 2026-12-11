@@ -8,6 +8,8 @@
 #include "json.h"
 #include "platform.h"
 #include "snb_tune.h"
+#include "tgbench.h"
+#include "tuning.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -26,7 +28,9 @@ struct Options {
     bool deep = false;
     bool dev = false;
     bool no_bench = false;
+    bool no_tg = false;
     int max_threads = 0;
+    std::uint64_t tg_bytes = 0;
     double max_seconds = 0.0;
     std::string out = "snb-profile.json";
     std::string sysfs_root;
@@ -46,6 +50,8 @@ void print_usage(void) {
         "  --dev                tiny buffers/rounds for dev hosts (default --max-threads 2)\n"
         "  --deep               placeholder, not implemented yet (prints and exits 0)\n"
         "  --no-bench           topology + kernel knobs only (no microbenchmarks)\n"
+        "  --no-tg              skip the TG kernel / thread count sweep\n"
+        "  --tg-bytes N         synthetic MXFP4 weights per node for the TG sweep (bytes)\n"
         "  --max-threads N      cap worker threads (quick: all logical CPUs, dev: 2)\n"
         "  --max-seconds S      whole-run budget in seconds (quick default 240, dev 20)\n"
         "  --out PATH           profile JSON output path, '-' for stdout\n"
@@ -88,6 +94,20 @@ bool parse_args(int argc, char ** argv, Options & opt) {
             opt.dev = true;
         } else if (arg == "--no-bench") {
             opt.no_bench = true;
+        } else if (arg == "--no-tg") {
+            opt.no_tg = true;
+        } else if (arg == "--tg-bytes") {
+            const char * v = next_value("--tg-bytes");
+            if (v == nullptr) {
+                return false;
+            }
+            char * end = nullptr;
+            const unsigned long long n = std::strtoull(v, &end, 0);
+            if (end == v || *end != '\0' || n < (1ull << 20)) {
+                std::fprintf(stderr, "llama-snb-tune: bad --tg-bytes '%s' (want >= 1 MiB)\n", v);
+                return false;
+            }
+            opt.tg_bytes = n;
         } else if (arg == "--max-threads") {
             const char * v = next_value("--max-threads");
             if (v == nullptr) {
@@ -205,11 +225,125 @@ void write_barrier_group(snbtune::JsonWriter & w, const std::string & key,
     w.end_object();
 }
 
+// `tuning`: what the engine should do on this box (schema v2). Every choice comes with the numbers
+// it was made from; `why` repeats them as one human sentence per line (the engine logs them).
+void write_tuning_section(snbtune::JsonWriter & w, const snbtune::TuningDecision & tuning,
+                          const snbtune::TgResults & tg, const std::string & measured_at) {
+    using snbtune::JsonWriter;
+    w.key("tuning");
+    w.begin_object();
+    w.member_string("timestamp", measured_at);
+    w.member_int("threads_per_node", tuning.threads_per_node);
+    w.member_int("ht_tg", tuning.ht_tg);
+    w.member_int("ht_pp", tuning.ht_pp);
+    if (tuning.pp_threads_per_node > 0) {
+        w.member_int("pp_threads_per_node", tuning.pp_threads_per_node);
+    }
+    if (tuning.numa_mode.empty()) {
+        w.member_null("numa_mode");
+    } else {
+        w.member_string("numa_mode", tuning.numa_mode);
+    }
+    if (tuning.barrier.empty()) {
+        w.member_null("barrier");
+    } else {
+        w.member_string("barrier", tuning.barrier);
+    }
+    w.member_int("prefetch_bytes", tuning.prefetch_bytes);
+
+    w.key("tg");
+    w.begin_object();
+    w.member_uint("weights_bytes", tg.weights_bytes);
+    w.member_int("k", tg.nb_blocks > 0 ? tg.nb_blocks * 32 : 0);
+    w.key("columns");
+    write_1d_int(w, tg.columns);
+    w.key("thread_counts");
+    write_1d_int(w, tg.thread_counts);
+    w.member_bool("kernel_selftest_ok", tg.kernel_ok);
+    w.key("points");
+    w.begin_array();
+    for (const snbtune::TgPoint & p : tg.points) {
+        w.begin_object();
+        w.member_int("node", p.node);
+        w.member_int("threads", p.threads);
+        w.member_int("cores", p.cores);
+        w.member_bool("ht", p.ht);
+        w.member_int("columns", p.columns);
+        w.member_int("reps", p.reps);
+        w.member_double("weights_per_s", p.weights_per_s);
+        w.member_double("gbs", p.gbs);
+        w.member_double("seconds", p.seconds);
+        w.member_uint("weights", p.weights);
+        w.member_uint("bytes", p.bytes);
+        w.end_object();
+    }
+    w.end_array();
+    if (tg.all_nodes_done) {
+        w.key("all_nodes");
+        w.begin_object();
+        w.member_int("threads", tg.all_nodes.threads);
+        w.member_int("threads_per_node", tg.all_nodes.threads_per_node);
+        w.member_bool("ht", tg.all_nodes.ht);
+        w.member_int("columns", tg.all_nodes.columns);
+        w.member_double("weights_per_s", tg.all_nodes.weights_per_s);
+        w.member_double("gbs", tg.all_nodes.gbs);
+        w.member_double("seconds", tg.all_nodes.seconds);
+        w.member_uint("weights", tg.all_nodes.weights);
+        w.member_uint("bytes", tg.all_nodes.bytes);
+        w.end_object();
+    }
+    w.end_object();
+
+    // flat vs hierarchical barrier at the thread count the engine will run with
+    if (tuning.barrier_at.threads > 0) {
+        w.key("barrier_at");
+        w.begin_object();
+        w.member_int("threads", tuning.barrier_at.threads);
+        w.member_double("flat_ns", tuning.barrier_at.flat_ns);
+        w.member_double("hier_ns", tuning.barrier_at.hier_ns);
+        w.end_object();
+    }
+
+    w.key("prefetch");
+    w.begin_object();
+    w.member_bool("swept", tg.prefetch_done);
+    w.member_int("best_bytes", tuning.prefetch_bytes);
+    w.key("points");
+    w.begin_array();
+    for (const snbtune::TgPrefetchPoint & p : tg.prefetch) {
+        w.begin_object();
+        w.member_int("bytes", p.bytes);
+        w.member_double("weights_per_s", p.weights_per_s);
+        w.member_double("gbs", p.gbs);
+        w.end_object();
+    }
+    w.end_array();
+    w.end_object();
+
+    w.key("why");
+    w.begin_array();
+    for (const std::string & line : tuning.why) {
+        w.value_string(line);
+    }
+    w.end_array();
+
+    w.end_object();
+}
+
+struct TuningInput {
+    bool                     present  = false;   // the TG sweep ran
+    bool                     tg_ok    = true;    // TG kernel selftest passed
+    std::string              measured_at;        // ISO timestamp of the tuning measurements
+    snbtune::TuningDecision  decision;
+    snbtune::TgResults       tg;
+};
+
 std::string build_profile(const Options & opt, const snbtune::HostInfo & host,
                           const snbtune::Topology & topo, const snbtune::KernelKnobs & knobs,
                           const snbtune::BenchParams & params, const snbtune::SelfTest & selftest,
-                          const snbtune::BenchResults & res, double total_seconds,
-                          const std::string & sysfs_root, const std::vector<std::string> & warnings) {
+                          const snbtune::BenchResults & res, const TuningInput & tuning,
+                          double total_seconds, const std::string & sysfs_root,
+                          const std::vector<std::string> & warnings) {
     using snbtune::JsonWriter;
     JsonWriter w;
     w.begin_object();
@@ -388,10 +522,17 @@ std::string build_profile(const Options & opt, const snbtune::HostInfo & host,
         w.end_object();
     }
 
+    if (tuning.present && !opt.no_bench) {
+        write_tuning_section(w, tuning.decision, tuning.tg, tuning.measured_at);
+    }
+
     w.key("selftest");
     w.begin_object();
     w.member_string("read_reduce", selftest.read_reduce ? "ok" : "fail");
     w.member_string("barrier_rounds", selftest.barrier_rounds ? "ok" : "fail");
+    if (tuning.present && !opt.no_bench) {
+        w.member_string("tg_kernel", tuning.tg_ok ? "ok" : "fail");
+    }
     w.end_object();
 
     w.key("timing");
@@ -454,6 +595,22 @@ int main(int argc, char ** argv) {
     snbtune::KernelKnobs knobs;
     (void) snbtune::probe_kernel_knobs(knobs, sysfs_root, warnings);
 
+    // task 056: a restricted affinity (taskset, numactl -C/-N, cgroup cpuset) makes every pin to the other
+    // CPUs fail; those threads then float and the per-node numbers in the profile are not per node
+    if (opt.sysfs_root.empty()) {
+        std::vector<int> all;
+        for (const snbtune::CpuInfo & c : topo.cpus) {
+            all.push_back(c.id);
+        }
+        const std::vector<int> outside = snbtune::platform::cpus_outside_affinity(all);
+        if (!outside.empty()) {
+            warnings.push_back("NUMA-CHECK WARN tune affinity: " + std::to_string(outside.size()) + " of " +
+                               std::to_string(all.size()) + " CPUs are outside this process's affinity (taskset/numactl/"
+                               "cgroup, first: cpu " + std::to_string(outside.front()) + "): pins to them fail and the "
+                               "per-node measurements are unreliable - run llama-snb-tune without CPU restrictions");
+        }
+    }
+
     const int logical = std::max(1, static_cast<int>(topo.cpus.size()));
     snbtune::BenchParams params;
     params.seed = opt.seed;
@@ -497,6 +654,37 @@ int main(int argc, char ** argv) {
     params.run_latency = !opt.no_bench;
     params.run_barrier = !opt.no_bench;
 
+    // TG kernel / thread count sweep (task 033): the measurements the engine's thread, HT, NUMA,
+    // barrier and prefetch choices are made from. `--quick` keeps the whole run under 5 min.
+    snbtune::TgParams tg_params;
+    tg_params.seed = opt.seed;
+    tg_params.max_threads = params.max_threads;
+    tg_params.reps = 1;
+    if (opt.dev) {
+        tg_params.weights_bytes = 8ull << 20;
+        tg_params.min_seconds = 0.2;
+        tg_params.measure_max_seconds = 1.0;
+        tg_params.prefetch_sweep = {0, 512, 1024, 2048};
+    } else {
+        const std::uint64_t node_l3 = topo.l3_bytes_total / std::max<std::size_t>(1, topo.nodes.size());
+        std::uint64_t wb = 2 * node_l3;
+        if (wb < (64ull << 20)) {
+            wb = 64ull << 20;   // >= 3x the node L3 of an E5-4650 (20 MB): a DRAM stream, not L3
+        }
+        if (wb > (256ull << 20)) {
+            wb = 256ull << 20;
+        }
+        tg_params.weights_bytes = static_cast<std::size_t>(wb);
+        tg_params.measure_max_seconds = 3.0;
+        tg_params.prefetch_sweep = {0, 512, 1024, 2048, 4096};
+    }
+    if (opt.tg_bytes > 0) {
+        tg_params.weights_bytes = static_cast<std::size_t>(opt.tg_bytes);
+    }
+    if (opt.dev && params.max_threads < 2) {
+        params.max_threads = std::max(params.max_threads, 1);
+    }
+
     if (params.max_threads < logical) {
         warnings.push_back("running with max_threads=" + std::to_string(params.max_threads) + " of " +
                            std::to_string(logical) + " logical CPUs; per-node peaks may be partial");
@@ -525,9 +713,49 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // --- TG kernel / thread sweep and the tuning decision ---------------------------------
+    TuningInput tuning;
+    tuning.tg_ok = true;
+    bool tg_budget_ok = true;
+    if (!opt.no_bench && !opt.no_tg) {
+        // --max-seconds is a whole-run budget: the bandwidth / latency / barrier phases ran first and
+        // may have used all of it, in which case the TG sweep must not start at all
+        const double elapsed   = snbtune::platform::now_seconds() - t_start;
+        const double remaining = params.max_seconds - elapsed;
+        if (remaining < 3.0) {
+            tg_budget_ok = false;
+            warnings.push_back("TG sweep skipped: the --max-seconds budget is used up; the profile has "
+                               "no tuning section (re-run with a larger --max-seconds)");
+        } else {
+            // keep a few seconds for writing the profile
+            tg_params.budget_seconds = std::max(1.0, remaining - 5.0);
+        }
+    }
+    if (!opt.no_bench && !opt.no_tg && tg_budget_ok) {
+        tuning.tg = snbtune::run_tg_benchmarks(topo, tg_params, warnings);
+        tuning.present   = tuning.tg.done;
+        tuning.tg_ok     = tuning.tg.kernel_ok;
+        tuning.measured_at = iso_timestamp();
+        if (tuning.present) {
+            tuning.decision = snbtune::decide_tuning(topo, res, tuning.tg);
+        }
+        if (!tuning.tg.kernel_ok) {
+            warnings.push_back("TG kernel self-test failed: no thread/HT/prefetch measurement");
+        }
+        if (tuning.present && !tuning.tg.complete) {
+            warnings.push_back("TG sweep was cut short by the time budget; the decision may be partial");
+        }
+    }
+
+    if (snbtune::platform::pin_failures() > 0) {
+        warnings.push_back("NUMA-CHECK FAIL tune pin: " + std::to_string(snbtune::platform::pin_failures()) +
+                           " thread pin(s) were refused by the OS: those measurements ran on unpinned threads "
+                           "(wrong CPU/node), the profile's per-node numbers are unreliable");
+    }
+
     const double total_seconds = snbtune::platform::now_seconds() - t_start;
-    const std::string json = build_profile(opt, host, topo, knobs, params, selftest, res, total_seconds,
-                                           sysfs_root, warnings);
+    const std::string json = build_profile(opt, host, topo, knobs, params, selftest, res, tuning,
+                                           total_seconds, sysfs_root, warnings);
 
     if (opt.out == "-") {
         std::fwrite(json.data(), 1, json.size(), stdout);
@@ -555,9 +783,24 @@ int main(int argc, char ** argv) {
         std::printf("  topology: %zu node(s), %d package(s), %d cores, %d threads/core (%s)\n",
                     topo.nodes.size(), topo.packages, topo.cores, topo.threads_per_core,
                     topo.source.c_str());
-        std::printf("  selftest: read-reduce %s, barrier %s\n",
+        std::printf("  selftest: read-reduce %s, barrier %s%s\n",
                     selftest.read_reduce ? "ok" : "FAILED",
-                    selftest.barrier_rounds ? "ok" : "FAILED");
+                    selftest.barrier_rounds ? "ok" : "FAILED",
+                    tuning.present ? (tuning.tg_ok ? ", TG kernel ok" : ", TG kernel FAILED") : "");
+        if (tuning.present) {
+            std::printf("  tuning:   %d thread(s)/node, HT tg=%s pp=%s, numa=%s, barrier=%s, prefetch=%d B\n",
+                        tuning.decision.threads_per_node,
+                        tuning.decision.ht_tg > 0 ? "on" : (tuning.decision.ht_tg == 0 ? "off" : "?"),
+                        tuning.decision.ht_pp > 0 ? "on" : (tuning.decision.ht_pp == 0 ? "off" : "?"),
+                        tuning.decision.numa_mode.empty() ? "-" : tuning.decision.numa_mode.c_str(),
+                        tuning.decision.barrier.empty() ? "-" : tuning.decision.barrier.c_str(),
+                        tuning.decision.prefetch_bytes);
+            if (tuning.tg.all_nodes_done) {
+                std::printf("  TG all nodes: %d threads, %.1f weights/s, %.1f GB/s\n",
+                            tuning.tg.all_nodes.threads, tuning.tg.all_nodes.weights_per_s,
+                            tuning.tg.all_nodes.gbs);
+            }
+        }
         std::printf("  profile:  %s (%zu warnings, %.2f s)\n", opt.out.c_str(), warnings.size(),
                     total_seconds);
     }
@@ -565,7 +808,7 @@ int main(int argc, char ** argv) {
     for (const std::string & w : warnings) {
         std::fprintf(stderr, "warning: %s\n", w.c_str());
     }
-    if (!selftest.read_reduce || !selftest.barrier_rounds) {
+    if (!selftest.read_reduce || !selftest.barrier_rounds || !tuning.tg_ok) {
         return 3;
     }
     return 0;

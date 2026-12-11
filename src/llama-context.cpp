@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-numa-load.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -146,6 +147,12 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_comb_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_COMB,
     /*.name             =*/ "fused DeepSeek V4 HC comb",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_dsv4_hc_mix_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DSV4_HC_MIX,
+    /*.name             =*/ "fused DeepSeek V4 HC mix",
     /*.n_tokens_per_seq =*/ 1,
 };
 
@@ -315,6 +322,8 @@ llama_context::llama_context(
 
     cparams.fused_dsv4_hc_pre  = true;
     cparams.fused_dsv4_hc_comb = true;
+    const char * hc_mix_env = getenv("LLAMA_DSV4_HC_MIX");
+    cparams.fused_dsv4_hc_mix  = !hc_mix_env || strcmp(hc_mix_env, "0") != 0;
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = true;
 
@@ -539,6 +548,40 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        // task 076: plan = execution for the KV caches. Under the NUMA load plan every node holds one full KV
+        // copy (CPU_NUMA_KV; with GGML_NUMA_REPL_KV=0 the single interleaved copy is charged in full, as at load).
+        // Measure the exact cache bytes without allocating (no_alloc memory) and repeat the plan's per-node check
+        // (planned weights + KV <= RAM after the 5 % margin) before the caches are allocated.
+        if (!model.no_alloc() && !model.numa_plan_avail.empty()) {
+            llama_memory_params params_probe = params_mem;
+            params_probe.no_alloc = true;
+            std::unique_ptr<llama_memory_i> probe(model.create_memory(params_probe, cparams));
+            uint64_t kv_node = 0;
+            if (probe) {
+                for (const auto & [buft, size] : probe->memory_breakdown()) {
+                    kv_node += size; // CPU_NUMA_KV: one replica = the bytes on each node
+                }
+            }
+            bool fits = true;
+            uint64_t worst = 0;
+            for (size_t i = 0; i < model.numa_plan_avail.size() && i < model.numa_plan_used.size(); ++i) {
+                const uint64_t need = model.numa_plan_used[i] + kv_node;
+                fits = fits && need <= model.numa_plan_avail[i];
+                worst = std::max(worst, need);
+            }
+            LLAMA_LOG_INFO("%s: NUMA plan: KV actual=%" PRIu64 " bytes per node (%s, x%d), load-time estimate=%" PRIu64
+                ", largest node weights+KV=%" PRIu64 " bytes: %s\n", __func__, kv_node,
+                ggml_backend_cpu_numa_kv_buffer_type() ? "CPU_NUMA_KV" : "single copy, charged in full",
+                ggml_backend_cpu_numa_repl_n_replicas(), model.numa_plan_kv_reserve, worst, fits ? "fits" : "DOES NOT FIT");
+            if (!fits) {
+                const char * error = "NUMA plan: the KV caches do not fit next to the planned weights on every node; "
+                                     "use a smaller context (or GGML_NUMA_REPL_KV=0 for a single interleaved copy)";
+                std::fprintf(stderr, "%s\n", error); // the common logger is asynchronous (see numa_load_verify)
+                throw std::runtime_error(error);
+            }
+        }
+
+        numa_load_interleave interleave(model.no_alloc() ? 0 : ggml_backend_cpu_numa_repl_n_replicas());
         memory.reset(model.create_memory(params_mem, cparams));
     }
 
@@ -723,6 +766,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused DeepSeek V4 HC support:\n", func);
         resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
         resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
+        resolve(llm_fused_op_dsv4_hc_mix_probe,  cparams.fused_dsv4_hc_mix);
         resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
         cparams.auto_fhc = false;
     }
@@ -4258,14 +4302,24 @@ void llama_context::perf_reset() {
     // note: the reallocation counters are not reset - they track the lifetime totals for this context
 }
 
+// task 076: NUMA replica buffer types hold one copy per node; report the RAM they really use (#57 follow-up)
+static size_t llama_numa_copies(ggml_backend_buffer_type_t buft) {
+    const int n = ggml_backend_cpu_numa_repl_n_replicas();
+    if (n > 1 && buft != nullptr && (buft == ggml_backend_cpu_numa_repl_buffer_type() ||
+            buft == ggml_backend_cpu_numa_repl_packed_buffer_type() || buft == ggml_backend_cpu_numa_kv_buffer_type())) {
+        return (size_t) n;
+    }
+    return 1;
+}
+
 llama_memory_breakdown llama_context::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
     for (const auto & [buft, size] : model.memory_breakdown()) {
-        ret[buft].model += size;
+        ret[buft].model += size * llama_numa_copies(buft);
     }
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
-            ret[buft].context += size;
+            ret[buft].context += size * llama_numa_copies(buft);
         }
     }
     if (moe_cache) {
