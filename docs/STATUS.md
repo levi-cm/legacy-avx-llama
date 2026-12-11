@@ -28,6 +28,11 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **081 merged (#73)** (Opus; Sol lane started without tools): DSV4.1's grouped 3-D `wo_a` on Q8_0 R4 (TG, 5–16 verify,
+  PP GEMM; `CPU_NUMA_REPL_PACKED` under NUMA), byte-neutral (slices keep their GGUF offsets), per-slice bit-identical to the 2-D R4
+  path, broadcast like mainline, permuted src1 read by stride in the pack. `numa-repl.cpp`: a layout that cannot run the op at all no
+  longer blocks standard-layout expert shards (Q8_0 experts stay sharded). Logits byte-identical NUMA off vs 2 fake nodes; truth
+  ratio 1.022 vs a `wo_a`-plain reference. Gate on #73 + main PASS (608/608 SDE).
 - 2026-12-11 · **080 merged (#72)** (Opus; Sol refused it): GLM-5.3 MLA latent norms (`q_a_layernorm`, `kv_a_layernorm`) now eps 1e-6 per the
   planning-thread rule — `config.json` has only `rms_norm_eps` 1e-5 and no latent field, the transformers `modeling_glm_moe_dsa.py`
   builds both norms with the class default 1e-6 (vLLM passes `rms_norm_eps`, as we did). GGUF override via the existing
