@@ -1810,7 +1810,8 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    if (!params->use_ref && src1_cont) {
+    // small batches (speculative verification) stay on the batch-invariant vec_dot path, see GGML_CPU_BATCH_INVARIANT_N
+    if (!params->use_ref && src1_cont && ne11 > GGML_CPU_BATCH_INVARIANT_N) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -1941,7 +1942,7 @@ UseGgmlGemm1:;
     }
 
 #if GGML_USE_LLAMAFILE
-    if (!params->use_ref && src1->type != vec_dot_type) {
+    if (!params->use_ref && src1->type != vec_dot_type && ne11 > GGML_CPU_BATCH_INVARIANT_N) {
         const void* wdata = wdata_packed;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -2359,12 +2360,33 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        const char * src0_cur = (const char *) ggml_cpu_src_data(params, src0) + cur_a * nb02;
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : wdata_packed;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
         const int64_t nr0 = ne01;
         const int64_t nr1 = cne1;
+
+        if (ggml_cpu_numa_shard_n > 0 && ggml_cpu_numa_is_sharded(src0)) {
+            // experts row-sharded by NUMA node (task 032): node-aligned static row split, all columns per thread,
+            // no chunk stealing (a stolen chunk could lie on another node). Each dst element is still one vec_dot
+            // over the whole row, so the result does not depend on the split.
+            struct ggml_cpu_mmid_work w;
+            ggml_cpu_mmid_work_init(params, src0, 16, &w);
+            for (int s = 0; s < w.n_seg; ++s) {
+                const int64_t ir0_start = w.u0[s] * 16;
+                const int64_t ir0_end   = MIN(w.u1[s] * 16, nr0);
+                if (ir0_start < ir0_end) {
+                    ggml_compute_forward_mul_mat_id_one_chunk(
+                        dst, src0, src1, ids, cur_a,
+                        ir0_start, ir0_end, 0, nr1,
+                        ggml_cpu_mmid_expert_data(params, src0, w.node[s], cur_a), matrix_rows, row_size, src1_cont, wdata
+                    );
+                }
+            }
+            continue;
+        }
+
+        const char * src0_cur = (const char *) ggml_cpu_src_data(params, src0) + cur_a * nb02;
 
         int chunk_size = 16;
         if (nr0 == 1 || nr1 == 1) {
@@ -2418,6 +2440,68 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+// task 036 (D1, 1-3 parallel streams): GGML_KERNEL_PATH=<prefix>|1 logs one line per computed
+// MUL_MAT / MUL_MAT_ID / FLASH_ATTN_EXT node with the kernel path it takes and its column count n,
+// so that a multi-slot server decode can be traced op by op (LLAMA_OP_DUMP gives the graph, this
+// gives the dispatch). Unset (the default) is a no-op: one getenv at the first of these ops.
+// Only thread 0 logs, in graph order. Columns: op, dst name, src0 type, n, path, detail.
+static void ggml_kernel_path_log(const struct ggml_compute_params * params, const struct ggml_tensor * t, const char * path) {
+    static int state = 0; // 0 = not read yet, 1 = off, 2 = on
+    static FILE * fp = NULL;
+
+    if (params->ith != 0) {
+        return;
+    }
+
+    if (state == 0) {
+        const char * env = getenv("GGML_KERNEL_PATH");
+        state = 1;
+        if (env != NULL && *env != '\0') {
+            if (strcmp(env, "1") == 0) {
+                fp    = stderr;
+                state = 2;
+            } else {
+                char path_buf[1024];
+                snprintf(path_buf, sizeof(path_buf), "%s.txt", env);
+                fp = fopen(path_buf, "w");
+                if (fp != NULL) {
+                    state = 2;
+                }
+            }
+        }
+    }
+
+    if (state != 2) {
+        return;
+    }
+
+    int64_t n = 0;
+    char   det[128] = "-";
+    switch (t->op) {
+        case GGML_OP_MUL_MAT:
+            n = t->src[1]->ne[1]*t->src[1]->ne[2]*t->src[1]->ne[3];
+            break;
+        case GGML_OP_MUL_MAT_ID:
+            // n_tokens columns per expert at most: ds is [n_ff, n_expert_used, n_tokens]
+            n = t->src[1]->ne[1]*t->src[1]->ne[2]*t->src[1]->ne[3];
+            snprintf(det, sizeof(det), "n_ids=%lld experts=%lld",
+                     (long long) t->src[2]->ne[0], (long long) t->src[0]->ne[2]);
+            break;
+        case GGML_OP_FLASH_ATTN_EXT:
+            n = t->ne[2]*t->ne[3]; // tokens/sequences; heads are in ne1
+            snprintf(det, sizeof(det), "n_head=%lld dst_ne=%lld,%lld,%lld kv_rows=%lld",
+                     (long long) t->src[0]->ne[2], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                     t->src[5] != NULL ? (long long) t->src[5]->ne[0] : (long long) -1);
+            break;
+        default:
+            return;
+    }
+
+    fprintf(fp, "%s\t%s\t%s\tn=%lld\t%s\t%s\n", ggml_op_name(t->op), t->name,
+            ggml_type_name(t->src[0]->type), (long long) n, path, det);
+    fflush(fp);
+}
+
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
@@ -2427,6 +2511,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
 
     // extra_buffer op?
     if (ggml_cpu_extra_compute_forward(params, tensor)) {
+        ggml_kernel_path_log(params, tensor, "repack");
         if (tensor->op == GGML_OP_MUL_MAT) {
             ggml_compute_forward_mul_mat_scale(params, tensor);
         } else if (tensor->op == GGML_OP_MUL_MAT_ID) {
@@ -2434,6 +2519,8 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         }
         return;
     }
+
+    ggml_kernel_path_log(params, tensor, "plain");
 
     switch (tensor->op) {
         case GGML_OP_DUP:
@@ -3819,6 +3906,7 @@ static int ggml_cpu_try_fuse_ops(
             const int          outputs[] = { node_n + 2 };
             if (ggml_can_fuse_subgraph(cgraph, node_n, 3, ops, outputs, 1) &&
                 ggml_cpu_extra_compute_forward_mmid_glu(params, glu->src[0], glu->src[1], glu)) {
+                ggml_kernel_path_log(params, node, "repack+glu"); // gate and up ran fused, one pack
                 return 2;
             }
         }
