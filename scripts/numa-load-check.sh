@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Task 067: the metadata-only plan must match the allocations selected at real load.
+# Only accepts the small, generated model directory. Every execution uses the run-slot lock.
+set -euo pipefail
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+BIN=${1:-.dev/build-snb/bin/llama-perplexity.exe}
+MODELS=${2:-C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/models/tiny}
+OUT=tmp/numa-load-check
+FIX=tools/snb-tune/tests/fixtures/profiles
+mkdir -p "$OUT"
+
+# 4/1 node profiles exercise the same metadata and compatibility probes as the live loader.
+# 2/4 fake-node comparisons: explicit legacy cap restores #42's env-policy selection.
+for arch in deepseek41 glm-dsa; do
+    model="$MODELS/tiny-$arch-f32-mxfp4-moe.gguf"
+    for n in 1 2 4; do
+        export GGML_NUMA_FAKE_NODES=$n GGML_NUMA_TRACE=1
+        unset GGML_NUMA_REPL_MAX_MIB GGML_NUMA_REPL_EXPERTS GGML_NUMA_SHARD_EXPERTS GGML_NUMA_REPACK
+        profile=(--no-tune-profile)
+        case $n in
+            1) profile=(--tune-profile "$FIX/single-1node-v1.json");;
+            4) profile=(--tune-profile "$FIX/target-4node-v1.json");;
+        esac
+        stem="$OUT/$arch-n$n"
+        args=(-m "$model" --numa replicate -t 2 --threads-batch 2 --ctx-size 128
+              --fit off --no-warmup "${profile[@]}")
+        bash scripts/oracle-run.sh --sde --timeout 300 -- "$BIN" "${args[@]}" --numa-plan-dry-run > "$stem.dry.log" 2>&1
+        bash scripts/oracle-run.sh --timeout 300 -- "$BIN" "${args[@]}" -f scripts/tiny-models/kld-text.txt \
+            --chunks 1 --save-all-logits "$stem.new.bin" > "$stem.new.log" 2>&1
+        ! grep -q "model buffer size =" "$stem.dry.log"
+        grep '^numa-plan tensor:' "$stem.dry.log" | sort > "$stem.dry.plan"
+        grep '^numa-plan tensor:' "$stem.new.log" | sort > "$stem.new.plan"
+        cmp "$stem.dry.plan" "$stem.new.plan"
+        # Existing trace records actual placement for every initialized NUMA tensor.
+        awk '/^numa-plan tensor: CPU_NUMA_/ {print $3, $4}' "$stem.new.log" | sort > "$stem.expected"
+        awk '/numa-trace: CPU_NUMA_/ {for(i=1;i<=NF;i++) if($i=="numa-trace:"){print $(i+1),$(i+2);break}}' "$stem.new.log" | sort > "$stem.actual"
+        cmp "$stem.expected" "$stem.actual"
+        if [ "$n" != 1 ]; then
+            GGML_NUMA_REPL_MAX_MIB=4096 bash scripts/oracle-run.sh --timeout 300 -- "$BIN" "${args[@]}" \
+                -f scripts/tiny-models/kld-text.txt --chunks 1 --save-all-logits "$stem.old.bin" > "$stem.old.log" 2>&1
+            cmp "$stem.new.bin" "$stem.old.bin"
+        fi
+        echo "$arch fake $n: dry/live placement, NUMA trace, and (2/4 nodes) logits exact"
+    done
+done
+
+# A deliberately constrained fixture must refuse before any data mapping/allocation.
+python - "$FIX/target-4node-v1.json" "$OUT/too-small.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    p = json.load(f)
+for n in p["topology"]["nodes"]:
+    n["mem_bytes"] = 1024
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump(p, f)
+PY
+export GGML_NUMA_FAKE_NODES=4
+if bash scripts/oracle-run.sh --timeout 60 -- "$BIN" -m "$MODELS/tiny-deepseek41-f32-mxfp4-moe.gguf" \
+    --numa replicate --tune-profile "$OUT/too-small.json" -t 1 --threads-batch 1 \
+    --ctx-size 128 --fit off > "$OUT/refusal.log" 2>&1; then
+    echo "expected over-budget refusal" >&2
+    exit 1
+fi
+grep -q "NUMA plan exceeds per-node free RAM budget" "$OUT/refusal.log"
+! grep -q "model buffer size =" "$OUT/refusal.log"
+echo "over-budget fixture: rejected before weight allocation"

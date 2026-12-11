@@ -82,7 +82,8 @@ target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)
-target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+set_target_properties(llama-numa-plan-core llama-tune-profile-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads llama-numa-plan-core llama-tune-profile-core)
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

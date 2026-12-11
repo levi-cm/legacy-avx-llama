@@ -1352,17 +1352,81 @@ static void test_bad_input() {
     std::printf("bad input: ok\n");
 }
 
+static void test_load_budget() {
+    int64_t expert_ne[4] = {128, 192, 8, 1};
+    CHECK(llama_numa_load_preference("blk.0.ffn_up_exps.weight", expert_ne) ==
+          LLAMA_NUMA_PLACE_SHARD_ROWS);
+    CHECK(llama_numa_load_preference("token_embd.weight", nullptr) == LLAMA_NUMA_PLACE_INTERLEAVE);
+    CHECK(llama_numa_load_preference("per_layer_token_embd.weight", nullptr) == LLAMA_NUMA_PLACE_INTERLEAVE);
+    CHECK(llama_numa_load_preference("output.weight", nullptr) == LLAMA_NUMA_PLACE_INTERLEAVE);
+    CHECK(llama_numa_load_preference("blk.0.attn_q.weight", nullptr) == LLAMA_NUMA_PLACE_REPLICATE);
+    const std::vector<llama_numa_profile_node> nodes = {{0, 100000}, {1, 200000}};
+    const std::vector<llama_numa_load_item> items = {
+        {"blk.0.attn_q.weight", LLAMA_NUMA_PLACE_REPLICATE, {10000, 10000}},
+        {"blk.0.ffn_up_exps.weight", LLAMA_NUMA_PLACE_SHARD_ROWS, {4096, 8192}, LLAMA_NUMA_PLACE_SHARD_ROWS},
+        {"token_embd.weight", LLAMA_NUMA_PLACE_INTERLEAVE, {1000, 1000}, LLAMA_NUMA_PLACE_INTERLEAVE},
+    };
+    const auto pass = llama_numa_load_check(nodes, items, 10000);
+    CHECK(pass.feasible);
+    CHECK(pass.budget[0] == 85000 && pass.budget[1] == 180000);
+    CHECK(pass.used[0] == 15096 && pass.used[1] == 19192);
+    CHECK(pass.by_placement[LLAMA_NUMA_PLACE_SHARD_ROWS][1] == 8192);
+    CHECK(pass.by_class[LLAMA_NUMA_PLACE_INTERLEAVE][0] == 1000);
+    CHECK(!llama_numa_load_check({{0, 12000}, {1, 200000}}, items, 0).feasible);
+    CHECK(!llama_numa_load_check(nodes, items, 200000).feasible);
+    CHECK(!llama_numa_load_check({}, items, 0).feasible);
+    CHECK(!llama_numa_load_check({{0, 100000}}, items, 0).feasible);
+    const auto overflow = llama_numa_load_check(nodes, {
+        {"a", LLAMA_NUMA_PLACE_REPLICATE, {UINT64_MAX, UINT64_MAX}},
+        {"b", LLAMA_NUMA_PLACE_REPLICATE, {1, 1}}}, 0);
+    CHECK(!overflow.feasible && overflow.used[0] == UINT64_MAX);
+    std::printf("load plan: placement, padded unequal shards, per-node refusal, KV reservation OK\n");
+}
+
+static void test_load_target_shapes(const char * label, const std::vector<llama_numa_tensor> & tensors,
+                                   uint64_t kv_bytes_per_token) {
+    const auto nodes = make_nodes(4, 256ULL * 1000 * 1000 * 1000);
+    std::vector<llama_numa_load_item> items;
+    for (const auto & t : tensors) {
+        const auto placement = llama_numa_load_preference(t.name.c_str(), t.ne);
+        llama_numa_load_item item{t.name, placement, std::vector<uint64_t>(4), placement};
+        for (int i = 0; i < 4; ++i) {
+            if (placement == LLAMA_NUMA_PLACE_REPLICATE) {
+                item.node_bytes[i] = t.bytes;
+            } else if (placement == LLAMA_NUMA_PLACE_SHARD_ROWS) {
+                const uint64_t r0 = i == 0 ? 0 : (i * t.ne[1] / 4) / 64 * 64;
+                const uint64_t r1 = i == 3 ? t.ne[1] : ((i + 1) * t.ne[1] / 4) / 64 * 64;
+                const uint64_t part = t.bytes / t.ne[1] * (r1 - r0);
+                item.node_bytes[i] = (part + 4095) / 4096 * 4096;
+            } else {
+                constexpr uint64_t stripe = 2 * 1024 * 1024;
+                item.node_bytes[i] = std::min((t.bytes + 4095) / 4096 * 4096,
+                        (t.bytes / stripe + 5) / 4 * stripe);
+            }
+        }
+        items.push_back(std::move(item));
+    }
+    // Same conservative x1 KV reservation as load: full estimated cache capacity per node.
+    const auto result = llama_numa_load_check(nodes, items, kv_bytes_per_token * 131072);
+    CHECK(result.feasible);
+    std::printf("\n%s (128K, synthetic tensor shapes, no model data):\n%s",
+        label, llama_numa_load_summary(nodes, result).c_str());
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("test-numa-plan: NUMA placement planner\n");
 
     test_classify();
     test_bad_input();
+    test_load_budget();
 
     const std::vector<llama_numa_tensor> dsv41      = make_dsv41(true);          // native dtypes
     const std::vector<llama_numa_tensor> dsv41_d26  = make_dsv41(true, 4.25, 8.5, 258);  // D26 profile
     const std::vector<llama_numa_tensor> glm53      = make_glm53();
 
+    test_load_target_shapes("DSV4.1 d26", dsv41_d26, 3200);
+    test_load_target_shapes("GLM-5.3 q4k", glm53, 97587);
     test_dsv41_target(dsv41);
     test_dsv41_small_profile(dsv41);
     test_dsv41_replication_limit();
