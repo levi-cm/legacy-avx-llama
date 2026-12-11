@@ -1207,6 +1207,12 @@ static bool ggml_tiled_min_batch(int64_t rows) {
     return rows >= 8 || ggml_tiled_matmul_forced();
 }
 
+// speculative verification batches (<= GGML_CPU_BATCH_INVARIANT_N tokens) must match n = 1 decode bit for bit, so
+// they never take the tiled path (task 031); GGML_CPU_TILED_MM_FORCE still forces it for tests/benchmarks
+static bool ggml_tiled_batch_invariant(int64_t n_tokens) {
+    return n_tokens <= GGML_CPU_BATCH_INVARIANT_N && !ggml_tiled_matmul_forced();
+}
+
 // tiled K-quant matmul; returns true if the op was computed here,
 // false to fall through to the stock path
 bool ggml_compute_forward_mul_mat_tiled(
@@ -1219,7 +1225,7 @@ bool ggml_compute_forward_mul_mat_tiled(
     if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
         return false;
     }
-    if (!ggml_tiled_min_batch(dst->src[1]->ne[1])) {
+    if (!ggml_tiled_min_batch(dst->src[1]->ne[1]) || ggml_tiled_batch_invariant(dst->src[1]->ne[1])) {
         return false;
     }
     return ggml_tiled_matmul_type_dispatch(params, dst);
@@ -1240,8 +1246,8 @@ bool ggml_compute_forward_mul_mat_id_tiled(
     if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
         return false;
     }
-    // profitability is per expert: the rows routed to this expert
-    if (!ggml_tiled_min_batch(cne1)) {
+    // profitability is per expert: the rows routed to this expert; batch invariance is per batch (src1 ne[2] = tokens)
+    if (!ggml_tiled_min_batch(cne1) || ggml_tiled_batch_invariant(dst->src[1]->ne[2])) {
         return false;
     }
     return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);
