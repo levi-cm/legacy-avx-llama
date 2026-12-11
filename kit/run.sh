@@ -32,6 +32,10 @@ usage: bash kit/run.sh [options]
 
   --yes                 assume yes for apt install (stage 2) and other prompts
   --model PATH          real GGUF to benchmark in stage 7 (TG/PP, thread x NUMA matrix)
+  --tiny-model PATH     tiny GGUF for the stage-7 smoke test (default: generate it if
+                        scripts/tiny-models/gen_tiny.py is in this tree)
+  --exec-prefix CMD     TEST-ONLY: run every built binary through CMD, e.g.
+                        "qemu-x86_64 -cpu SandyBridge" (default: empty, run directly)
   --skip-apt            never touch the package manager
   --out DIR             report directory (default: <repo>/report)
   --dry-run             print every command, change nothing
@@ -42,7 +46,7 @@ usage: bash kit/run.sh [options]
   --jobs N              build parallelism (default: nproc)
   --test-jobs N         test-backend-ops workers on this box (default: 4)
   --build-timeout SEC   hard limit for configure+build (default: 3600)
-  --test-timeout SEC    hard limit for the ops test suite (default: 1800)
+  --test-timeout SEC    hard limit for the quantize/ops test suites (default: 1800)
   --bench-timeout SEC   hard limit per llama-bench run with --model (default: 900)
   --bench-threads LIST  thread counts for llama-bench (default: nproc/8,nproc/4,nproc/2,nproc)
   --bench-preset P      quick (pp512/tg32) or full (pp4096/tg128), default: quick
@@ -59,6 +63,8 @@ EOF
 # ----------------------------------------------------------------------------- options ---
 YES=0
 MODEL=""
+TINY_MODEL=""
+EXEC_PREFIX=${KIT_EXEC_PREFIX:-}
 SKIP_APT=0
 OUT=$ROOT/report
 DRY=0
@@ -82,6 +88,10 @@ while [ $# -gt 0 ]; do
         --yes|-y) YES=1 ;;
         --model) MODEL=${2:-}; shift ;;
         --model=*) MODEL=${1#*=} ;;
+        --tiny-model) TINY_MODEL=${2:-}; shift ;;
+        --tiny-model=*) TINY_MODEL=${1#*=} ;;
+        --exec-prefix) EXEC_PREFIX=${2:-}; shift ;;
+        --exec-prefix=*) EXEC_PREFIX=${1#*=} ;;
         --skip-apt) SKIP_APT=1 ;;
         --out) OUT=${2:-}; shift ;;
         --out=*) OUT=${1#*=} ;;
@@ -127,6 +137,26 @@ if [ -n "$MODEL" ]; then
         exit 2
     fi
     MODEL=$(cd "$(dirname "$MODEL")" && pwd)/$(basename "$MODEL")
+fi
+if [ -n "$TINY_MODEL" ]; then
+    if [ ! -r "$TINY_MODEL" ]; then
+        printf 'kit: --tiny-model file not readable: %s\n' "$TINY_MODEL" >&2
+        exit 2
+    fi
+    TINY_MODEL=$(cd "$(dirname "$TINY_MODEL")" && pwd)/$(basename "$TINY_MODEL")
+fi
+
+# --exec-prefix / $KIT_EXEC_PREFIX is a test-only switch: the target box runs the binaries
+# natively, so the default is empty and nothing changes there.
+KIT_EXEC_PREFIX_ARGS=()
+EXEC_PREFIX_TRIMMED=$(printf '%s' "$EXEC_PREFIX" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+if [ -n "$EXEC_PREFIX_TRIMMED" ]; then
+    read -r -a KIT_EXEC_PREFIX_ARGS <<<"$EXEC_PREFIX_TRIMMED"
+    EXEC_PREFIX=$EXEC_PREFIX_TRIMMED
+    if [ ${#KIT_EXEC_PREFIX_ARGS[@]} -gt 0 ] && ! have "${KIT_EXEC_PREFIX_ARGS[0]}"; then
+        printf 'kit: warning: exec prefix binary not found on PATH: %s\n' \
+            "${KIT_EXEC_PREFIX_ARGS[0]}" >&2
+    fi
 fi
 
 case $OUT in
@@ -178,6 +208,8 @@ if ! is_dry; then
         printf 'started_epoch=%s\n' "$(date +%s)"
         printf 'argv=%s\n' "$(qline "$0" "$@")"
         printf 'model=%s\n' "${MODEL:-}"
+        printf 'tiny_model=%s\n' "${TINY_MODEL:-}"
+        printf 'exec_prefix=%s\n' "${EXEC_PREFIX:-}"
         printf 'out=%s\n' "$OUT"
         printf 'kernel=%s\n' "$(uname -sr 2>/dev/null)"
         printf 'distro=%s\n' "$(distro_id)"
@@ -294,6 +326,7 @@ stage_probe() {
     local -a pyargs=("$PY" "$KIT_DIR/lib/probe.py" --raw "$raw" --json "$OUT/probe.json"
                      --md "$OUT/probe.md" --status "$OUT/probe.status"
                      --kit-version "$KIT_VERSION")
+    if is_exec_prefixed; then pyargs+=(--emulated); fi
     [ -z "$PY" ] && pyargs=(python3 "${pyargs[@]:1}")
 
     if is_dry; then
@@ -331,7 +364,8 @@ stage_probe() {
 }
 
 stage_deps() {
-    local -a pkgs=(build-essential cmake git python3 numactl)
+    # python3-numpy: scripts/tiny-models/gen_tiny.py (task 003) needs it for the tiny smoke test
+    local -a pkgs=(build-essential cmake git python3 python3-numpy numactl)
     if [ "$SKIP_APT" = 1 ]; then st SKIP "--skip-apt"; return 0; fi
     if [ "$NO_SUDO" = 1 ] && [ "$(id -u)" != 0 ]; then
         st SKIP "--no-sudo: cannot install packages"
@@ -342,13 +376,13 @@ stage_deps() {
             run sudo apt-get update
             run sudo apt-get install -y "${pkgs[@]}"
         fi
-        st SKIP "no apt-get (distro $(distro_id)): install build-essential cmake git python3 numactl yourself"
+        st SKIP "no apt-get (distro $(distro_id)): install build-essential cmake git python3 python3-numpy numactl yourself"
         return 0
     fi
     local -a apt=()
     if [ "$(id -u)" != 0 ]; then
         if [ -z "$AS_ROOT" ]; then
-            st SKIP "no sudo: install build-essential cmake git python3 numactl yourself"
+            st SKIP "no sudo: install build-essential cmake git python3 python3-numpy numactl yourself"
             return 0
         fi
         # shellcheck disable=SC2206
@@ -383,7 +417,7 @@ stage_deps() {
         st WARN "apt-get install failed: install missing tools yourself and re-run"
         return 0
     fi
-    st OK "build-essential cmake git python3 numactl installed"
+    st OK "build-essential cmake git python3 python3-numpy numactl installed"
 }
 
 build_targets() {
@@ -536,18 +570,43 @@ stage_tests() {
     ops=$(test_ops_filter)
     local -a ops_cmd=("$tbo" test -b CPU -j "$TEST_JOBS" -o "$ops")
     local -a gate_cmd=(bash "$ROOT/scripts/gate.sh" --build-dir "$BUILD_DIR" --skip-build --quick)
+    # The kit's own stage 4 is the strict, authoritative scan; gate.sh here is a cross-check of
+    # the test steps. Without --no-strict-scan a pre-existing scan hit would make this stage
+    # say "tests FAILED" even when every test passed (seen on the first Linux/QEMU run: the
+    # only gate failure was the libmtmd scan hit that stage 4 already reports).
+    gate_cmd+=(--no-strict-scan)
     local have_gate=0 have_tbo_sh=0 have_tq=0 have_tboc=0
-    [ -x "$ROOT/scripts/gate.sh" ] && have_gate=1
-    [ -x "$ROOT/scripts/tbo.sh" ] && have_tbo_sh=1
+    # Repo scripts are invoked through `bash` and are committed mode 644 (Windows checkouts do
+    # not record the exec bit), so `-x` is wrong here: a fresh Linux clone would silently
+    # skip both suites. Built binaries below still use -x.
+    [ -f "$ROOT/scripts/gate.sh" ] && have_gate=1
+    [ -f "$ROOT/scripts/tbo.sh" ] && have_tbo_sh=1
     [ -x "$tq" ] && have_tq=1
     [ -x "$tbo" ] && have_tboc=1
 
+    # tbo.sh level: the ISA-true subset is what the target box runs (minutes); --native-full is
+    # the dev superset. With an exec prefix the subset runs through the emulator (wrapper below).
+    local tbo_level=--native-full
+    if is_exec_prefixed || on_linux; then tbo_level=--native-subset; fi
+    # gate.sh insists on an ISA oracle (qemu on Linux). The target box executes natively and
+    # normally has no qemu-user, so skip gate's oracle there instead of failing the stage.
+    # With a kit exec prefix the numerics already run under the emulator (tbo.sh), so the gate
+    # is a scan-only cross-check.
+    if is_exec_prefixed || { on_linux && ! have qemu-x86_64; }; then
+        gate_cmd+=(--no-oracle)
+    fi
+
     if is_dry; then
-        run "$tq"
+        runx "$tq"
         if [ "$have_tbo_sh" = 1 ]; then
-            run bash "$ROOT/scripts/tbo.sh" --native-full
+            local tbo_dry=$tbo
+            if is_exec_prefixed; then
+                tbo_dry=$OUT/exec/test-backend-ops
+                say "[dry-run] (wrapper) $tbo_dry would exec the prefix + $tbo"
+            fi
+            run bash "$ROOT/scripts/tbo.sh" "$tbo_level" --bin "$tbo_dry" --log-dir "$OUT/tbo"
         else
-            run "${ops_cmd[@]}"
+            runx "${ops_cmd[@]}"
         fi
         if [ "$have_gate" = 1 ]; then
             run "${gate_cmd[@]}"
@@ -561,7 +620,9 @@ stage_tests() {
 
     local notes=() ok=1
     if [ "$have_tq" = 1 ]; then
-        if tmo 600 "$tq"; then notes+=("test-quantize-fns ok"); else
+        # test-quantize-fns is quick natively but takes tens of minutes under an emulator, so
+        # the same --test-timeout budget applies (600 s cut it off in the first QEMU run).
+        if tmox "$TEST_TIMEOUT" "$tq"; then notes+=("test-quantize-fns ok"); else
             ok=0; notes+=("test-quantize-fns FAILED")
         fi
     else
@@ -569,13 +630,23 @@ stage_tests() {
     fi
 
     if [ "$have_tbo_sh" = 1 ]; then
-        if tmo "$TEST_TIMEOUT" bash "$ROOT/scripts/tbo.sh" --native-full; then
-            notes+=("CPU-vs-reference suite via scripts/tbo.sh --native-full ok")
+        local tbo_bin=$tbo
+        if is_exec_prefixed; then
+            tbo_bin=$(exec_wrapper "$OUT/exec" test-backend-ops "$tbo")
+            if [ -z "$tbo_bin" ]; then
+                ok=0
+                notes+=("exec-prefix wrapper could not be written")
+                tbo_bin=$tbo
+            fi
+        fi
+        if tmo "$TEST_TIMEOUT" bash "$ROOT/scripts/tbo.sh" "$tbo_level" \
+                --bin "$tbo_bin" --log-dir "$OUT/tbo"; then
+            notes+=("CPU-vs-reference suite via scripts/tbo.sh $tbo_level ok")
         else
-            ok=0; notes+=("scripts/tbo.sh --native-full FAILED")
+            ok=0; notes+=("scripts/tbo.sh $tbo_level FAILED")
         fi
     elif [ "$have_tboc" = 1 ]; then
-        if tmo "$TEST_TIMEOUT" "${ops_cmd[@]}"; then
+        if tmox "$TEST_TIMEOUT" "${ops_cmd[@]}"; then
             notes+=("test-backend-ops -b CPU ($ops) ok")
         else
             ok=0; notes+=("test-backend-ops -b CPU FAILED (see log)")
@@ -602,18 +673,26 @@ stage_tests() {
 
 stage_tune() {
     local tool=$BIN/llama-snb-tune
-    if [ ! -x "$tool" ]; then
-        st NA "llama-snb-tune not available in this version (task 006 not merged into this tree)"
-        return 0
-    fi
+    # --quick is the target-box budget (D6). Under an exec prefix (emulator) the measured
+    # wall times are meaningless, so use --dev: tiny buffers, 2 workers, seconds not minutes.
     local -a cmd=("$tool" --quick --out "$OUT/profile.json")
+    if is_exec_prefixed; then
+        cmd=("$tool" --dev --max-threads 2 --out "$OUT/profile.json")
+    fi
     if is_dry; then
-        run "${cmd[@]}"
-        st DRYRUN "dry run: quick tune printed"
+        runx "${cmd[@]}"
+        if [ ! -x "$tool" ]; then
+            say "[dry-run] ($tool is not built: a real run would report 'not available' here)"
+        fi
+        st DRYRUN "dry run: tune command printed"
         return 0
     fi
-    if ! tmo 900 "${cmd[@]}"; then
-        st WARN "llama-snb-tune --quick failed or timed out (see log)"
+    if [ ! -x "$tool" ]; then
+        st NA "llama-snb-tune not available in this version (tool not built)"
+        return 0
+    fi
+    if ! tmox 900 "${cmd[@]}"; then
+        st WARN "llama-snb-tune failed or timed out (see log)"
         return 0
     fi
     if [ -z "$PY" ] || ! "$PY" -c 'import json,sys; json.load(open(sys.argv[1]))' \
@@ -643,7 +722,7 @@ print("tuning:", ", ".join(f"{k}={p[k]}" for k in ("threads_per_node","ht_tg","h
 stage_bench() {
     local notes=() warn=0
     local gen=$ROOT/scripts/tiny-models/gen_tiny.py
-    local tiny=""
+    local tiny=${TINY_MODEL:-}
     local -a tiny_cmd=("$PY" "$gen" --out "$OUT/tiny")
     local bench_threads=$BENCH_THREADS
     local pp=512 tg=32
@@ -659,16 +738,30 @@ stage_bench() {
     fi
     local -a real_cmd=("$BIN/llama-bench" -m "$MODEL" -t "$bench_threads" -p "$pp" -n "$tg"
                        -r 2 -o md)
-    local run_tiny=0
-    [ -f "$gen" ] && [ -n "$PY" ] && run_tiny=1
+    # --tiny-model wins; otherwise use the generator when this tree has one (task 003).
+    # gen_tiny.py needs numpy; the deps stage installs python3-numpy, but say so instead of
+    # just failing when it is missing (e.g. --skip-apt on a dev box).
+    local run_gen=0 gen_note=""
+    if [ -z "$tiny" ] && [ -f "$gen" ] && [ -n "$PY" ]; then
+        if "$PY" -c 'import numpy' >/dev/null 2>&1; then
+            run_gen=1
+        else
+            gen_note="tiny generator needs python3-numpy (the deps stage installs it); pass --tiny-model"
+        fi
+    fi
 
     if is_dry; then
-        if [ "$run_tiny" = 1 ]; then
+        if [ -n "$tiny" ]; then
+            tmox 900 "$BIN/llama-cli" -m "$tiny" -t 2 -n 16 -st -p "hello"
+            tmox 900 "$BIN/llama-bench" -m "$tiny" -t 2 -p 64 -n 16 -r 2 -o md
+        elif [ "$run_gen" = 1 ]; then
             mkd "$OUT/tiny"
             run "${tiny_cmd[@]}"
-            run "$BIN/llama-cli" -m "$OUT/tiny/<generated>.gguf" -t 2 -n 16 -no-cnv -p "hello"
+            tmox 900 "$BIN/llama-cli" -m "$OUT/tiny/<generated>.gguf" -t 2 -n 16 -st -p "hello"
+        elif [ -n "$gen_note" ]; then
+            say "[dry-run] ($gen_note)"
         else
-            say "[dry-run] (no tiny-model generator in this tree: tiny smoke would be skipped)"
+            say "[dry-run] (no tiny model: pass --tiny-model or add scripts/tiny-models/gen_tiny.py)"
         fi
         if [ "$PROFILE_RUNS" = 1 ]; then
             for _numa in distribute replicate; do
@@ -676,7 +769,8 @@ stage_bench() {
                     _thr=$(profile_threads)
                     [ -z "$_thr" ] && _thr=${bench_threads##*,}
                     run env GGML_CPU_PROFILE=1 "LLAMA_PROFILE_OUT=$OUT/op-profile/tiny-$_numa-$_barrier" \
-                        "GGML_BARRIER=$_barrier" "$BIN/llama-cli" \
+                        "GGML_BARRIER=$_barrier" \
+                        ${KIT_EXEC_PREFIX_ARGS[@]+"${KIT_EXEC_PREFIX_ARGS[@]}"} "$BIN/llama-cli" \
                         -m "${tiny:-$OUT/tiny/<generated>.gguf}" -t "$_thr" \
                         -n "$PROFILE_TOKENS" -c 512 --temp 0 --no-warmup -st --numa "$_numa" \
                         -p "The quick brown fox jumps over the lazy dog."
@@ -686,23 +780,22 @@ stage_bench() {
                 _thr=$(profile_threads)
                 [ -z "$_thr" ] && _thr=${bench_threads##*,}
                 run env GGML_CPU_PROFILE=1 "LLAMA_PROFILE_OUT=$OUT/op-profile/real-distribute-flat" \
-                    GGML_BARRIER=flat "$BIN/llama-cli" -m "$MODEL" -t "$_thr" \
-                    -n "$PROFILE_TOKENS" -c 2048 --temp 0 --no-warmup -st --numa distribute \
-                    -p "The quick brown fox jumps over the lazy dog."
+                    GGML_BARRIER=flat \
+                    ${KIT_EXEC_PREFIX_ARGS[@]+"${KIT_EXEC_PREFIX_ARGS[@]}"} "$BIN/llama-cli" \
+                    -m "$MODEL" -t "$_thr" -n "$PROFILE_TOKENS" -c 2048 --temp 0 --no-warmup \
+                    -st --numa distribute -p "The quick brown fox jumps over the lazy dog."
             fi
         fi
+        # task 056: NUMA self-check (pinning, thread->node split, mbind placement via move_pages)
         _thr=$(profile_threads)
-        run "$BIN/llama-cli" -m "${tiny:-$OUT/tiny/<generated>.gguf}" -t "${_thr:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}"             -n 4 -c 512 --temp 0 --no-warmup -st --numa replicate -p "hello"
-        if [ -n "$MODEL" ]; then
-            run "${real_cmd[@]}"
-            run numactl --interleave=all "${real_cmd[@]}"
-            run numactl --cpunodebind=0 --membind=0 "${real_cmd[@]}"
-        fi
-        st DRYRUN "dry run: bench commands printed"
-        return 0
-    fi
-
-    if [ "$run_tiny" = 1 ]; then
+        [ -z "$_thr" ] && _thr=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)
+        tmocap "$OUT/numa-check.log" 300 \
+            ${KIT_EXEC_PREFIX_ARGS[@]+"${KIT_EXEC_PREFIX_ARGS[@]}"} "$BIN/llama-cli" \
+            -m "${tiny:-$OUT/tiny/<generated>.gguf}" -t "$_thr" -n 4 -c 512 --temp 0 \
+            --no-warmup -st --numa replicate -p "hello"
+    elif [ -n "$tiny" ]; then
+        notes+=("tiny model: $(basename "$tiny")")
+    elif [ "$run_gen" = 1 ]; then
         mkd "$OUT/tiny"
         if run "${tiny_cmd[@]}"; then
             tiny=$(find "$OUT/tiny" -maxdepth 1 -name '*.gguf' -print 2>/dev/null | sort | head -1)
@@ -713,18 +806,22 @@ stage_bench() {
             warn=1
             notes+=("tiny model generator failed (see log)")
         fi
+    elif [ -n "$gen_note" ]; then
+        notes+=("$gen_note")
     else
-        notes+=("no tiny-model generator (scripts/tiny-models/gen_tiny.py) in this tree")
+        notes+=("no tiny model: no scripts/tiny-models/gen_tiny.py in this tree and no --tiny-model")
     fi
 
-    if [ -n "$tiny" ]; then
-        if tmo 300 "$BIN/llama-cli" -m "$tiny" -t 2 -n 16 -no-cnv -p "The quick brown fox jumps over the lazy dog."; then
+    if ! is_dry && [ -n "$tiny" ]; then
+        # -st = single turn: this tree's llama-cli has no -no-cnv (that flag is
+        # llama-completion's); without -st a prompt in CLI mode waits for input.
+        if tmox 900 "$BIN/llama-cli" -m "$tiny" -t 2 -n 16 -st -p "The quick brown fox jumps over the lazy dog."; then
             notes+=("tiny llama-cli smoke ok")
         else
             warn=1
             notes+=("tiny llama-cli smoke FAILED")
         fi
-        if tmo 300 "$BIN/llama-bench" -m "$tiny" -t 2 -p 64 -n 16 -r 2 -o md; then
+        if tmox 900 "$BIN/llama-bench" -m "$tiny" -t 2 -p 64 -n 16 -r 2 -o md; then
             notes+=("tiny llama-bench ok")
         else
             warn=1
@@ -735,7 +832,10 @@ stage_bench() {
         local nc_thr nc_fail nc_warn
         nc_thr=$(profile_threads)
         [ -z "$nc_thr" ] && nc_thr=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)
-        if tmocap "$OUT/numa-check.log" 300 "$BIN/llama-cli" -m "$tiny" -t "$nc_thr" -n 4 -c 512 --temp 0                 --no-warmup -st --numa replicate -p "The quick brown fox jumps over the lazy dog."; then
+        if tmocap "$OUT/numa-check.log" 300 \
+                ${KIT_EXEC_PREFIX_ARGS[@]+"${KIT_EXEC_PREFIX_ARGS[@]}"} "$BIN/llama-cli" \
+                -m "$tiny" -t "$nc_thr" -n 4 -c 512 --temp 0 --no-warmup -st --numa replicate \
+                -p "The quick brown fox jumps over the lazy dog."; then
             nc_fail=$(grep -c 'NUMA-CHECK FAIL' "$OUT/numa-check.log" 2>/dev/null)
             nc_warn=$(grep -c 'NUMA-CHECK WARN' "$OUT/numa-check.log" 2>/dev/null)
             if [ "${nc_fail:-0}" -gt 0 ]; then
@@ -757,24 +857,21 @@ stage_bench() {
         mkd "$OUT/bench"
         local mode
         for mode in default interleave node0; do
-            local -a argv=("${real_cmd[@]}")
+            # numactl must wrap the process (and with an exec prefix, qemu is that process),
+            # so the order is: [timeout] [numactl ...] [exec prefix ...] llama-bench.
+            local -a wrap=()
             case $mode in
-                interleave)
-                    if have numactl; then
-                        argv=(numactl --interleave=all "${real_cmd[@]}")
-                    else
-                        continue
-                    fi
-                    ;;
-                node0)
-                    if have numactl; then
-                        argv=(numactl --cpunodebind=0 --membind=0 "${real_cmd[@]}")
-                    else
-                        continue
-                    fi
-                    ;;
+                interleave) wrap=(numactl --interleave=all) ;;
+                node0) wrap=(numactl --cpunodebind=0 --membind=0) ;;
             esac
-            if tmocap "$OUT/bench/$mode.md" "$BENCH_TIMEOUT" "${argv[@]}"; then
+            if [ ${#wrap[@]} -gt 0 ] && ! have numactl && ! is_dry; then
+                notes+=("bench $mode skipped (no numactl)")
+                continue
+            fi
+            if tmocap "$OUT/bench/$mode.md" "$BENCH_TIMEOUT" \
+                    ${wrap[@]+"${wrap[@]}"} \
+                    ${KIT_EXEC_PREFIX_ARGS[@]+"${KIT_EXEC_PREFIX_ARGS[@]}"} \
+                    "${real_cmd[@]}"; then
                 notes+=("bench $mode ok")
             else
                 warn=1
@@ -783,6 +880,11 @@ stage_bench() {
         done
     else
         notes+=("no --model: real-model bench skipped")
+    fi
+
+    if is_dry; then
+        st DRYRUN "dry run: bench commands printed"
+        return 0
     fi
 
     # per-op profile: one short decode run per NUMA x barrier mode (task 038)
@@ -830,9 +932,11 @@ bench_op_profile() {
         for numa in distribute replicate; do
             for barrier in flat hier; do
                 pname=$tag-$numa-$barrier
+                # the exec prefix goes in front of the binary, after the env assignments
                 if tmocap "$OUT/op-profile/$pname.log" "$tmo_s" \
                         env GGML_CPU_PROFILE=1 "LLAMA_PROFILE_OUT=$OUT/op-profile/$pname" \
-                        "GGML_BARRIER=$barrier" "$BIN/llama-cli" \
+                        "GGML_BARRIER=$barrier" \
+                        ${KIT_EXEC_PREFIX_ARGS[@]+"${KIT_EXEC_PREFIX_ARGS[@]}"} "$BIN/llama-cli" \
                         -m "$mp" -t "$thr" -n "$PROFILE_TOKENS" \
                         -c "$([ "$tag" = tiny ] && echo 512 || echo 2048)" \
                         --temp 0 --no-warmup -st --numa "$numa" \
@@ -945,6 +1049,10 @@ PYEOF
         if [ "$ip_fallback" = 1 ]; then
             printf -- '- WARNING: no LAN IPv4 was detected; the server will only listen on loopback. Edit `LLAMA_HOST` in kit/server.env.\n'
         fi
+        if is_exec_prefixed; then
+            printf -- '- TEST MODE: this run executed built binaries through `%s`; `kit/serve.sh` starts the real binary and does not use that prefix.\n' \
+                "$EXEC_PREFIX"
+        fi
     } >"$OUT/server.md"
 
     if [ "$ip_fallback" = 1 ]; then
@@ -1034,6 +1142,9 @@ stage_report() {
 # ================================================================================ main ==
 printf 'legacy-avx-llama field kit %s (commit %s)\n' "$KIT_VERSION" "$COMMIT"
 printf 'repo: %s\nrepo out: %s\n' "$ROOT" "$OUT"
+if is_exec_prefixed; then
+    printf 'test mode: built binaries run through: %s\n' "$EXEC_PREFIX"
+fi
 if is_dry; then
     printf 'mode: DRY RUN - every command is printed, nothing is executed or written\n'
 fi
