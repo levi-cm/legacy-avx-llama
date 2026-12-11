@@ -252,6 +252,11 @@ cat > "$SUMMARY_AWK" <<'AWK'
 {
     line = $0
     gsub(/\033\[[0-9;]*m/, "", line)
+    if (line ~ /^[[:space:]]*[0-9]+\/[0-9]+ tests passed/) {
+        split(line, fields)
+        split(fields[1], pair, "/")
+        self_n += pair[1]; self_m += pair[2]
+    }
     if (!match(line, /  [A-Za-z0-9_]+\(/)) { next }
     rest = substr(line, RSTART + 2)
     op = rest
@@ -306,20 +311,14 @@ END {
         for (a = 1; a <= nother; a++) print "  " otherlist[a]
     }
     printf "\nCOUNTS ok=%d fail=%d unsup=%d skip=%d other=%d\n", TOK, TFAIL, TUNSUP, TSKIP, TOTHER
+    printf "%d %d %d %d %d %d %d\n", TOK, TFAIL, TUNSUP, TSKIP, TOTHER, self_n, self_m > totals
 }
 AWK
 
 # "  <op>(<params>): " lines in one log (used to count selected cases per group).
 # In verbose repack mode the preceding decision can be printed without a newline.
 count_cases() {
-    sed -e 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null \
-        | grep -cE '  [A-Za-z0-9_]+\(.*\): ' 2>/dev/null || true
-}
-
-# "  N/M tests passed" lines -> "N M" for the cross-check
-tests_passed() {
-    sed -e 's/\x1b\[[0-9;]*m//g' "$@" 2>/dev/null \
-        | sed -n 's/^[[:space:]]*\([0-9][0-9]*\)\/\([0-9][0-9]*\) tests passed.*/\1 \2/p'
+    awk '{ gsub(/\033\[[0-9;]*m/, "") } /  [A-Za-z0-9_]+\(.*\): / { n++ } END { print n+0 }' "$1"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -408,22 +407,11 @@ done < "$GROUPS_TSV"
 # ---------------------------------------------------------------------------------------------
 echo
 echo "==================== per-op result ===================="
-cat "$LOG_DIR"/*.log | awk -f "$SUMMARY_AWK" > "$LOG_DIR/summary.txt"
+cat "$LOG_DIR"/*.log | awk -v totals="$LOG_DIR/counts.txt" -f "$SUMMARY_AWK" > "$LOG_DIR/summary.txt" || die "cannot summarize group logs"
 cat "$LOG_DIR/summary.txt"
 
-# cross-check against the binary's own counters (catches lines lost to interleaved output)
-set -- $(tests_passed "$LOG_DIR"/*.log)
-self_n=0
-self_m=0
-while [ $# -ge 2 ]; do
-    self_n=$((self_n + $1))
-    self_m=$((self_m + $2))
-    shift 2
-done
-
-counts=$(grep '^COUNTS ' "$LOG_DIR/summary.txt" | tail -1)
-val() { printf '%s\n' "$counts" | sed -n "s/.*$1=\([0-9]*\).*/\1/p"; }
-ok=$(val ok); fail=$(val fail); unsup=$(val unsup); skip=$(val skip); other=$(val other)
+# Cross-check against the binary's own counters collected in the same pass.
+read -r ok fail unsup skip other self_n self_m < "$LOG_DIR/counts.txt" || die "cannot read case counts"
 parsed=$(( ${ok:-0} + ${fail:-0} + ${unsup:-0} + ${skip:-0} + ${other:-0} ))
 
 echo

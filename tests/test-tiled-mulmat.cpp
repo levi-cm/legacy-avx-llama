@@ -653,11 +653,18 @@ static void print_mmid_table(int64_t K, int64_t R, int64_t n_experts, int64_t k,
 int main(int argc, char ** argv) {
     bool run_bench = false;
     bool run_fuzz = false;
+    int n_threads = 8;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--bench") == 0) {
             run_bench = true;
         } else if (strcmp(argv[i], "--fuzz") == 0) {
             run_fuzz = true;
+        } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            n_threads = atoi(argv[++i]);
+            if (n_threads < 1) {
+                fprintf(stderr, "error: --threads needs a positive thread count\n");
+                return 1;
+            }
         } else {
             fprintf(stderr, "error: unknown argument: %s\n", argv[i]);
             return 1;
@@ -679,7 +686,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "failed to initialize the CPU backend\n");
         return 1;
     }
-    cpu_set_n_threads(backend, 8);
+    cpu_set_n_threads(backend, n_threads);
     // base case, smoke each quant type
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q6_K);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q5_K);

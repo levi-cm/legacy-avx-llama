@@ -2,7 +2,7 @@
 # ISA merge gate: SNB-flag build -> forbidden-instruction scan -> tests under the ISA oracle.
 #
 #   scripts/gate.sh [--build-dir DIR] [--skip-build] [--quick] [--strict-scan]
-#                   [--scan-objects|--no-scan-objects] [--no-oracle] [--jobs N]
+#                   [--scan-objects|--no-scan-objects] [--no-oracle] [--jobs N] [--test-jobs 1|2]
 #
 # Windows (Git Bash on PCAlina): build through scripts/snb-build.sh (MSVC, /arch:AVX, build
 # slot lock), scan with docs/toolchain/snb_scan.py (dumpbin backend). Every project object
@@ -17,11 +17,12 @@
 # `qemu-x86_64 -cpu SandyBridge`.
 #
 # Results: summary table on stdout + tmp/gate/<timestamp>/summary.md with one log per step.
+# --test-jobs controls independent test groups (Windows: 2, other hosts: 1).
 # Exit codes: 0 = build + scan + all tests passed, 1 = a step failed, 2 = usage/setup error.
 set -uo pipefail
 
 usage() {
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^set -/ { /^#/s/^# \{0,1\}//p; }' "$0"
 }
 
 BUILD_DIR=""
@@ -31,6 +32,7 @@ STRICT_SCAN=""
 SCAN_OBJS=""
 NO_ORACLE=0
 JOBS=""
+TEST_JOBS=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -45,6 +47,10 @@ while [ $# -gt 0 ]; do
         --no-oracle)    NO_ORACLE=1; shift ;;
         --jobs)         JOBS="${2:-}"; shift 2 ;;
         --jobs=*)       JOBS="${1#*=}"; shift ;;
+        --test-jobs|--test-jobs=*)
+            if [ "$1" = --test-jobs ]; then shift; TEST_JOBS=${1:-}; else TEST_JOBS=${1#*=}; fi
+            case "$TEST_JOBS" in 1|2) ;; *) echo "gate: --test-jobs needs 1 or 2" >&2; exit 2 ;; esac
+            shift ;;
         -h|--help)      usage; exit 0 ;;
         *) echo "gate: unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -70,6 +76,9 @@ fi
 if [ -z "$JOBS" ]; then
     if [ "$PLATFORM" = windows ]; then JOBS=4; else JOBS=2; fi
 fi
+if [ -z "$TEST_JOBS" ]; then
+    if [ "$PLATFORM" = windows ]; then TEST_JOBS=2; else TEST_JOBS=1; fi
+fi
 if [ -z "$STRICT_SCAN" ]; then
     if [ "$PLATFORM" = windows ]; then STRICT_SCAN=0; else STRICT_SCAN=1; fi
 fi
@@ -82,8 +91,9 @@ fi
 
 STAMP=$(date +%Y%m%d-%H%M%S)
 OUT="tmp/gate/$STAMP"
-mkdir -p "$OUT" || exit 2
-STATUS="$OUT/status.tsv"   # step<TAB>result<TAB>seconds<TAB>note
+mkdir -p tmp/gate || exit 2
+mkdir "$OUT" 2>/dev/null || OUT=$(mktemp -d "$OUT-XXXXXX") || exit 2
+STATUS="$OUT/status.tsv"   # step<TAB>result<TAB>milliseconds<TAB>note
 : > "$STATUS"
 
 STEP_TIMEOUT=${GATE_STEP_TIMEOUT:-900}
@@ -106,10 +116,8 @@ fi
 say()  { printf '%s\n' "$*"; }
 info() { printf '%s%s%s\n' "$C_DIM" "$*" "$C_OFF"; }
 
-FAILED=0
 record() {  # record <step> <result> <ms> <note>
-    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$STATUS"
-    case "$2" in FAIL*) FAILED=$((FAILED + 1)) ;; esac
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$STATUS" || exit 2
 }
 
 # run_logged <logfile> <timeout-s> <cmd...>   -> exit code in $RC, wall ms in $MS
@@ -126,6 +134,17 @@ run_logged() {
     fi
     t1=$(date +%s%N)
     MS=$(( (t1 - t0) / 1000000 ))
+}
+
+run_oracle_logged() {
+    local log=$1 tmo=$2; shift 2
+    if [ "$PLATFORM" = windows ]; then
+        # Queue time is part of step wall time. The execution timeout starts inside the lock.
+        run_logged "$log" "$(( ${SNB_RUN_WAIT_MIN:-120} * 60 + tmo + 30 ))" \
+            bash scripts/oracle-run.sh --timeout "$tmo" -- "$@"
+    else
+        run_logged "$log" "$tmo" "$@"
+    fi
 }
 
 ms_human() {  # ms -> "12.3s"
@@ -200,7 +219,6 @@ BIN="$BUILD_DIR/bin"
 if [ ! -d "$BIN" ]; then
     say "gate: ${C_RED}no bin directory at $BIN${C_OFF}"
     record binaries FAIL 0 "missing $BIN"
-    FAILED=$((FAILED + 1))
 fi
 
 # ---------------------------------------------------------------- 2. static scan
@@ -334,12 +352,14 @@ run_test() {  # run_test <binary-name> [args...]
     # per-test arguments the test cannot know itself (fixture directories)
     local -a test_args=()
     case "$name" in
+        test-tiled-mulmat) test_args=(--threads 2) ;;
         test-tune-profile) test_args=(tools/snb-tune/tests/fixtures/profiles) ;;
     esac
     # test-backend-ops: only `-b CPU` compares the CPU kernels against the CPU reference path (use_ref);
     # scripts/tbo.sh runs the ISA-true filtered subset under SDE (it adds SDE itself), see task 007.
     if [ "$name" = test-backend-ops ] && [ "$PLATFORM" = windows ] && [ -f "$ROOT/scripts/tbo.sh" ]; then
-        run_logged "$log" "$(( TEST_TIMEOUT > 2400 ? TEST_TIMEOUT : 2400 ))" bash "$ROOT/scripts/tbo.sh" --sde-subset --budget 1800 --bin "$exe" --sde "${ORACLE[0]}"             --log-dir "$OUT/tbo"
+        TBO_THREADS=1 run_oracle_logged "$log" "$(( TEST_TIMEOUT > 2400 ? TEST_TIMEOUT : 2400 ))" \
+            bash "$ROOT/scripts/tbo.sh" --sde-subset --budget 1800 --bin "$exe" --sde "${ORACLE[0]}" --log-dir "$OUT/tbo"
         local rc=$RC ms=$MS
         if [ "$rc" -eq 0 ]; then
             record "test:$name" PASS "$ms" "tbo.sh --sde-subset exit 0"
@@ -355,7 +375,7 @@ run_test() {  # run_test <binary-name> [args...]
     if [ "$PLATFORM" = windows ] && command -v cygpath >/dev/null 2>&1; then
         target=$(cygpath -w "$exe")   # SDE is a Windows binary: needs a Windows path
     fi
-    run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "${test_args[@]}" "$@"
+    run_oracle_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "${test_args[@]}" "$@"
     local rc=$RC ms=$MS
     # test-backend-ops compares backends against the CPU backend; with only the CPU
     # backend it skips all work, so exit 0 there does not test anything.
@@ -379,9 +399,29 @@ run_test() {  # run_test <binary-name> [args...]
     fi
 }
 
-for t in "${TESTS[@]}"; do
-    run_test "$t"
-done
+run_unit_tests() {
+    local t
+    for t in "${TESTS[@]}"; do
+        [ ! -e "$OUT/stop" ] || return 1
+        run_test "$t"
+    done
+    return 0  # individual verdicts are in status.tsv
+}
+
+# Each group runs its steps serially. Only the unit-test worker writes to status.tsv
+# until it is joined; the foreground group's rows follow in the original order.
+unit_pid=""
+if [ "$TEST_JOBS" = 2 ]; then
+    run_unit_tests &
+    unit_pid=$!
+    trap 'touch "$OUT/stop"; wait "$unit_pid"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    STATUS="$OUT/model-and-syntax.tsv"
+    : > "$STATUS" || exit 2
+else
+    run_unit_tests
+fi
 
 if [ "$QUICK" = 0 ]; then
     if [ -f "$SPEC_MODEL" ]; then
@@ -404,7 +444,8 @@ if [ "$QUICK" = 0 ]; then
     fi
     # graph nodes vs the published reference formulas, tiny DSV4.1 / GLM-5.3 (task 077), under the ISA oracle
     if [ -f "$TINY_DIR/tiny-deepseek41-f32.gguf" ] && [ -f "$TINY_DIR/tiny-glm-dsa-f32.gguf" ]; then
-        run_logged "$OUT/graph-ref-check.log" "$(( STEP_TIMEOUT > 1800 ? STEP_TIMEOUT : 1800 ))"             bash scripts/graph-ref-check.sh --bin "$BIN" --tiny "$TINY_DIR" --out "$OUT/graph-ref" --oracle "${ORACLE[*]}" --gate-controls
+        run_oracle_logged "$OUT/graph-ref-check.log" "$(( STEP_TIMEOUT > 1800 ? STEP_TIMEOUT : 1800 ))" \
+            bash scripts/graph-ref-check.sh --bin "$BIN" --tiny "$TINY_DIR" --out "$OUT/graph-ref" --oracle "${ORACLE[*]}" --gate-controls
         if [ "$RC" -eq 0 ]; then
             record "test:graph-ref-check" PASS "$MS" "$(grep -c ' PASS (' "$OUT/graph-ref-check.log") variants, $(grep -c ' caught (' "$OUT/graph-ref-check.log") planted faults caught"
             say "test:graph-ref-check ${C_GRN}PASS${C_OFF} ($(ms_human "$MS"))"
@@ -455,7 +496,7 @@ if [ "$QUICK" = 0 ]; then
     elif [ "${#ORACLE[@]}" -eq 0 ]; then
         record "server-lan-check" SKIP 0 "no oracle"
     else
-        run_logged "$OUT/server-lan-check.log" "$STEP_TIMEOUT" "${PYTHON:-python}" scripts/server-lan-check.py \
+        run_oracle_logged "$OUT/server-lan-check.log" "$STEP_TIMEOUT" "${PYTHON:-python}" scripts/server-lan-check.py \
             --bin "$LAN_BIN" --model "$LAN_MODEL" --oracle "${ORACLE[*]}" --log-dir "$OUT/server-lan-check"
         if [ "$RC" -eq 0 ]; then
             record "server-lan-check" PASS "$MS" "$(grep -c '^ok' "$OUT/server-lan-check.log") checks"
@@ -484,6 +525,14 @@ if [ "$PLATFORM" = windows ]; then
 fi
 
 # ---------------------------------------------------------------- 4. summary
+if [ -n "$unit_pid" ]; then
+    wait "$unit_pid" || record unit-tests FAIL 0 "unit-test worker exit $?"
+    trap - EXIT INT TERM
+    cat "$STATUS" >> "$OUT/status.tsv" || exit 2
+    rm "$STATUS"
+    STATUS="$OUT/status.tsv"
+fi
+FAILED=$(awk -F '\t' '$2 ~ /^FAIL/ { n++ } END { print n+0 }' "$STATUS") || exit 2
 SUMMARY="$OUT/summary.md"
 {
     echo "# ISA gate $STAMP"
