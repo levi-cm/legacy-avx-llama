@@ -56,3 +56,24 @@ Line numbers: "main" = `origin/main` c1428aa, "now" = this branch.
 | `tune affinity`, `tune pin` | llama-snb-tune ran restricted / had refused pins (in the profile's `warnings`) | `tools/snb-tune/main.cpp` |
 
 `kit/lib/report.py` collects all of them (deduplicated, FAIL first) into REPORT.md § 5 "NUMA self-checks".
+
+## Proof (QEMU guest with real NUMA nodes)
+
+Athlon X4, `qemu-system-x86_64 -accel tcg -cpu SandyBridge -m 2G -smp 8,sockets=4,cores=1,threads=2`, 4 NUMA nodes
+(2 HT siblings each, SLIT 20/30 ring like the target) **plus a memory-only node 4**, host kernel 6.18 + busybox
+initramfs, gcc 14 `-march=sandybridge` build of this branch:
+
+| run | result |
+|---|---|
+| `test-numa-repl` real mode (mbind), 8 threads | `NUMA-CHECK OK threads: 8 thread(s) on node(s) 0,1,2,3 of 5, per node 2/2/2/2; pinned ok 8, wrong node 0`; `placement: 32 sampled pages on their node`; test OK |
+| `llama-bench --numa replicate -t 8 -p 16 -n 4` (tiny DSV4.1 MoE: replicas + sharded experts) | rc 0; `placement: 56 region(s) (8 replicas, 48 expert parts), 448/448 sampled pages on their node`; threads 2/2/2/2, pinned ok 8; hier barrier one group per node. Memory-only node 4 dropped |
+| same under `taskset -c 0-3` | `NUMA-CHECK WARN affinity: ... engine uses node(s) 0,1`; 2 replicas, 24 parts, all pages on nodes 0/1; pinned ok 4; rc 0 |
+| `taskset -c 0-1` (one node) | engine is single-node: 1 replica on node 0, flat barrier, no pinning |
+| `-t 6` | `WARN threads: per node 2/2/1/1; threads not a multiple of the node count` |
+| `GGML_NUMA_FAKE_NODES=2` / `GGML_BARRIER_FAKE_NODES=2` on the 4-node guest | `WARN replicas: ... test mode` / `WARN threads: ... groups != nodes` |
+| `llama-snb-tune --dev` / under `taskset -c 0-3` | no pin failures / `NUMA-CHECK WARN tune affinity: 4 of 8 CPUs are outside this process's affinity` |
+
+`llama-cli` itself does not exit in that busybox guest, with or without `--numa` and even with `-t 1` (terminal
+handling of the chat UI; it finishes in 10 s under qemu-user on the same host), so `llama-bench` is the end-to-end
+proof there. Not exercised in the guest: mbind failure (would need a cgroup cpuset with restricted mems) and the
+memory warning (needs a node smaller than the model's share); both are one comparison on a counter.
