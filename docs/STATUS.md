@@ -5,6 +5,16 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **077 merged (#67)**, DSV4.1 / GLM-5.3 graphs vs the reference modeling code (Opus): **GLM-5.3 bug fixed** — the indexer
+  key LayerNorm ran with eps 0 (`f_norm_eps` never set; reference `nn.LayerNorm(128, eps=1e-6)`, as deepseek32): low-variance keys
+  blown up ~9×, a constant key divides by zero. DSV4.1: no semantic differences (mHC pre-mix lag, no q-norm / hash routing / hc_head,
+  compressor, compressed RoPE at j·ratio, router /(Σ+1e-20)·1.5, SwiGLU clamp, Engram hash + gate, sinks, inverse RoPE, grouped
+  out-proj all match). New gate step `graph-ref-check` (tiny models at the real config, every node recomputed from the reference
+  formulas under SDE; 11 planted faults caught in the gate, 24/24 in the full run). Open: GLM MTP layer uses dense attention (acceptance /
+  long-context cost only); latent-norm eps 1e-5 vs HF 1e-6 (references disagree). Gate on #67 + main PASS (orchestrator merged gate.sh).
+- 2026-12-11 · **Lane health check**: 043 had hung 6.5 h in an interactive `git rebase --continue` (vim) despite protocol item 9, 042 had a
+  leaked `llama-server` running 8.3 h; both killed. 043's DeepSeek lane cancelled, its 3 commits pushed as `task/043-q8_0-pp-gemm` and
+  handed to a Sol lane (rebase onto main + #42/#59 rules + 6b proof).
 - 2026-12-11 · **041 merged (#66)**: FA decode on shared q8_0 K/V (#28's heads-as-columns kernel) — head block from the L1 budget only
   (8 on the target, was 2 at 32 threads → every shared row dotted 32×); work unit = (batch, KV head, head block, KV chunk) with
   per-chunk M/S/VKQ partials and one AVX1 LSE merge after a barrier. Split only when head blocks don't fill the threads
@@ -425,7 +435,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 040 numa-aware-repack (Opus) | claude | #42 | **merged** |
 | 041 fa-decode-kv-split | pi | #66 | **merged** |
 | 042 kit-serving-defaults | – | – | starting |
-| 043 q8_0-pp-gemm | – | – | starting |
+| 043 q8_0-pp-gemm | pi → codex | – | DeepSeek lane hung (vim) → Sol finishing on main |
 | 045 iq4-q4_0-pp-gemm | pi | #39 | **merged** |
 | 046 fa-prefill-residual | pi | #51 | **merged** (path ON by default) |
 | 048 indexer-prefill-gemm | pi | #50 | **merged** |
@@ -434,7 +444,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
 | 055 kv-placement (Opus) | claude | #57 | closed, landed via #62 |
 | 076 numa-plan-kv-engram (Opus) | claude | #62 | **merged** |
-| 077 graph-reference-review (Opus) | claude | #67 | gating (GLM indexer k-norm eps fix) |
+| 077 graph-reference-review (Opus) | claude | #67 | **merged** |
 | 078 server-lan-review (Opus) | claude | #64 | **merged** |
 | 056 numa-review (Opus) | claude | #63 | **merged** |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
