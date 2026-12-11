@@ -2,31 +2,33 @@
 # ISA merge gate: SNB-flag build -> forbidden-instruction scan -> tests under the ISA oracle.
 #
 #   scripts/gate.sh [--build-dir DIR] [--skip-build] [--quick] [--strict-scan]
-#                   [--no-oracle] [--jobs N]
+#                   [--scan-objects|--no-scan-objects] [--no-oracle] [--jobs N]
 #
 # Windows (Git Bash on PCAlina): build through scripts/snb-build.sh (MSVC, /arch:AVX, build
-# slot lock), scan with docs/toolchain/snb_scan.py (dumpbin backend), run tests under
-#   Intel SDE -snb  (C:\...\.dev\sde-external-10.13.1-2026-07-28-win\sde.exe, override SNB_SDE)
+# slot lock), scan with docs/toolchain/snb_scan.py (dumpbin backend). Every project object
+# (*.obj under the build dir: ggml, ggml-base, ggml-cpu, llama, common, tools, tests) must be
+# clean -- a hit there is our own code and FAILS, unless the reviewed allow-list
+# docs/toolchain/scan-allow.txt covers it. Hits that only show up in the linked DLLs/EXEs come
+# from the CRT/STL (msvcprt.lib vector algorithms, __isa_available-guarded AVX2) and are WARN.
+# Tests run under Intel SDE -snb (C:\...\.dev\sde-external-10.13.1-2026-07-28-win\sde.exe,
+# override SNB_SDE).
 # Linux (target box, Athlon, WSL): cmake -march=sandybridge (gcc/clang, -j2, nice on the
-# Athlon), scan with objdump, run tests under `qemu-x86_64 -cpu SandyBridge`.
+# Athlon), scan of the final binaries with objdump (hits FAIL), run tests under
+# `qemu-x86_64 -cpu SandyBridge`.
 #
 # Results: summary table on stdout + tmp/gate/<timestamp>/summary.md with one log per step.
 # Exit codes: 0 = build + scan + all tests passed, 1 = a step failed, 2 = usage/setup error.
-#
-# Scan policy: on Linux a static-scan hit fails the gate. On Windows MSVC emits AVX2 code
-# that is guarded by a runtime __isa_available check (compiler-generated dispatch) and pulls
-# AVX2 out of msvcprt.lib (STL vector algorithms), so scan hits are reported as WARN there
-# and the SDE run is the deciding check; use --strict-scan to fail on them anyway.
 set -uo pipefail
 
 usage() {
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 BUILD_DIR=""
 SKIP_BUILD=0
 QUICK=0
 STRICT_SCAN=""
+SCAN_OBJS=""
 NO_ORACLE=0
 JOBS=""
 
@@ -38,6 +40,8 @@ while [ $# -gt 0 ]; do
         --quick)        QUICK=1; shift ;;
         --strict-scan)  STRICT_SCAN=1; shift ;;
         --no-strict-scan) STRICT_SCAN=0; shift ;;
+        --scan-objects) SCAN_OBJS=1; shift ;;
+        --no-scan-objects) SCAN_OBJS=0; shift ;;
         --no-oracle)    NO_ORACLE=1; shift ;;
         --jobs)         JOBS="${2:-}"; shift 2 ;;
         --jobs=*)       JOBS="${1#*=}"; shift ;;
@@ -68,6 +72,12 @@ if [ -z "$JOBS" ]; then
 fi
 if [ -z "$STRICT_SCAN" ]; then
     if [ "$PLATFORM" = windows ]; then STRICT_SCAN=0; else STRICT_SCAN=1; fi
+fi
+# Project-object scan: what actually enforces merge-gate item 2 on MSVC. Objects are the only
+# form in which our own code can be told apart from the linked CRT/STL, so it is on for
+# Windows builds; Linux scans the final ELF binaries (already clean with -march=sandybridge).
+if [ -z "$SCAN_OBJS" ]; then
+    if [ "$PLATFORM" = windows ]; then SCAN_OBJS=1; else SCAN_OBJS=0; fi
 fi
 
 STAMP=$(date +%Y%m%d-%H%M%S)
@@ -185,13 +195,54 @@ if [ ! -d "$BIN" ]; then
 fi
 
 # ---------------------------------------------------------------- 2. static scan
-scan_ok=1
-scan_note=""
+# Object scan first: on MSVC only our own .obj files can be told apart from the linked CRT/STL,
+# so a clean object scan is what makes a WARN on the linked binaries defensible (win #14 F1).
+SCAN_ALLOW_FILE=${SNB_SCAN_ALLOW_FILE:-docs/toolchain/scan-allow.txt}
+SCAN_ALLOW=()
+if [ -f "$SCAN_ALLOW_FILE" ]; then
+    SCAN_ALLOW=(--allow-file "$SCAN_ALLOW_FILE")
+fi
+PY=${PYTHON:-python}
+command -v "$PY" >/dev/null 2>&1 || PY=python3
+
+OBJ_SCAN_OK=0
+OBJ_SCAN_RAN=0
+if [ "$SCAN_OBJS" = 1 ]; then
+    if [ ! -d "$BUILD_DIR" ]; then
+        record scan-objects FAIL 0 "no build dir $BUILD_DIR"
+        say "scan-objects: ${C_RED}FAIL${C_OFF} (no build dir $BUILD_DIR)"
+    else
+        OBJ_SCAN_RAN=1
+        run_logged "$OUT/02a-scan-objects.log" "$STEP_TIMEOUT" \
+            "$PY" docs/toolchain/snb_scan.py --objs "$BUILD_DIR" --jobs "$JOBS" --limit=20 "${SCAN_ALLOW[@]}"
+        OBJ_RC=$RC
+        objs=$(grep -E '^snb_scan: [0-9]+ file' "$OUT/02a-scan-objects.log" 2>/dev/null | tail -1)
+        objs_total=$(printf '%s' "$objs" | sed -E 's/^snb_scan: ([0-9]+) file.*/\1/')
+        objs_hit=$(printf '%s' "$objs" | sed -E 's/.*, ([0-9]+) with hits.*/\1/')
+        objs_allowed=$(printf '%s' "$objs" | sed -E 's/.*, ([0-9]+) allow-listed.*/\1/')
+        : "${objs_total:=0}" "${objs_hit:=0}" "${objs_allowed:=0}"
+        ALLOW_NOTE=""
+        [ "$objs_allowed" != 0 ] && ALLOW_NOTE=", $objs_allowed allow-listed hit(s) ($SCAN_ALLOW_FILE)"
+        case "$OBJ_RC" in
+            0) OBJ_SCAN_OK=1
+               record scan-objects PASS "$MS" "$objs_total project objects clean$ALLOW_NOTE"
+               say "scan-objects: ${C_GRN}PASS${C_OFF} ($(ms_human "$MS"), $objs_total project objects$ALLOW_NOTE)" ;;
+            1) record scan-objects FAIL "$MS" "$objs_hit of $objs_total project object(s) with hits$ALLOW_NOTE, see 02a-scan-objects.log"
+               say "scan-objects: ${C_RED}FAIL${C_OFF} ($objs_hit of $objs_total project objects with hits) — see $OUT/02a-scan-objects.log"
+               grep "potentially unsupported" "$OUT/02a-scan-objects.log" | sed 's/^/      /' | head -20 ;;
+            *) record scan-objects FAIL "$MS" "scanner error, see 02a-scan-objects.log"
+               say "scan-objects: ${C_RED}FAIL${C_OFF} (scanner error) — see $OUT/02a-scan-objects.log"
+               tail -10 "$OUT/02a-scan-objects.log" ;;
+        esac
+    fi
+else
+    record scan-objects SKIP 0 "--no-scan-objects"
+    say "scan-objects: ${C_DIM}SKIP${C_OFF} (--no-scan-objects)"
+fi
+
 if [ ! -d "$BIN" ]; then
     record scan FAIL 0 "no binaries"
 else
-    PY=${PYTHON:-python}
-    command -v "$PY" >/dev/null 2>&1 || PY=python3
     BINS=()
     if [ "$PLATFORM" = windows ]; then
         while IFS= read -r f; do BINS+=("$f"); done < <(ls -1 "$BIN"/*.exe "$BIN"/*.dll 2>/dev/null)
@@ -204,10 +255,17 @@ else
         say "scan: ${C_RED}FAIL${C_OFF} (no binaries)"
     else
         run_logged "$OUT/02-scan.log" "$STEP_TIMEOUT" \
-            "$PY" docs/toolchain/snb_scan.py --limit=20 "${BINS[@]}"
+            "$PY" docs/toolchain/snb_scan.py --limit=20 "${SCAN_ALLOW[@]}" "${BINS[@]}"
         SCAN_RC=$RC
         hits=$(grep -c "potentially unsupported" "$OUT/02-scan.log" 2>/dev/null || true)
         BINWORD=binaries; [ "${hits:-0}" = 1 ] && BINWORD=binary
+        if [ "$OBJ_SCAN_OK" = 1 ]; then
+            ORIGIN="CRT/STL only: all project objects clean"
+        elif [ "$OBJ_SCAN_RAN" = 1 ]; then
+            ORIGIN="project-object hits are reported above"
+        else
+            ORIGIN="project objects not scanned"
+        fi
         case "$SCAN_RC" in
             0) record scan PASS "$MS" "${#BINS[@]} binaries clean"
                say "scan: PASS ($(ms_human "$MS"), ${#BINS[@]} binaries)" ;;
@@ -215,8 +273,8 @@ else
                    record scan FAIL "$MS" "$hits $BINWORD with hits, see 02-scan.log"
                    say "scan: ${C_RED}FAIL${C_OFF} ($hits binaries with hits) — see $OUT/02-scan.log"
                else
-                   record scan WARN "$MS" "$hits $BINWORD with hits (MSVC runtime-dispatched AVX2), see 02-scan.log"
-                   say "scan: ${C_YEL}WARN${C_OFF} ($hits binaries with hits; MSVC runtime-dispatched code — SDE decides)"
+                   record scan WARN "$MS" "$hits $BINWORD with hits ($ORIGIN), see 02-scan.log"
+                   say "scan: ${C_YEL}WARN${C_OFF} ($hits binaries with hits; $ORIGIN — SDE decides)"
                fi
                grep "potentially unsupported" "$OUT/02-scan.log" | sed 's/^/      /' | head -20 ;;
             *) record scan FAIL "$MS" "scanner error, see 02-scan.log"
@@ -311,7 +369,8 @@ SUMMARY="$OUT/summary.md"
     echo "- commit: $COMMIT on $BRANCH"
     echo "- build dir: $BUILD_DIR"
     echo "- oracle: $ORACLE_NAME"
-    echo "- scan mode: $([ "$STRICT_SCAN" = 1 ] && echo strict || echo 'warn-on-hits (Windows: MSVC runtime-dispatched AVX2)')"
+    echo "- scan objects: $([ "$SCAN_OBJS" = 1 ] && echo "yes ($BUILD_DIR/*.obj, allow-list $SCAN_ALLOW_FILE)" || echo no)"
+    echo "- scan policy: $([ "$STRICT_SCAN" = 1 ] && echo strict || echo 'object hits FAIL, image-only hits WARN (MSVC CRT/STL)') "
     echo
     echo "| step | result | seconds | note |"
     echo "|---|---|---|---|"
