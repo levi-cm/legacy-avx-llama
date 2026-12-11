@@ -385,6 +385,7 @@ llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
 # AVX1 element-wise / reduction kernels vs scalar references (task 017)
 llama_build_and_test(test-snb-tiny-ops.cpp LABEL "main behavior backend" LINK ggml)
+llama_build_and_test(test-mla-kshift.cpp LABEL "main behavior backend" LINK llama ggml)
 
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)

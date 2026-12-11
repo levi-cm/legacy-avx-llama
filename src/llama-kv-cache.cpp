@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-shift.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -1242,6 +1243,13 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    // MLA caches store a latent that serves as both K and V. Delta RoPE can
+    // re-position k_pe, but cannot recover the latent of a token whose causal
+    // history changed (e.g. --cache-reuse after dropping a middle message).
+    // Keep these caches fail-closed until fresh-prefill equivalence is proven.
+    if (hparams.is_mla() || hparams.n_lora_kv > 0 || is_indexer) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -2275,63 +2283,9 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
                    uint32_t   il) const {
     const llama_rope_params rp = is_indexer ? model.get_rope_params_indexer(cparams, il) : model.get_rope_params(cparams, il);
 
-    const auto rope_type = rp.type == LLAMA_ROPE_TYPE_MROPE || rp.type == LLAMA_ROPE_TYPE_IMROPE
-                                // @ngxson : this is a workaround
-                                // for M-RoPE, we want to rotate the whole vector when doing KV shift
-                                // a normal RoPE should work, we just need to use the correct ordering
-                                // ref: https://github.com/ggml-org/llama.cpp/pull/13870
-                                ? LLAMA_ROPE_TYPE_NEOX
-                                : rp.type;
-
-    const int64_t n_head_kv     = hparams.n_head_kv(il);
-    const int64_t n_embd_k_gqa  = hparams.n_embd_k_gqa(il);
-    const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
-    const int64_t n_cells       = ggml_nelements(k)/n_embd_k_gqa;
-
-    if (!ggml_is_quantized(k->type) && !ggml_needs_scale(k->type) && !rot && !rp.k_norm) {
-        // we rotate only the n_rot dimensions
-        ggml_tensor * k_rope =
-            ggml_view_3d(ctx, k,
-                rp.n_rot, n_head_kv, n_cells,
-                ggml_row_size(k->type, n_embd_head_k),
-                ggml_row_size(k->type, n_embd_k_gqa),
-                ggml_row_size(k->type, rp.n_offs));
-
-        return ggml_rope_ext_inplace(ctx, k_rope,
-                shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
-                rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
-    }
-
-    // convert to f32 -> RoPE -> convert back, on whole rows as a head is not always a multiple of the block size
-    ggml_tensor * tmp = ggml_reshape_3d(ctx, ggml_cast(ctx, k, GGML_TYPE_F32), n_embd_head_k, n_head_kv, n_cells);
-
-    // rotate back
-    if (rot) {
-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
-    }
-
-    // the RMS norm commutes with RoPE, but the weight does not
-    if (rp.k_norm) {
-        tmp = ggml_div(ctx, tmp, rp.k_norm);
-    }
-
-    tmp = ggml_rope_ext(ctx, tmp,
-            shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
-            rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
-    if (rp.n_offs > 0) {
-        tmp = ggml_rope_set_offset(tmp, rp.n_offs);
-    }
-
-    if (rp.k_norm) {
-        tmp = ggml_mul(ctx, tmp, rp.k_norm);
-    }
-
-    // rotate fwd
-    if (rot) {
-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
-    }
-
-    return ggml_cpy(ctx, tmp, k);
+    // hparams belongs to this cache (the DSA indexer overrides its head width
+    // and head count); rp belongs to the model's corresponding forward RoPE.
+    return llama_build_rope_shift(ctx, k, shift, rot, hparams.n_head_kv(il), hparams.n_embd_head_k(il), rp);
 }
 
 class llm_graph_input_k_shift : public llm_graph_input_i {
