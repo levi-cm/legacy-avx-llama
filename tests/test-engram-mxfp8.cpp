@@ -75,11 +75,18 @@ llama_model_ptr load(const std::string & base, const std::string & shard) {
     return llama_model_ptr(llama_model_load_from_splits(paths, 2, mp));
 }
 
-result run(const std::string & base, const std::string & shard, ggml_type type, bool mislabeled) {
+result run(const std::string & base, const std::string & shard, ggml_type type, bool mislabeled, bool numa = false) {
     auto model = load(base, shard);
     require(bool(model), "valid model failed to load");
-    require(logs.find("enabling prefetch for 'per_layer_token_embd.weight'") != std::string::npos,
-            "lazy Engram prefetch was not enabled");
+    if (numa) {
+        // task 067 (#53): the NUMA load plan keeps every weight resident (single-copy tensors interleaved across
+        // nodes), so lazy loading is turned off; the table must still be single-copy (checked in eval_cb)
+        require(logs.find("NUMA plan requires resident weights") != std::string::npos,
+                "NUMA load plan did not take over the Engram table");
+    } else {
+        require(logs.find("enabling prefetch for 'per_layer_token_embd.weight'") != std::string::npos,
+                "lazy Engram prefetch was not enabled");
+    }
     require((logs.find("reading it as mxfp8") != std::string::npos) == mislabeled,
             "unexpected type repair log");
     trace tr{type, {}, 0};
@@ -157,9 +164,9 @@ int main(int argc, char ** argv) {
 
         llama_numa_init(GGML_NUMA_STRATEGY_REPLICATE);
         require(ggml_backend_cpu_numa_repl_n_replicas() == 2, "expected two fake NUMA nodes");
-        compare(ref, run(base, shard("f32"), GGML_TYPE_F32, false), "NUMA replicate F32");
-        compare(ref, run(base, shard("mxfp8"), GGML_TYPE_MXFP8, false), "NUMA replicate typed");
-        compare(ref, run(base, shard("mislabeled"), GGML_TYPE_MXFP8, true), "NUMA replicate mislabeled");
+        compare(ref, run(base, shard("f32"), GGML_TYPE_F32, false, true), "NUMA replicate F32");
+        compare(ref, run(base, shard("mxfp8"), GGML_TYPE_MXFP8, false, true), "NUMA replicate typed");
+        compare(ref, run(base, shard("mislabeled"), GGML_TYPE_MXFP8, true, true), "NUMA replicate mislabeled");
     } catch (const std::exception & e) {
         fprintf(stderr, "FAIL: %s\n", e.what());
         llama_backend_free();
