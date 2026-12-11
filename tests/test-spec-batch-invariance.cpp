@@ -328,6 +328,11 @@ int main(int argc, char ** argv) {
     int n_fail = 0;
     for (int n = o.numa ? 1 : 2; n <= o.n_max; ++n) {
         tracer tr;
+        // When NUMA is enabled we first check placement in isolation (n=1
+        // vs NUMA-off). Save those rows as the reference for the remaining
+        // comparisons so a placement mismatch cannot mask the batch result.
+        std::vector<std::vector<float>> numa_ref;
+        std::vector<std::vector<trace_rec>> numa_ref_trace;
         ctx = make_ctx(model, o, &tr);
         if (!ctx) {
             fprintf(stderr, "failed to create context\n");
@@ -355,12 +360,18 @@ int main(int argc, char ** argv) {
             const int nb = short_run && s > 0 ? 1 : std::min(n, o.steps - s);
             const int i  = o.n_prompt - 1 + s;
             std::vector<std::vector<float>> l;
-            tr.enabled = o.trace && first_node.empty();
+            tr.enabled = o.trace && (n == 1 || first_node.empty());
             if (!decode(ctx, &tr, toks, i, nb, i, true, &l, n_vocab)) {
                 fprintf(stderr, "batch decode failed (n=%d, step %d)\n", n, s);
                 return 2;
             }
             tr.enabled = false;
+            if (n == 1) {
+                numa_ref.push_back(l[0]);
+                if (o.trace) {
+                    numa_ref_trace.push_back(tr.recs);
+                }
+            }
             ++batches;
             for (int j = 0; j < nb; ++j) {
                 ++rows;
@@ -426,6 +437,10 @@ int main(int argc, char ** argv) {
         printf("n=%d: %s  %d batches, %d/%d logit rows differ, %d argmax flips, max |diff| %.3g%s%s\n", n,
                ok ? "IDENTICAL" : "DIFFERENT", batches, rows_bad, rows, argmax_bad, max_abs,
                first_node.empty() ? "" : "\n     first differing node: ", first_node.c_str());
+        if (n == 1) {
+            ref = std::move(numa_ref);
+            ref_trace = std::move(numa_ref_trace);
+        }
     }
 
     llama_model_free(model);
