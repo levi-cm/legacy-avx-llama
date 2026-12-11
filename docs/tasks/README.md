@@ -169,7 +169,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 071 | numa-spec-invariance | M1/M2 | (031, 040, 060) — Codex | merged #60 |
 | 072 | engram-mxfp8-e2e | M1 | (005, 003) — Codex | merged #52 |
 | 073 | perf-budget-v2 | analysis | (064, all merged) — Codex | merged #56 |
-| 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | open |
+| 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | rebase running (v2, supersedes #61) |
 | 075 | mmid-edge-review | review | (008…060, 034) — Codex | merged #59 |
 | 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | merged #62 |
 | 077 | graph-reference-review | review | (all graph/fusion work) — Opus | merged #67 |
@@ -184,14 +184,14 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 086 | kv-long-context | M2 | — Astra | merged #89 |
 | 087 | linux-gate-athlon | infra | — Astra | merged #84 |
 | 088 | kit-calibration | analysis | — Astra | merged #82 |
-| 089 | gate-wall-time | infra | — Astra | open |
+| 089 | gate-wall-time | infra | — Astra | closed #83 (moot under D35) |
 | 090 | upstream-scan-2 | infra | — Astra | merged #80 |
 | 091 | glm-prefill-sparse | M3 | — Astra | merged #90 |
 | 092 | ht-thread-policy | analysis | — Astra | merged #81 |
 | 093 | serving-determinism | M2 | — Astra | merged #88 |
 | 094 | drafter-numa | M2 | — Astra | merged #78 |
 | 095 | owner-run-guide | docs | — Astra | merged #91 |
-| 096 | mxfp4-gemv-gcc | M2 | — Sol | open |
+| 096 | mxfp4-gemv-gcc | M2 | — Sol | closed #77 (< 1 %) |
 | 097 | margin-audit-2 | analysis | — Sol | merged #74 |
 | 098 | kit-numa-maps | M2 | — Sol | merged #79 |
 | 099 | gate-coverage-map | M2 | — Sol | merged #87 |
