@@ -3392,6 +3392,11 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         cur += sizeof(int32_t)*node->src[0]->ne[0]*n_tasks;
                     } break;
+                case GGML_OP_ARGSORT:
+                    {
+                        // per-thread (key, index) pairs, see ggml_compute_forward_argsort_f32
+                        cur += (sizeof(float) + sizeof(int32_t))*node->src[0]->ne[0]*n_tasks;
+                    } break;
                 case GGML_OP_FLASH_ATTN_EXT:
                     {
                         const int64_t neq2 = node->src[0]->ne[2]; // number of query heads

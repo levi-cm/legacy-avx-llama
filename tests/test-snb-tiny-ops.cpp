@@ -1,5 +1,5 @@
-// test-snb-tiny-ops.cpp: the AVX1 element-wise / reduction kernels of the batch-1 "tiny ops" (task 017)
-// against independent scalar implementations.
+// test-snb-tiny-ops.cpp: the AVX1 element-wise / reduction kernels of the batch-1 "tiny ops"
+// (tasks 017 and 028) against independent scalar implementations.
 //
 // test-backend-ops uses the CPU backend as its own reference, so it cannot see a change inside the CPU
 // kernels. This test runs the real ops through the CPU backend and compares every output with a scalar
@@ -8,7 +8,12 @@
 //   * ADD / SUB / MUL / DIV (f32, contiguous, row broadcast and scalar broadcast) -- bit-exact
 //   * DSV4_HC_PRE (not gated) and DSV4_HC_POST (with and without comb)          -- bit-exact
 //   * UNARY abs / sgn / neg / step / relu / sqr / sqrt                           -- bit-exact
+//   * ROPE (NORMAL/NEOX, with and without n_offs, non-inplace and inplace), the
+//     vectorized rotation and the copied rest of the row                      -- bit-exact
+//   * DSV4_HC_COMB Sinkhorn normalization                                      -- bit-exact
+//   * TOP_K_MASK (f16 and f32 masks, tails)                                    -- bit-exact
 //   * RMS_NORM (sum of squares in ggml_float), plain and fused with MUL          -- close (summation order)
+//   * SUM_ROWS and NORM (mean / variance in ggml_float)                        -- close (summation order)
 //   * ARGSORT / TOP_K -- the used leading k entries must be the same picks in the same order, and the
 //     full argsort must stay a permutation of 0..n-1 ordered by the key
 //
@@ -342,18 +347,329 @@ static int64_t check_rms_norm(int64_t ne0, bool with_mul) {
 }
 
 // ---------------------------------------------------------------------------
+// ROPE: the vectorized rotation and the copied rest of the row are bit-exact
+
+// the rope cache of one position as ggml_compute_forward_rope() builds it with ext_factor == 0,
+// freq_scale == 1 and attn_factor == 1: theta_p = pos*theta_scale^p, cos/sin straight from the libm
+static void rope_ref_cache(int64_t pos, int64_t n_dims, float freq_base, std::vector<float> & cosv, std::vector<float> & sinv) {
+    const int64_t np = n_dims/2;
+    cosv.assign(np, 0.0f);
+    sinv.assign(np, 0.0f);
+
+    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    float theta = (float) pos;
+    for (int64_t p = 0; p < np; p++) {
+        cosv[p] = cosf(theta);
+        sinv[p] = sinf(theta);
+        theta *= theta_scale;
+    }
+}
+
+static int64_t check_rope(int64_t n_embd, int64_t n_head, int64_t n_tokens, int64_t n_dims, int mode,
+        int64_t n_offs, float freq_base, bool inplace) {
+    struct ggml_context * ctx;
+    alloc_ctx(&ctx, 16u << 20);
+
+    struct ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_head, n_tokens);
+    struct ggml_tensor * pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tokens, 1);
+
+    const int64_t n = n_embd*n_head*n_tokens;
+    std::vector<float> av(n), ref(n);
+    std::vector<int32_t> pv(n_tokens);
+    for (float & v : av) { v = frand(); }
+    for (int64_t i = 0; i < n_tokens; i++) { pv[i] = (int32_t) (2 + 7*i); }
+    memcpy(a->data, av.data(), av.size() * sizeof(float));
+    memcpy(pos->data, pv.data(), pv.size() * sizeof(int32_t));
+
+    struct ggml_tensor * out = inplace
+        ? ggml_rope_ext_inplace(ctx, a, pos, NULL, (int) n_dims, mode, 512, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f)
+        : ggml_rope_ext        (ctx, a, pos, NULL, (int) n_dims, mode, 512, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    if (n_offs > 0) {
+        ggml_rope_set_offset(out, (int) n_offs);
+    }
+    compute(ctx, out);
+
+    std::vector<float> cosv, sinv;
+    const int64_t np = n_dims/2;
+    for (int64_t it = 0; it < n_tokens; it++) {
+        rope_ref_cache(pv[it], n_dims, freq_base, cosv, sinv);
+        for (int64_t ih = 0; ih < n_head; ih++) {
+            const float * src_row = &av [n_embd*(ih + n_head*it)];
+            float       * dst_row = &ref[n_embd*(ih + n_head*it)];
+
+            // the channels outside [n_offs, n_offs + n_dims) are copied
+            memcpy(dst_row, src_row, n_embd*sizeof(float));
+
+            if (mode == GGML_ROPE_TYPE_NORMAL) {
+                for (int64_t p = 0; p < np; p++) {
+                    const float x0 = src_row[n_offs + 2*p + 0];
+                    const float x1 = src_row[n_offs + 2*p + 1];
+                    dst_row[n_offs + 2*p + 0] = x0*cosv[p] - x1*sinv[p];
+                    dst_row[n_offs + 2*p + 1] = x0*sinv[p] + x1*cosv[p];
+                }
+            } else { // NEOX
+                for (int64_t p = 0; p < np; p++) {
+                    const float x0 = src_row[n_offs + p];
+                    const float x1 = src_row[n_offs + p + np];
+                    dst_row[n_offs + p]      = x0*cosv[p] - x1*sinv[p];
+                    dst_row[n_offs + p + np] = x0*sinv[p] + x1*cosv[p];
+                }
+            }
+        }
+    }
+
+    const int64_t bad = diff_bits((const float *) out->data, ref.data(), n, "rope");
+    printf("ROPE  n_embd=%4lld heads=%lld tokens=%lld n_dims=%3lld %s off=%3lld %s: %s\n",
+            (long long) n_embd, (long long) n_head, (long long) n_tokens, (long long) n_dims,
+            mode == GGML_ROPE_TYPE_NORMAL ? "NORMAL" : "NEOX  ", (long long) n_offs,
+            inplace ? "inplace" : "out    ", bad == 0 ? "OK" : "FAIL");
+    ggml_free(ctx);
+    return bad;
+}
+
+// ---------------------------------------------------------------------------
+// DSV4_HC_COMB: the Sinkhorn normalization keeps the scalar summation order -> bit-exact
+
+static void hc_comb_norm_cols_ref(float * comb, float eps) {
+    const int64_t hc = 4;
+    for (int64_t idst = 0; idst < hc; ++idst) {
+        float sum = eps;
+        for (int64_t isrc = 0; isrc < hc; ++isrc) { sum += comb[idst + hc*isrc]; }
+        const float inv_sum = 1.0f / sum;
+        for (int64_t isrc = 0; isrc < hc; ++isrc) { comb[idst + hc*isrc] *= inv_sum; }
+    }
+}
+
+static void hc_comb_norm_rows_ref(float * comb, float eps) {
+    const int64_t hc = 4;
+    for (int64_t isrc = 0; isrc < hc; ++isrc) {
+        float sum = eps;
+        for (int64_t idst = 0; idst < hc; ++idst) { sum += comb[idst + hc*isrc]; }
+        const float inv_sum = 1.0f / sum;
+        for (int64_t idst = 0; idst < hc; ++idst) { comb[idst + hc*isrc] *= inv_sum; }
+    }
+}
+
+static int64_t check_hc_comb(int64_t n_tokens, float eps, int32_t n_iter) {
+    struct ggml_context * ctx;
+    alloc_ctx(&ctx, 8u << 20);
+
+    const int64_t hc = 4;
+    const int64_t comb_offset = 2*hc;
+    const int64_t hc_mix_dim = (2 + hc)*hc;
+
+    struct ggml_tensor * mixes = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc_mix_dim, n_tokens);
+    struct ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+    struct ggml_tensor * base  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hc_mix_dim);
+
+    std::vector<float> mv(hc_mix_dim*n_tokens), sv(3), bv(hc_mix_dim), ref(hc*hc*n_tokens);
+    for (float & v : mv) { v = frand()*2.0f; }
+    for (float & v : bv) { v = frand()*0.5f; }
+    sv[0] = 0.25f; sv[1] = 1.0f; sv[2] = 0.75f;
+    memcpy(mixes->data, mv.data(), mv.size() * sizeof(float));
+    memcpy(scale->data, sv.data(), sv.size() * sizeof(float));
+    memcpy(base->data,  bv.data(), bv.size() * sizeof(float));
+
+    struct ggml_tensor * out = ggml_dsv4_hc_comb(ctx, mixes, scale, base, eps, n_iter);
+    compute(ctx, out);
+
+    for (int64_t it = 0; it < n_tokens; it++) {
+        float comb[hc*hc];
+        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+            float max = -INFINITY;
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                const int64_t idx = idst + hc*isrc;
+                const float v = mv[(comb_offset + idx) + hc_mix_dim*it]*sv[2] + bv[comb_offset + idx];
+                comb[idx] = v;
+                max = std::max(max, v);
+            }
+            float sum = 0.0f;
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                const int64_t idx = idst + hc*isrc;
+                const float v = expf(comb[idx] - max);
+                comb[idx] = v;
+                sum += v;
+            }
+            const float inv_sum = 1.0f / sum;
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                const int64_t idx = idst + hc*isrc;
+                comb[idx] = comb[idx]*inv_sum + eps;
+            }
+        }
+        hc_comb_norm_cols_ref(comb, eps);
+        for (int32_t i = 1; i < n_iter; ++i) {
+            hc_comb_norm_rows_ref(comb, eps);
+            hc_comb_norm_cols_ref(comb, eps);
+        }
+        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                ref[idst + hc*(isrc + hc*it)] = comb[idst + hc*isrc];
+            }
+        }
+    }
+
+    const int64_t bad = diff_bits((const float *) out->data, ref.data(), hc*hc*n_tokens, "hc_comb");
+    printf("DSV4_HC_COMB tokens=%lld eps=%.0e iter=%2d: %s\n",
+            (long long) n_tokens, (double) eps, (int) n_iter, bad == 0 ? "OK" : "FAIL");
+    ggml_free(ctx);
+    return bad;
+}
+
+// ---------------------------------------------------------------------------
+// TOP_K_MASK: the -inf fill and the kept cells (f16 and f32 masks, with tails)
+
+static int64_t check_top_k_mask(int64_t n_kv, enum ggml_type type, int64_t n_top) {
+    struct ggml_context * ctx;
+    alloc_ctx(&ctx, 8u << 20);
+
+    const size_t ts = ggml_type_size(type);
+
+    struct ggml_tensor * mask  = ggml_new_tensor_1d(ctx, type, n_kv);
+    struct ggml_tensor * top_k = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_top);
+
+    std::vector<uint8_t> mbytes(n_kv*ts);
+    std::vector<int32_t> picks(n_top);
+    for (int64_t c = 0; c < n_kv; c++) {
+        if (type == GGML_TYPE_F16) {
+            const ggml_fp16_t v = ggml_fp32_to_fp16(frand());
+            memcpy(&mbytes[c*ts], &v, ts);
+        } else {
+            const float v = frand();
+            memcpy(&mbytes[c*ts], &v, ts);
+        }
+    }
+    for (int64_t j = 0; j < n_top; j++) { picks[j] = (int32_t) ((3 + 5*j) % n_kv); }
+    memcpy(mask->data, mbytes.data(), mbytes.size());
+    memcpy(top_k->data, picks.data(), picks.size() * sizeof(int32_t));
+
+    struct ggml_tensor * out = ggml_top_k_mask(ctx, mask, top_k, NULL, NULL, NULL);
+    compute(ctx, out);
+
+    const uint8_t * got = (const uint8_t *) out->data;
+    std::vector<uint8_t> ref(mbytes.size());
+    const ggml_fp16_t ninf16 = ggml_fp32_to_fp16(-INFINITY);
+    const float ninf32 = -INFINITY;
+    for (int64_t c = 0; c < n_kv; c++) {
+        memcpy(&ref[c*ts], type == GGML_TYPE_F16 ? (const void *) &ninf16 : (const void *) &ninf32, ts);
+    }
+    for (int64_t j = 0; j < n_top; j++) {
+        const int32_t p = picks[j];
+        if (p >= 0 && p < n_kv) {
+            memcpy(&ref[p*ts], &mbytes[p*ts], ts);
+        }
+    }
+
+    int64_t bad = 0;
+    for (int64_t c = 0; c < n_kv; c++) {
+        if (memcmp(&got[c*ts], &ref[c*ts], ts) != 0) {
+            if (bad < 3) { printf("  top_k_mask[%lld] differs (type %s)\n", (long long) c, ggml_type_name(type)); }
+            bad++;
+        }
+    }
+    printf("TOP_K_MASK n_kv=%5lld %s top=%lld: %s\n", (long long) n_kv,
+            type == GGML_TYPE_F16 ? "f16" : "f32", (long long) n_top, bad == 0 ? "OK" : "FAIL");
+    ggml_free(ctx);
+    return bad;
+}
+
+// ---------------------------------------------------------------------------
+// SUM_ROWS / NORM: reductions in ggml_float, summation order changes -> tolerance check
+
+// tolerance compare of a reduction whose summation order changed (same accumulator precision)
+static int64_t close_err(const float * got, const std::vector<float> & ref, int64_t n, const char * what) {
+    double max_rel = 0.0;
+    int64_t bad = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const double d = fabs((double) got[i] - (double) ref[i]);
+        if (ref[i] != 0.0f) {
+            max_rel = std::max(max_rel, d / fabs((double) ref[i]));
+        }
+        if (!(d <= 1e-5 + 1e-5*fabs((double) ref[i]))) {
+            if (bad < 3) {
+                printf("  %s[%lld]: got %.9g, expected %.9g\n", what, (long long) i, (double) got[i], (double) ref[i]);
+            }
+            bad++;
+        }
+    }
+    printf("%-24s max rel %.2e: %s\n", what, max_rel, bad == 0 ? "OK" : "FAIL");
+    return bad;
+}
+
+static int64_t check_sum_rows(int64_t ne0, int64_t ne1) {
+    struct ggml_context * ctx;
+    alloc_ctx(&ctx, 8u << 20);
+
+    struct ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+    std::vector<float> av(ne0*ne1), ref(ne1);
+    for (float & v : av) { v = frand()*4.0f; }
+    memcpy(a->data, av.data(), av.size() * sizeof(float));
+
+    struct ggml_tensor * out = ggml_sum_rows(ctx, a);
+    compute(ctx, out);
+
+    for (int64_t i1 = 0; i1 < ne1; i1++) {
+        double sum = 0.0;
+        for (int64_t i0 = 0; i0 < ne0; i0++) { sum += (double) av[i0 + ne0*i1]; }
+        ref[i1] = (float) sum;
+    }
+
+    char what[64];
+    snprintf(what, sizeof(what), "SUM_ROWS n=%lld rows=%lld", (long long) ne0, (long long) ne1);
+    const int64_t bad = close_err((const float *) out->data, ref, ne1, what);
+    ggml_free(ctx);
+    return bad;
+}
+
+static int64_t check_norm(int64_t ne0, int64_t ne1) {
+    struct ggml_context * ctx;
+    alloc_ctx(&ctx, 8u << 20);
+
+    const float eps = 1e-5f;
+    struct ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+    std::vector<float> av(ne0*ne1), ref(ne0*ne1);
+    for (float & v : av) { v = frand()*4.0f; }
+    memcpy(a->data, av.data(), av.size() * sizeof(float));
+
+    struct ggml_tensor * out = ggml_norm(ctx, a, eps);
+    compute(ctx, out);
+
+    for (int64_t i1 = 0; i1 < ne1; i1++) {
+        const float * xf = &av[ne0*i1];
+        double sum = 0.0;
+        for (int64_t i0 = 0; i0 < ne0; i0++) { sum += (double) xf[i0]; }
+        const float mean = (float) sum/ne0;
+        double var = 0.0;
+        for (int64_t i0 = 0; i0 < ne0; i0++) {
+            const float d = xf[i0] - mean;
+            var += (double) (d*d);
+        }
+        const float scale = 1.0f/sqrtf((float) (var/ne0) + eps);
+        for (int64_t i0 = 0; i0 < ne0; i0++) {
+            ref[i0 + ne0*i1] = (xf[i0] - mean)*scale;
+        }
+    }
+
+    char what[64];
+    snprintf(what, sizeof(what), "NORM n=%lld rows=%lld", (long long) ne0, (long long) ne1);
+    const int64_t bad = close_err((const float *) out->data, ref, ne0*ne1, what);
+    ggml_free(ctx);
+    return bad;
+}
+
+// ---------------------------------------------------------------------------
 // ARGSORT / TOP_K: identical picks in the same order, full argsort is a valid permutation
 
 static bool key_before(ggml_sort_order order, float a, float b) {
     return order == GGML_SORT_ORDER_ASC ? a < b : a > b;
 }
 
-static int64_t check_argsort(int64_t ne0, ggml_sort_order order) {
+// ne1 rows: every row gets its own per-thread (key, index) scratch slot
+static int64_t check_argsort(int64_t ne0, int64_t ne1, ggml_sort_order order) {
     struct ggml_context * ctx;
     alloc_ctx(&ctx, 8u << 20);
 
-    struct ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
-    std::vector<float> av(ne0);
+    struct ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+    std::vector<float> av(ne0 * ne1);
     for (float & v : av) { v = frand(); }
     // exact duplicates: the tie order must not change
     for (int64_t i = 0; i + 1 < ne0; i += 5) { av[i + 1] = av[i]; }
@@ -364,24 +680,29 @@ static int64_t check_argsort(int64_t ne0, ggml_sort_order order) {
     const int32_t * ids = (const int32_t *) out->data;
 
     int64_t bad = 0;
-    std::vector<int> seen(ne0, 0);
-    for (int64_t i = 0; i < ne0; i++) {
-        const int32_t id = ids[i];
-        if (id < 0 || id >= ne0 || seen[id]) {
-            if (bad < 3) { printf("  argsort[%lld] = %d (not a permutation)\n", (long long) i, id); }
-            bad++;
-            continue;
-        }
-        seen[id] = 1;
-        if (i > 0 && key_before(order, av[ids[i]], av[ids[i - 1]])) {
-            if (bad < 3) {
-                printf("  argsort[%lld] = %d out of order (%.9g after %.9g)\n",
-                        (long long) i, id, (double) av[ids[i]], (double) av[ids[i - 1]]);
+    for (int64_t i1 = 0; i1 < ne1; i1++) {
+        const float * row = &av[ne0 * i1];
+        std::vector<int> seen(ne0, 0);
+        for (int64_t i = 0; i < ne0; i++) {
+            const int32_t id = ids[ne0 * i1 + i];
+            if (id < 0 || id >= ne0 || seen[id]) {
+                if (bad < 3) { printf("  argsort[%lld][%lld] = %d (not a permutation)\n", (long long) i1, (long long) i, id); }
+                bad++;
+                continue;
             }
-            bad++;
+            seen[id] = 1;
+            if (i > 0 && key_before(order, row[ids[ne0 * i1 + i]], row[ids[ne0 * i1 + i - 1]])) {
+                if (bad < 3) {
+                    printf("  argsort[%lld][%lld] = %d out of order (%.9g after %.9g)\n",
+                            (long long) i1, (long long) i, id,
+                            (double) row[ids[ne0 * i1 + i]], (double) row[ids[ne0 * i1 + i - 1]]);
+                }
+                bad++;
+            }
         }
     }
-    printf("ARGSORT n=%4lld %s: %s\n", (long long) ne0, order == GGML_SORT_ORDER_ASC ? "asc " : "desc", bad == 0 ? "OK" : "FAIL");
+    printf("ARGSORT n=%4lld rows=%lld %s: %s\n", (long long) ne0, (long long) ne1,
+            order == GGML_SORT_ORDER_ASC ? "asc " : "desc", bad == 0 ? "OK" : "FAIL");
     ggml_free(ctx);
     return bad;
 }
@@ -445,11 +766,42 @@ int main(void) {
     for (int64_t n : { int64_t(7), int64_t(8), int64_t(31), int64_t(5120), int64_t(20480) }) {
         bad += check_rms_norm(n, false);
         bad += check_rms_norm(n, true);
+        bad += check_sum_rows(n, 1);
+        bad += check_sum_rows(n, 3);
+        bad += check_norm(n, 1);
+        bad += check_norm(n, 2);
+    }
+
+    // ROPE: every layout / mode combination the f32 AVX1 loops special-case, plus their scalar tails
+    // (n_dims 6..64, with and without n_offs, the whole row rotated or only a part of it)
+    bad += check_rope(  64, 2, 3, 64, GGML_ROPE_TYPE_NEOX,   0, 10000.0f, false);
+    bad += check_rope(  64, 2, 3, 64, GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, false);
+    bad += check_rope(  64, 2, 3, 64, GGML_ROPE_TYPE_NEOX,   0, 10000.0f, true);
+    bad += check_rope(  64, 2, 3, 64, GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, true);
+    bad += check_rope( 576, 3, 2, 64, GGML_ROPE_TYPE_NEOX, 512, 10000.0f, false);
+    bad += check_rope( 576, 3, 2, 64, GGML_ROPE_TYPE_NEOX, 512, 10000.0f, true);
+    bad += check_rope( 576, 3, 2, 64, GGML_ROPE_TYPE_NEOX,   0, 1e6f,     false);
+    bad += check_rope( 100, 2, 2, 20, GGML_ROPE_TYPE_NORMAL,10, 10000.0f, false);
+    bad += check_rope( 100, 2, 2, 18, GGML_ROPE_TYPE_NEOX,  10, 10000.0f, true);
+    bad += check_rope( 128, 2, 2, 16, GGML_ROPE_TYPE_NEOX,   0, 10000.0f, false);
+    bad += check_rope( 128, 2, 2, 14, GGML_ROPE_TYPE_NEOX,   0, 10000.0f, false);
+    bad += check_rope( 128, 2, 2,  8, GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, false);
+    bad += check_rope(  16, 1, 1,  2, GGML_ROPE_TYPE_NEOX,   0, 10000.0f, true);
+
+    bad += check_hc_comb(1, 1e-6f, 20);
+    bad += check_hc_comb(3, 1e-6f, 20);
+    bad += check_hc_comb(2, 1e-6f,  1);
+    bad += check_hc_comb(2, 1e-3f,  3);
+
+    for (int64_t n_kv : { int64_t(1), int64_t(7), int64_t(8), int64_t(9), int64_t(64), int64_t(1000) }) {
+        bad += check_top_k_mask(n_kv, GGML_TYPE_F16, 3);
+        bad += check_top_k_mask(n_kv, GGML_TYPE_F32, 3);
     }
 
     for (int64_t n : { int64_t(256), int64_t(384) }) {
-        bad += check_argsort(n, GGML_SORT_ORDER_DESC);
-        bad += check_argsort(n, GGML_SORT_ORDER_ASC);
+        bad += check_argsort(n, 1, GGML_SORT_ORDER_DESC);
+        bad += check_argsort(n, 1, GGML_SORT_ORDER_ASC);
+        bad += check_argsort(n, 3, GGML_SORT_ORDER_DESC);
         bad += check_top_k(n, 6);
         bad += check_top_k(n, 8);
     }
