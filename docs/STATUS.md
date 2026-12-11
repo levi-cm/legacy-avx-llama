@@ -13,6 +13,15 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **036 merged (#30)**: 1–3 streams — decode graphs for 1 vs 3 slots node-for-node identical, every node keeps its
+  path, only columns scale; no kernel fix needed (4-columns == 1-column bitwise test added). Cost model `--streams`: aggregate
+  1.65× (DSV4.1 d26) / 1.38× (GLM q4k) at 3 streams (extra streams bring their own experts). Concurrent vs sequential differ by
+  1–3 ulps once sequences share a batch (shared-KV attention; per-sequence greedy still valid) → follow-up. `GGML_KERNEL_PATH`
+  trace (off by default). Orchestrator merged main (costmodel: streams × rows policy; test conflicts) + full gate PASS.
+- 2026-12-11 · **020 merged (#32)**: Q8_0 R4 repack + GEMV (`CPU_SNB_Q8_0`), **byte-neutral** (fp16 d converted in registers,
+  protocol 6a), uiCA 5.1 weights/cycle (4.2× margin), KLD 0.0038/0.0050 = fp32 order noise (exact reference ≤ 3.3e-8).
+  **Orchestrator guard:** the buffer type steps aside under `--numa replicate` (otherwise dense Q8_0 ≈ 45 % of DSV4.1 bytes would
+  lose node replication); composing both = task 040. Full gate on #32 + main PASS.
 - 2026-12-11 · **032 merged (#29)** (Opus lane): **M2 core** — with `--numa replicate`, routed experts row-sharded by node
   (`CPU_NUMA_SHARD`: node k holds rows R_k of every expert, stored contiguously per node → ≈ 480 mbinds for DSV4.1 instead of
   ≈ 184 000); generic / tiled K-quant / SNB MXFP4 R4 (incl. #21 GEMM) / fused gate+up MUL_MAT_ID kernels all use one row-split
@@ -191,7 +200,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 017 avx1-tiny-ops | pi | #13 | **merged** |
 | 018 src1-pack-reuse | pi | #23 | **merged** |
 | 019 avx1-src1-quantizers | pi | #15 | **merged** |
-| 020 q8_0-tg-kernel | – | – | starting |
+| 020 q8_0-tg-kernel | pi | #32 | **merged** |
 | 021 costmodel-v2 | pi | #10 | **merged** |
 | 022 fused-moe-gate-up (Opus) | claude | #17 | **merged** |
 | 023 backend-ops-repack-mode | pi | #24 | **merged** |
@@ -207,11 +216,12 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 033 autotune-apply | – | – | starting |
 | 034 q6_K-tg-kernel | – | – | starting |
 | 035 iq4-q4_0-tg-kernels | – | – | starting |
-| 036 multi-stream-serving | – | – | starting |
+| 036 multi-stream-serving | pi | #30 | **merged** |
 | 037 glm-dsa-long-context | – | – | starting |
 | 038 op-profile-for-kit | – | – | starting |
 | 039 long-prefill (Opus) | – | – | starting |
 | 040 numa-aware-repack (Opus) | – | – | starting |
+| 042 kit-serving-defaults | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
