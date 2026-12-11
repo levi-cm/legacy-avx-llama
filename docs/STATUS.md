@@ -5,6 +5,12 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **075 merged (#59)** (Sol review; run killed by OpenAI's filter, orchestrator rebased, gated, opened the PR): MUL_MAT_ID
+  **spec-decoding invariance bug fixed** — MXFP4 R4 (unfused + fused gate/up) and Q4_0/IQ4 R4 chose the paired-column GEMM by
+  per-expert columns (`cne1 > 4` / `> 16`), so a ≤ 16-token verify batch with > 4 tokens on one expert (or duplicate ids) summed in a
+  different order than n = 1; now GEMM only when the token batch `ne12 > GGML_CPU_BATCH_INVARIANT_N`. Fused MXFP4 path: id −1 rows
+  zeroed after the barrier (GLU may reuse src1 storage; #41 follow-up). Plain path: id range `GGML_ASSERT`. Tests: `test-numa-shard`
+  (+dup ids, unused experts, uneven shards, n ≤ 16 invariance under shards), `test-src1-pack-reuse`, test-backend-ops. Gate PASS 597/597.
 - 2026-12-11 · **067 merged (#53)**: `--numa replicate` now plans placement at load (dense replicas, packed when the layout supports
   it; expert row-shards; single-copy tables interleaved; x1 fallback), using the real allocation sizes, and **refuses before any
   allocation** when a node's planned bytes exceed its free RAM − 5 % − a KV reserve. Weights are resident under the plan (lazy off).
@@ -406,7 +412,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | #52 | **merged** |
 | 073 perf-budget-v2 (Sol) | codex | #56 | **merged** |
 | 074 fa-edge-review (Sol) | codex | – | starting |
-| 075 mmid-edge-review (Sol → orchestrator) | codex | – | gating (Sol run killed by OpenAI filter; spec-batch MUL_MAT_ID fix) |
+| 075 mmid-edge-review (Sol → orchestrator) | codex | #59 | **merged** |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution

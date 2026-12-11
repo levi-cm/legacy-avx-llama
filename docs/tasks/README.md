@@ -166,7 +166,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 072 | engram-mxfp8-e2e | M1 | (005, 003) — Codex | merged #52 |
 | 073 | perf-budget-v2 | analysis | (064, all merged) — Codex | merged #56 |
 | 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | open |
-| 075 | mmid-edge-review | review | (008…060, 034) — Codex | gating |
+| 075 | mmid-edge-review | review | (008…060, 034) — Codex | merged #59 |
 | 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
