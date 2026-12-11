@@ -187,3 +187,84 @@ DSpark depth 2–3 first (L/M, task 031), MTP depth 1 first (L/M, deeper loses g
 - Capture per-op times, barrier counts/straggler, mask collection cost and full row vs sparse path counters, FA cache residency, grouped-head dispatch, indexer effective bandwidth. #35 list construction remains full-row per worker; measured rate needed.
 - Calibrate #45 compiler-specific rates (MSVC unavailable in audit), PP/small-batch tails/packing, actual quantized GGUF mix, real CED pruning and routing. Confirm #51 eligibility/fallback and quality on box; no large dev runs. Refine invariant workload roofline with M1 mask/placement/sync details and occupancy, not additive gains.
 
+## 2026-12-11 addendum · Task 092, thread policy after #66
+
+The tables below replace the 32/64-thread comparison above. Reproduce them with
+`python tools/costmodel.py --m1-budget`. The inputs are the D26 DeepSeek profile and
+the GLM q4k profile, Q8 KV, one sequence, and the same 32 physical cores at 2.9 GHz,
+120 GB/s of DRAM bandwidth and 1.25 µs per hierarchical barrier in both runs. The
+other operators and placement assumptions use the task 073 baseline. All speeds
+are conditional Sandy Bridge model estimates (D30).
+
+### Decode attention
+
+- Both graphs have 64 query heads sharing one KV head. Eight heads fit the 16 KiB
+  accumulator budget at either thread count. Each of the eight head blocks walks
+  an absolute 512-row KV chunk when the head blocks alone leave workers idle.
+  The model assigns work in the kernel's chunk-major, worker-strided order and
+  charges each physical core for both sibling workers. The slowest core sets the
+  duration of each phase. See [head and chunk sizing](../../ggml/src/ggml-cpu/common.h)
+  and [the KV walk and reduction](../../ggml/src/ggml-cpu/ops.cpp).
+- DeepSeek's gathered path concatenates the raw SWA cache and selected compressed
+  rows. At U512 the steady-state raw buffer has 768 rows including padding and
+  room for an ubatch. The model puts its 128 visible rows at the end of the raw
+  buffer to account for a chunk that can contain both raw and gathered rows.
+  Two window-only layers have 2 chunks and 16 work items per layer. The other
+  38 layers add 512 gathered rows for 3 chunks and 24 items per layer. See
+  [the gather graph](../../src/models/deepseek41.cpp) and
+  [SWA sizing](../../src/llama-kv-cache-iswa.cpp).
+- GLM scans its full-width top-k mask in 8 / 64 / 256 chunks at 4K / 32K /
+  128K, with 64 / 512 / 2,048 work items per layer. It scans each chunk once per
+  head block and estimates the selected positions as evenly spread. The model
+  charges three cycles per scanned cell and one KV read per distinct selected
+  row as the hot-cache DRAM bound. See [the DSA graph](../../src/llama-graph.cpp)
+  and [the sparse mask walk](../../ggml/src/ggml-cpu/ops.cpp).
+- For each chunk, the walk pays for Q packing, the dot products, online
+  softmax and V accumulation, then writes a partial per head. The KQ rate
+  comes from #45's 256 MACs per 44 cycles, and V accumulation uses 4 MAC/cycle.
+  Scalar softmax and packing use the task 039 proxies. The merge reads the
+  partials in chunk order, skips chunks with zero softmax mass and charges two
+  exponentials and two vector multiply/store issue cycles per eight accumulator
+  values for each nonempty chunk. The two internal FA barriers are the setup
+  barrier and the barrier before the merge. The cold sensitivity in the JSON
+  charges repeated KV reads and partial traffic against DRAM. See
+  [kernel margins](kernel-margins.md) and [the LSE merge](../../ggml/src/ggml-cpu/fa-q8_0-hc.h).
+
+### TG and cold PP at 32 and 64 threads
+
+All rates are in tokens/s. U512 and U2048 are the PP microbatch sizes.
+
+| Model | Context | TG 32T | TG 64T | PP U512 32T | PP U512 64T | PP U2048 32T | PP U2048 64T |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| DSV4.1 | 4K | 8.15 | 8.15 | 65.23 | 65.23 | 65.60 | 65.60 |
+| DSV4.1 | 32K | 8.09 | 8.09 | 65.28 | 65.28 | 65.64 | 65.64 |
+| DSV4.1 | 128K | 7.96 | 7.96 | 62.08 | 62.08 | 62.41 | 62.41 |
+| GLM-5.3 | 4K | 4.23 | 4.23 | 16.48 | 16.48 | 16.48 | 16.48 |
+| GLM-5.3 | 32K | 4.09 | 4.09 | 15.08 | 15.08 | 15.08 | 15.08 |
+| GLM-5.3 | 128K | 3.69 | 3.69 | 13.61 | 13.61 | 13.61 | 13.61 |
+
+At 128K the TG attention walk and merge take 10.38 ms and 0.02 ms per token
+for DeepSeek, and 39.00 ms and 2.49 ms for GLM, before the internal FA barriers.
+
+### Autotune decision
+
+The model gives both thread counts the same physical issue-port budget. In DeepSeek
+TG the walk fits within 24 workers. In GLM TG the larger grid gives 64 logical
+workers smaller shares of the same cores. For PP, #45 already allocates half of
+each core's throughput to each active sibling, so even compute-bound GEMMs have
+equal throughput in this model. The projected tie supports the physical-core
+default when measurements are unavailable.
+
+The current tuner already tests 8 and 16 threads per node on this topology.
+TG chooses a higher count at over 2% additional throughput. PP compares physical
+cores with both siblings on the four-column proxy and uses HT at over 5%.
+Saved profile choices and explicit CLI overrides apply as before. See
+[the candidate sweep and selection](../../tools/snb-tune/tgbench.cpp) and
+[profile application](../../src/llama-tune-profile.cpp).
+
+The field test still needs paired TG and cold PP runs on the target to measure
+HT effects on barriers, cache residency, uneven GLM selection and pipeline stalls.
+At 128K a GLM layer reserves about 34 MB of partials across all sockets, making
+their placement and cache residency relevant. The four-column MXFP4 sweep is
+a proxy for PP. These estimates also depend on a compact SWA cache at U512,
+physical-core-first placement, the gathered decode path and the tiled PP path.
