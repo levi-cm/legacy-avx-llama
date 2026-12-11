@@ -3636,15 +3636,18 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
-                if (dp.n_max > 0) {
-                    if (!result.empty() && (int) result.size() > dp.n_max) {
-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-                        result.resize(dp.n_max);
+                // lossless verification on the CPU backend: a verification batch (1 + draft) of at most
+                // GGML_CPU_BATCH_INVARIANT_N (16) tokens is bit-identical to n = 1 decode, larger ones take
+                // GEMM paths that are not (task 031), so n-gram drafts (size_m up to 48) are capped here
+                const int32_t n_cap = dp.n_max > 0 ? std::min(dp.n_max, COMMON_SPECULATIVE_N_DRAFT_LOSSLESS_MAX)
+                                                   : COMMON_SPECULATIVE_N_DRAFT_LOSSLESS_MAX;
+                if (!result.empty() && (int) result.size() > n_cap) {
+                    SPC_DBG("truncating draft to %d tokens\n", n_cap);
+                    result.resize(n_cap);
 
-                        // trim the candidates only if the drafter produced them (n-gram drafters do not)
-                        if (dp.result_q && !dp.result_q->empty()) {
-                            dp.result_q->resize(dp.n_max);
-                        }
+                    // trim the candidates only if the drafter produced them (n-gram drafters do not)
+                    if (dp.result_q && !dp.result_q->empty()) {
+                        dp.result_q->resize(n_cap);
                     }
                 }
 
