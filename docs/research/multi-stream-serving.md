@@ -9,9 +9,11 @@ decode step with `n = 2..3` columns. This note answers three questions with evid
    another?
 3. what does it buy on the target, and what should the kit serve?
 
-Answers: **yes** (node-for-node identical graph, only the column counts change), **yes for the two
-target archs** and almost for plain GQA (see §6), and **1.4–1.7× aggregate, not 2–3×** — the routed
-experts are what dominates these models and they do *not* amortize across streams.
+Answers: **yes** for the dispatch (node-for-node identical graph, only the column counts change),
+**not quite** for bit-identical output (a multi-sequence step differs from a single-sequence step by
+a few float ulps - §6 - so "concurrent == sequential" holds for short runs and is luck for long ones),
+and the gain is **1.4–1.7× aggregate, not 2–3×**, because the routed experts dominate these models
+and they do *not* amortize across streams.
 
 ## 1. How to reproduce the trace
 
@@ -28,13 +30,13 @@ fused MoE gate+up+GLU of task 022, which is *not* a `MUL_MAT_ID` dispatch and wo
 missing from the trace.
 
 ```
-# one loopback server with 3 slots, three requests at once
+# one loopback server with 3 slots, three requests at once   (scripts/multistream-probe.sh)
 GGML_KERNEL_PATH=tmp/k_p3 bash scripts/oracle-run.sh --timeout 900 -- \
-  bash tmp/serve_probe.sh tiny-deepseek41-f32-mxfp4-moe.gguf par3 64 18041 tr
+  bash scripts/multistream-probe.sh tiny-deepseek41-f32-mxfp4-moe.gguf par3 64 18041 tr
 # the same prompts one at a time with -np 1
 GGML_KERNEL_PATH=tmp/k_s1 bash scripts/oracle-run.sh --timeout 900 -- \
-  bash tmp/serve_probe.sh tiny-deepseek41-f32-mxfp4-moe.gguf seq1 16 18040 tr
-python tmp/analyze_trace.py tmp/k_s1.txt tmp/k_p3.txt     # side-by-side table, exit 0 = no path change
+  bash scripts/multistream-probe.sh tiny-deepseek41-f32-mxfp4-moe.gguf seq1 16 18040 tr
+python scripts/multistream-trace.py tmp/k_s1.txt tmp/k_p3.txt   # exit 0 = no path change
 ```
 
 The tiny models are the task-003 GGUFs in `.dev/models/tiny/` (`f32` body, `mxfp4` routed experts),
@@ -154,43 +156,73 @@ Reading it:
   factor (`2.09` of `6/4`) constant — i.e. it does **not** claim the better balance more draws per
   step would bring. Conservative by construction.
 
-## 6. Correctness: 3 concurrent requests == the same 3 requests one at a time
+## 6. Correctness: 3 concurrent requests vs the same 3 requests one at a time
 
-Same server binary, same 3 prompts (10/13/15 tokens), `--temp 0 --top-k 1 -s 1`, `cache_prompt:
-false`, `n_predict 32`, greedy, comparing the full 32-token strings.
+Same binary, same 3 prompts (10/13/15 tokens), `--temp 0 --top-k 1 -s 1`, `cache_prompt: false`,
+`n_predict 32` (or 8), greedy; the 3 requests are either sent one after another to a `-np 1` server
+(`seq1`) or all at once to a `-np 3` server (`par3`).
 
-| model | threads | `-np 1` sequential vs `-np 3` concurrent | note |
+| model | threads | first step whose logits differ | 32-token greedy strings |
 |---|---|---|---|
-| `tiny-deepseek41` (MLA/CSA) | `-t 2` | **identical** | target arch 1 |
-| `tiny-glm-dsa` (DSA) | `-t 2` | **identical** | target arch 2 |
-| `tiny-qwen3moe` (plain GQA, q8_0 KV) | `-t 2` | differs from token 16 | see below |
-| `tiny-qwen3moe` | `-t 1` | **identical** | |
-| all three, `--sde` (`sde -snb`) | `-t 1` | **identical** | ISA oracle, 8 tokens |
-| `tiny-qwen3moe`, `-fa off -ctk f32 -ctv f32` | `-t 2` | **identical** | attention off the FA path |
-| `tiny-deepseek41` + `tiny-qwen3moe`, `-np 3 --kv-unified-per-slot 512` | `-t 1` | **identical** | proposed kit shape (§7) |
-| `tiny-qwen3moe`, `-np 3`, 3 *identical* prompts | `-t 2` | differs | not a length/padding effect |
+| `tiny-deepseek41` (MLA/CSA) | `-t 1`, `-t 2` | token 0 … 2, delta **6e-7 … 7.2e-7** | differ (0 of 6 runs matched) |
+| `tiny-qwen3moe` (plain GQA) | `-t 1`, `-t 2` | token 1, delta **1.2e-7** | differ in 2 of 3 runs |
+| `tiny-glm-dsa` (DSA) | `-t 1`, `-t 2` | not measured | identical (2 of 2 runs) |
+| all three, `--sde` (`sde -snb`), 8 tokens, `-t 1` | - | not measured | identical, exit 0 |
 
-The one divergence is a **numerics** difference, not a batching bug:
+(The `-np 3` trace really does batch: 24-27 decode graphs with `n = 3` and 42-44 with `n = 2` per
+64-token run, §2. Whether 32 greedy tokens stay *string*-identical is then luck - the ulp difference
+only shows when it flips an argmax, which happened after 16-26 tokens in some runs and not at all in
+others.)
 
-* it is deterministic (`-np 3` twice gives the same text), it is *not* caused by the different
-  prompt lengths (three identical prompts diverge too), and `-np 1` vs `-np 3` with one request at
-  a time is identical — so it comes from the *multi-sequence ubatch*, not from the KV layout.
-* the first difference appears on the *first* generated token: `logprob = -1.5297944546` (1 slot)
-  vs `-1.5297943354` (3 slots), i.e. **1.2e-7**, one float ulp; from there the greedy paths drift
-  apart (token 16 of 32).
-* it disappears at `-t 1` and when attention does not use `FLASH_ATTN_EXT`. The FA decode splits its
-  `nr = n_tokens x n_head x n_seqs` rows over the threads in chunks (`ops.cpp:9935-9960`), whose
-  size depends on `nr`: 1 row per chunk at `n = 1`, 2 at `n = 3` (`-t 2`). That the per-row result
-  changes with the chunking is what needs a follow-up (it should not: each row owns its own
-  accumulator).
-* The MLA/DSA archs are unaffected (their FA runs with `kv_rows`, one row per (token, head), and
-  both matching at `-t 2`).
+So "3 concurrent requests produce the same greedy tokens as the same 3 requests one at a time" is
+**true for short runs but not a property of the engine**. The logprob-level comparison shows why, and
+it is *not* a batching, slot or ordering bug:
 
-The target box runs 32–64 threads, so this is not a dev-machine artefact of the test setup: on the
-target, plain-GQA models served with `-np 2..3` should be assumed to produce *different but equally
-valid* greedy continuations than single-stream serving until the FA split is made invariant. It is
-listed as a follow-up (it is a numerics/robustness item, not a slow path, so it is out of scope for
-this task).
+* the first difference is **one to a few float ulps** (1.2e-7 … 7.2e-7 on a logprob of -1.5 … -2.3),
+  and from there the greedy paths diverge chaotically - exactly what a 1-ulp difference does;
+* it is **deterministic per schedule**: the same delta at the same token index reproduces across
+  runs (`-7.2e-7 at token 2` for the same request in four independent configurations), and `-np 3`
+  twice gives the same text;
+* it is **not** the 3-stream KV layout: `-np 3` with the requests one at a time (`seq3`) is identical
+  to `-np 1` down to the last bit;
+* it is **not the number of active slots per se** either: the divergence can appear at **token 0**,
+  which is produced by that request's *prefill* graph - a single-sequence, 13-token ubatch that has
+  nothing batched about it. What differs there is the *state of the shared KV pool* (each slot's
+  cells, and how many of the pool's cells the attention can see) when other sequences hold cells.
+
+Exclusion matrix (all on `tiny-deepseek41`, `-t 1`, 32 tokens, logprob comparison; "differs" = the
+first logprob delta appears at the first step where 2-3 sequences are active):
+
+| knob changed | still differs? | rules out |
+|---|---|---|
+| baseline | yes (6e-7 @ token 1) | - |
+| `-np 3` with the requests one at a time (`seq3`) | no (bit-identical) | the 3-stream KV layout / slot assignment |
+| `--no-repack` (plain MXFP4 `vec_dot` instead of the R4 kernel) | yes (7.2e-7 @ token 2) | the SNB MXFP4 R4 expert kernel |
+| `-fa off -ctk f32 -ctv f32` | yes (1.2e-7 @ token 1) | `FLASH_ATTN_EXT` |
+| `-ctk f32 -ctv f32` (FA on) | yes | the Q8_0 KV cache |
+| `GGML_CPU_DISABLE_MOE_FUSION=1` | yes (7.2e-7 @ token 2) | the fused MoE gate+up+GLU (task 022) |
+| `GGML_CPU_DISABLE_FUSION=1` (all CPU fusions) | yes (7.2e-7 @ token 2) | node fusion in general |
+| `GGML_CPU_DISABLE_SNB_VEC=1` (scalar element-wise ops) | yes (6e-7 @ token 1) | the SNB tiny-op loops (tasks 017/028) |
+| `-kvu` (unified KV pool, one stream) | yes (7.2e-7 @ token 2) | the per-stream (`n_stream = n_seq_max`) cell views |
+| `-t 2` instead of `-t 1` | yes | thread chunking of any op |
+
+What is left is the **attention/KV state machinery for a pool that holds more than one sequence**
+(the mask is exact - `0.0f` / `-INFINITY` in `dsv4_set_kq_mask`, `src/llama-graph.cpp:997` - so the
+open question is what `n_visible` / the cell ranges are for a token whose sequence shares the pool
+with others, and whether a foreign or padding cell can be attended with a *finite* weight; a
+foreign cell with weight `exp(-M)` would produce exactly the 1e-6-scale differences seen here).
+That needs a per-op / per-step dump of `n_visible` and the K/V cell ranges, which is a follow-up, not
+a slow-path fix (and touching attention masks is neither small nor bit-exact).
+
+Consequence for the target: multi-stream serving must be expected to give *slightly different but
+equally valid* continuations than single-stream serving (bit-identical only while the ulp difference
+has not yet flipped an argmax). That is worth fixing before anyone quotes "concurrent == sequential"
+as a quality guarantee - and it is the reason the SDE proof below is stated as "8 tokens, string
+identical", not as "bit-identical for any length".
+
+The SDE runs themselves are the ISA proof for this task's new code: `sde -snb -- llama-server`,
+3 concurrent requests, `-t 1`, 8 tokens, exit code 0 (no instruction SNB lacks) and the same strings
+as the sequential run for all three archs.
 
 ## 7. Proposed kit server defaults (documented, not changed here)
 
@@ -224,9 +256,12 @@ LLAMA_EXTRA_ARGS="-ctk q8_0 -ctv q8_0 -np 3"
 
 ## 8. Follow-ups
 
-1. **FA decode split invariance** (§6): make a row's result independent of the `nr`-dependent chunk
-   split (or hand out rows, not chunks); then plain-GQA archs are bit-identical too. Needs a
-   `test-backend-ops`-style reference at `n_seqs` 1 vs 3 and `nth` 1/2/4.
+1. **Bit-identical multi-sequence steps** (§6, the important one): dump `n_visible` and the K/V cell
+   ranges per step, and check whether a foreign or padding cell can be attended with a finite weight
+   when the pool holds more than one sequence (a weight of `exp(-M)` around a zero-valued cell would
+   give exactly the observed 1e-6 differences). Reproduce with two 32-token runs and the logprob
+   comparison in §6; it is deterministic, so it debugs well. Quality-wise this is the difference
+   between "same greedy output" and "same distribution, different sample".
 2. **Multi-column kernels for the dense types** (tasks 020 Q8_0, 025 Q4_K, 034 Q6_K, 035 IQ4/Q4_0):
    with `n <= 4` implementations the amortizing part goes from 35 % to ~100 % of the weights and
    the 3-stream aggregate for DSV4.1 moves from 1.65× to ≈2.4× (dense 8.31 GB read once instead of

@@ -21,8 +21,11 @@
 #
 # 786432 instead of 393216 for 256K per stream (D2). KV cost: 1.06 KB/token on DSV4.1, 50.3 KB/token
 # on GLM-5.3 -> 0.42 GB / 19.8 GB for 3 x 128K. An idle slot costs nothing: a single request still
-# decodes with n = 1 (verified token-identical, SDE -snb included). Do not add --no-cont-batching:
-# the gain above only exists because the slots are batched into one ubatch.
+# decodes with n = 1 and a 3-slot server with one active slot is bit-identical to a 1-slot server.
+# Note (task 036 section 6): while two or three slots are active in the same step, a step differs
+# from the single-stream arithmetic by a few float ulps, so the greedy output of a fully loaded
+# server is not guaranteed to be token-identical to serving the same requests one at a time.
+# Do not add --no-cont-batching: the gain above only exists because the slots are batched.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
