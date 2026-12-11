@@ -344,6 +344,51 @@ static inline int best_index_mxfp4(float x, float e) {
     return best_index;
 }
 
+void quantize_row_mxfp8_ref(const float * GGML_RESTRICT x, block_mxfp8 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f; // absolute max
+        bool  has_nan = false;
+
+        for (int j = 0; j < qk; j++) {
+            const float v = x[i*qk + j];
+            if (isnan(v)) {
+                has_nan = true;
+            } else if (amax < fabsf(v)) {
+                amax = fabsf(v);
+            }
+        }
+
+        if (has_nan) {
+            // OCP MX v1.1: a block with a NaN element gets the NaN block scale and NaN values
+            y[i].e = 0xFF;
+            memset(y[i].qs, 0x7F, sizeof(y[i].qs));
+            continue;
+        }
+
+        // smallest power-of-two scale that keeps amax / scale <= 448, the largest finite E4M3
+        int e = 0;
+        if (amax > 0.0f) {
+            e = isinf(amax) ? 254 : (int) ceilf(log2f(amax / 448.0f)) + 127;
+            e = MAX(0, MIN(254, e));
+        }
+
+        const float d  = GGML_E8M0_TO_FP32((uint8_t) e);
+        const float id = 1.0f/d;
+
+        y[i].e = (uint8_t) e;
+
+        for (int j = 0; j < qk; ++j) {
+            y[i].qs[j] = ggml_fp32_to_f8_e4m3(x[i*qk + j]*id);
+        }
+    }
+}
+
 void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_MXFP4;
 
@@ -585,6 +630,23 @@ void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_REST
 
             y[i*qk + j + 0   ] = x0*d;
             y[i*qk + j + qk/2] = x1*d;
+        }
+    }
+}
+
+// MXFP8 stores one E8M0 scale followed by 32 OCP E4M3 values. Unlike MXFP4 the E4M3 values are not doubled.
+void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = x[i].e == 0xFF ? NAN : GGML_E8M0_TO_FP32(x[i].e);
+
+        for (int j = 0; j < qk; ++j) {
+            y[i*qk + j] = ggml_f8_e4m3_to_fp32(x[i].qs[j])*d;
         }
     }
 }
@@ -2313,6 +2375,12 @@ size_t quantize_mxfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     GGML_UNUSED(quant_weights);
     quantize_row_mxfp4_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_MXFP4, n_per_row);
+}
+
+size_t quantize_mxfp8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_mxfp8_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_MXFP8, n_per_row);
 }
 
 size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -5491,6 +5559,20 @@ static bool validate_e_e8m0(uint8_t e, size_t i) {
         } \
     }
 
+#define VALIDATE_ROW_DATA_MXFP8_IMPL(type, data, nb) \
+    const type * q = (const type *) (data); \
+    for (size_t i = 0; i < (nb); ++i) { \
+        if (!validate_e_e8m0(q[i].e, i)) { \
+            return false; \
+        } \
+        for (int j = 0; j < QK_MXFP8; ++j) { \
+            if ((q[i].qs[j] & 0x7F) == 0x7F) { \
+                fprintf(stderr, "%s: found NaN E4M3 code at block %zu, element %d\n", __func__, i, j); \
+                return false; \
+            } \
+        } \
+    }
+
 #define VALIDATE_ROW_DATA_DVEC_F16_IMPL(type, data, nb, nr) \
     const type * q = (const type *) (data); \
     for (size_t i = 0; i < (nb); ++i) { \
@@ -5655,6 +5737,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_MXFP4:
             {
                 VALIDATE_ROW_DATA_E_E8M0_IMPL(block_mxfp4, data, nb);
+            } break;
+        case GGML_TYPE_MXFP8:
+            {
+                VALIDATE_ROW_DATA_MXFP8_IMPL(block_mxfp8, data, nb);
             } break;
         case GGML_TYPE_NVFP4:
             {

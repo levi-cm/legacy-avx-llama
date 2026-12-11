@@ -1,0 +1,22 @@
+{
+  "_doc": "Scenario grid for tools/costmodel.py --scenarios (task 021 item 4). Axes: {replicate-dense + routed experts r=1/2/4} x {owner, least-loaded routing} (+ r=1 `rows` = experts row-sharded by node, task 032) x {flat, hier barrier} x {fp16-scale LUT, fp32 repacked scales}, for DSV4.1 'd26' and GLM-5.3 'q4k' at ctx 8K and 128K. The tool marks the fastest configuration that fits the RAM budget as the target ('RECOMMENDED'); nothing in this file is a performance claim - all times come from target.json + sync.json + compute.json, never from dev hardware (D30).",
+  "models": [
+    {"key": "dsv41", "profile": "d26", "why": "D26 = first target checkpoint: MXFP4 routed experts + Q8_0 rest"},
+    {"key": "glm53", "profile": "q4k", "why": "Q4_K + Q6_K head: the second target model's default quant class (D3: floor Q4)"}
+  ],
+  "ctx": [8192, 131072],
+  "replicas": [1, 2, 4],
+  "routing": ["owner", "least-loaded", "rows"],
+  "barrier": ["flat", "hier"],
+  "scales": ["lut", "fp32"],
+  "kv_path": "sparse",
+  "options": {
+    "threads": 32,
+    "src1_pack_reuse": false,
+    "tiny_node_fusion": false,
+    "prior": "uniform",
+    "mc_samples": 100000,
+    "seed": 1
+  },
+  "recommend_rule": "lowest total TG time (1/t/s) among rows whose RAM/node fits the per-node budget; on a tie: fewer replicas (less RAM), then fp32 scales (the repacked target kernel), then the hierarchical barrier - the tool applies it (scenario_table + render_scenarios), the PR/README quotes the result"
+}

@@ -31,6 +31,41 @@ const char * llama_file_version_name(llama_fver version) {
 
 #define LLAMA_FTYPE_PREFIX "(guessed) "
 
+static bool llama_weight_size_ok(size_t stored, size_t needed, size_t align) {
+    // GGUF pads the data of every tensor up to the file alignment
+    return stored >= needed && stored - needed < align;
+}
+
+// See the comment on the declaration for why this exists (task 005, DSV4.1 Engram MXFP8 misread as F8_E4M3).
+bool llama_tensor_weight_fix_mxfp8(ggml_tensor * tensor, size_t size, size_t align) {
+    if (tensor->type != GGML_TYPE_F8_E4M3) {
+        return false;
+    }
+
+    const int64_t ne0 = tensor->ne[0];
+    if (ne0 % 32 != 0) {
+        return false;
+    }
+
+    // one E8M0 scale byte per 32 OCP E4M3 values
+    const size_t size_mxfp8 = (size_t) ggml_nrows(tensor)*ne0/32*(1 + 32);
+    const size_t size_e4m3  = (size_t) ggml_nrows(tensor)*(size_t) ne0;
+    if (size_mxfp8 == size_e4m3 || !llama_weight_size_ok(size, size_mxfp8, align)) {
+        return false;
+    }
+
+    tensor->type = GGML_TYPE_MXFP8;
+    tensor->nb[0] = ggml_type_size(tensor->type);
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        tensor->nb[i] = i == 1 ? ggml_row_size(tensor->type, ne0) : tensor->nb[i - 1]*tensor->ne[i - 1];
+    }
+
+    LLAMA_LOG_WARN("%s: tensor '%s' is labelled %s (%zu bytes) but stores %zu bytes, i.e. 33 bytes per block of 32 values: reading it as %s\n",
+            __func__, ggml_get_name(tensor), ggml_type_name(GGML_TYPE_F8_E4M3), size_e4m3, size, ggml_type_name(tensor->type));
+
+    return true;
+}
+
 const char * llama_ftype_name(llama_ftype ftype) {
     static constexpr size_t guessed_prefix_len = sizeof(LLAMA_FTYPE_PREFIX) - 1;
     const char * name;
@@ -867,6 +902,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+            case GGML_TYPE_MXFP8:   ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break; // 8.25 bpw FP8 class
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -963,6 +999,31 @@ struct ggml_tensor * llama_model_loader::require_tensor_meta(const std::string &
         throw std::runtime_error(format("%s: tensor '%s' not found", __func__, name.c_str()));
     }
     return tensor;
+}
+
+void llama_model_loader::validate_engram_table(const std::string & name) const {
+    const llama_tensor_weight * w = get_weight(name.c_str());
+    if (w == nullptr) {
+        return; // this model does not use a per-layer embedding table
+    }
+
+    const ggml_tensor * t = w->tensor;
+
+    const size_t nbytes = ggml_nbytes(t);
+    if (!llama_weight_size_ok(w->size, nbytes, w->align)) {
+        throw std::runtime_error(format(
+                "%s: tensor '%s' declares %s: %zu bytes for %" PRId64 " rows of %" PRId64 " values, but %zu bytes are stored; "
+                "refusing to load a table that this build cannot decode exactly",
+                __func__, name.c_str(), ggml_type_name(t->type), nbytes, ggml_nrows(t), t->ne[0], w->size));
+    }
+
+    if (ggml_get_type_traits(t->type)->to_float == nullptr) {
+        throw std::runtime_error(format("%s: tensor '%s' has type %s, which cannot be dequantized for the row gather",
+                __func__, name.c_str(), ggml_type_name(t->type)));
+    }
+
+    LLAMA_LOG_INFO("%s: table '%s': %s, %" PRId64 " rows of %" PRId64 " values, %.2f MiB\n",
+            __func__, name.c_str(), ggml_type_name(t->type), ggml_nrows(t), t->ne[0], (double) nbytes/MiB);
 }
 
 const struct ggml_tensor * llama_model_loader::check_tensor_dims(

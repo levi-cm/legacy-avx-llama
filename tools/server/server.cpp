@@ -127,11 +127,36 @@ static server_role_type server_role_detect(const common_params & params, server_
     return has_model ? SERVER_ROLE_INSTANCE : SERVER_ROLE_ROUTER;
 }
 
+// a bind address a client on this machine can reach; a .sock path is a UNIX socket, also local only
+static bool server_hostnames_loopback_only(const std::vector<std::string> & hostnames) {
+    return std::all_of(hostnames.begin(), hostnames.end(), [](const std::string & h) {
+        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
+    });
+}
+
 // adjust the params for the role; returns false on a configuration error
 static bool server_prepare_params(common_params & params, server_role_type role_type) {
     if (role_type != SERVER_ROLE_ROUTER && !params.service_sock.empty()) {
         SRV_ERR("%s", "--service-sock needs router mode, remove the model options (-m, -hf, ...) and spawn models through the service\n");
         return false;
+    }
+
+    // D27: a server other machines can reach must be authenticated. Loopback stays open for dev use.
+    // Download and measure workers never listen, so the check only covers the roles that bind HTTP.
+    const bool serves_network = role_type == SERVER_ROLE_INSTANCE || role_type == SERVER_ROLE_ROUTER;
+    if (serves_network && params.api_keys.empty() && !server_hostnames_loopback_only(params.hostnames)) {
+        if (params.server_no_api_key) {
+            SRV_WRN("%s", "security: serving a non-loopback address without an API key (--no-api-key)\n");
+        } else {
+            std::string hosts;
+            for (const auto & h : params.hostnames) {
+                hosts += (hosts.empty() ? "" : ", ") + h;
+            }
+            SRV_ERR("security: refusing to listen on a non-loopback address (%s) without an API key\n", hosts.c_str());
+            SRV_ERR("%s", "pass --api-key KEY or --api-key-file FILE (or set LLAMA_API_KEY),\n");
+            SRV_ERR("%s", "bind to 127.0.0.1 for local use, or pass --no-api-key to serve the network unauthenticated\n");
+            return false;
+        }
     }
 
     if (role_type != SERVER_ROLE_ROUTER) {
@@ -279,9 +304,7 @@ static bool server_setup_features(
 
     // tools can run shell commands: do not expose them to the network without auth
     const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty() || params.ui_mcp_proxy;
-    const bool loopback_only = std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
-        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
-    });
+    const bool loopback_only = server_hostnames_loopback_only(params.hostnames);
     if (tools_enabled && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
         SRV_ERR("%s", "security: server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key\n");
         SRV_ERR("%s", "set --api-key, bind to 127.0.0.1, or pass --allow-unauthenticated-tools on a trusted network\n");

@@ -5,6 +5,7 @@
 #include "traits.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
+#include "arch/x86/snb-q8_0.h"
 
 #include <cctype>
 #include <string>
@@ -67,6 +68,13 @@ std::vector<ggml_backend_buffer_type_t> & ggml_backend_cpu_get_extra_buffer_type
         }
 #endif
 
+        // SNB (AVX1-only) Q8_0 repack + GEMV path; returns null when disabled or not applicable
+#if defined(__AVX__) && !defined(__AVX2__)
+        if (ggml_backend_cpu_snb_q8_0_buffer_type()) {
+            bufts.push_back(ggml_backend_cpu_snb_q8_0_buffer_type());
+        }
+#endif
+
         return bufts;
     }();
 
@@ -74,11 +82,10 @@ std::vector<ggml_backend_buffer_type_t> & ggml_backend_cpu_get_extra_buffer_type
 }
 
 static ggml_backend_buffer_type_t * ggml_backend_cpu_device_get_extra_buffers_type(ggml_backend_dev_t device) {
-    static std::vector<ggml_backend_buffer_type_t> extra_bufts = [] {
-        std::vector<ggml_backend_buffer_type_t> bufts = ggml_backend_cpu_get_extra_buffer_types();
-        bufts.push_back(nullptr);
-        return bufts;
-    }();
+    // rebuilt on each call: ggml_numa_init(GGML_NUMA_STRATEGY_REPLICATE) adds CPU_NUMA_REPL at runtime
+    static std::vector<ggml_backend_buffer_type_t> extra_bufts;
+    extra_bufts = ggml_backend_cpu_get_extra_buffer_types();
+    extra_bufts.push_back(nullptr);
 
     return extra_bufts.data();
 
@@ -436,6 +443,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         if (op->src[i] && op->src[i]->buffer &&
             ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
             auto * buf_extra = (ggml::cpu::extra_buffer_type *) op->src[i]->buffer->buft->context;
+            if (op->src[i]->buffer->buft == ggml_backend_cpu_numa_repl_buffer_type() ||
+                op->src[i]->buffer->buft == ggml_backend_cpu_numa_shard_buffer_type()) {
+                // NUMA replicas / node-sharded experts (task 032): apply the placement policy; a plain layout
+                // (no repack traits in extra) then gets the normal checks, a repacked one runs its traits' kernel
+                if (!buf_extra->supports_op(dev, op)) {
+                    return false;
+                }
+                if (op->src[i]->extra != nullptr) {
+                    return true;
+                }
+                continue;
+            }
             return buf_extra->supports_op(dev, op);
         }
     }

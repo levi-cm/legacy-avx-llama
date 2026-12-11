@@ -63,6 +63,12 @@ set_target_properties(llama PROPERTIES
 set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
+# NUMA placement planner (task 010): pure logic, no ggml/llama dependency, so tools and tests can
+# link it directly without going through the (possibly shared) llama library.
+add_library(llama-numa-plan-core STATIC llama-numa-plan.cpp)
+target_include_directories(llama-numa-plan-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features   (llama-numa-plan-core PRIVATE cxx_std_17)
+
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
 target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})

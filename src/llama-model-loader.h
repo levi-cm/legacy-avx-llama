@@ -27,11 +27,20 @@ enum llama_fver {
 
 const char * llama_file_version_name(llama_fver version);
 
+// A GGUF tensor can be labelled with a type that does not describe the bytes stored for it. Today this is
+// the DSV4.1-Flash Engram table that Unsloth ships as F8_E4M3 while storing MXFP8 blocks (one E8M0 scale
+// plus 32 E4M3 values per 32-element block), which reads as slowly shifted garbage instead of an error.
+// The stored size is the only signal: ne[0]/32*33 bytes per row instead of ne[0]. Returns true if the
+// tensor was re-labelled as MXFP8.
+bool llama_tensor_weight_fix_mxfp8(ggml_tensor * tensor, size_t size, size_t align);
+
 struct llama_model_loader {
     // Holds information on a model weight
     struct llama_tensor_weight {
         uint16_t  idx; // source file index
         size_t   offs; // tensor data offset in the original file
+        size_t   size; // bytes stored for this tensor, up to the next tensor in the file or the end of it
+        size_t  align; // data alignment of the source file
 
         ggml_tensor * tensor;
 
@@ -45,6 +54,22 @@ struct llama_model_loader {
             if (offs + ggml_nbytes(tensor) < offs || offs + ggml_nbytes(tensor) > file->size()) {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
             }
+
+            align = gguf_get_alignment(gguf_ctx);
+
+            // the data of the next tensor in this file ends this tensor's data, the last tensor ends at EOF
+            const size_t data_offset = gguf_get_data_offset(gguf_ctx);
+            const int64_t n_tensors  = gguf_get_n_tensors(gguf_ctx);
+            size_t end = file->size();
+            for (int64_t i = 0; i < n_tensors; ++i) {
+                const size_t offs_i = data_offset + gguf_get_tensor_offset(gguf_ctx, i);
+                if (offs_i > offs && offs_i < end) {
+                    end = offs_i;
+                }
+            }
+            size = end - offs;
+
+            llama_tensor_weight_fix_mxfp8(tensor, size, align);
         }
     };
 
@@ -229,6 +254,11 @@ struct llama_model_loader {
     struct ggml_tensor * get_tensor_meta(const char * name) const;
 
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
+
+    // Checks that a per-layer embedding (Engram) table is stored in a layout this build decodes exactly:
+    // the stored size must match the declared type (GGUF padding tolerated) and the type must be
+    // dequantizable for the row gather. Throws otherwise; a silently misread table costs the whole run.
+    void validate_engram_table(const std::string & name) const;
 
     const struct ggml_tensor * check_tensor_dims(
             const std::string & name,
