@@ -194,6 +194,95 @@ static bool run_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t m,
     return ok;
 }
 
+// Task 036 (D1: 1-3 parallel streams): the R4 kernel decodes the weights once and dots them with up to 4
+// packed activation columns (kernel-mxfp4-tg.md §3). A column of a batched MUL_MAT / MUL_MAT_ID must
+// therefore be *bit-identical* to the same column computed on its own - that is what makes
+// `llama-server -np 2..3` free of loss on the kernel side (the server puts one token of every slot in
+// one ubatch). Compares the columns of an m = 4 batch against four m = 1 runs, bitwise.
+static bool run_columns_case(test_ctx & tc, bool is_id, int64_t k, int64_t n, int64_t n_exp) {
+    char name[256];
+    if (is_id) {
+        snprintf(name, sizeof(name), "MUL_MAT_ID k=%lld n=%lld n_exp=%lld n_used=1: 4 columns == 1 column bitwise",
+                 (long long) k, (long long) n, (long long) n_exp);
+    } else {
+        snprintf(name, sizeof(name), "MUL_MAT    k=%lld n=%lld: 4 columns == 1 column bitwise",
+                 (long long) k, (long long) n);
+    }
+
+    ggml_init_params ip = { 32 * ggml_tensor_overhead() + 8 * ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx   = ggml_init(ip);
+
+    const int64_t m = 4;
+    ggml_tensor * w   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_MXFP4, k, n, is_id ? n_exp : 1);
+    ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, m);       // one column per stream
+    ggml_tensor * ids = is_id ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, m) : nullptr;
+    ggml_tensor * op_m = is_id ? ggml_mul_mat_id(ctx, w, x, ids) : ggml_mul_mat(ctx, w, x);
+
+    ggml_tensor * op_1[4];
+    for (int64_t c = 0; c < m; ++c) {
+        ggml_tensor * xc = ggml_view_2d(ctx, x, k, 1, x->nb[1], c * x->nb[2]);
+        if (is_id) {
+            ggml_tensor * ic = ggml_view_2d(ctx, ids, 1, 1, ids->nb[1], c * ids->nb[1]);
+            op_1[c] = ggml_mul_mat_id(ctx, w, xc, ic);
+        } else {
+            op_1[c] = ggml_mul_mat(ctx, w, xc);
+        }
+    }
+
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, tc.repack_buft);
+    ggml_backend_buffer_t buf   = ggml_backend_alloc_ctx_tensors(ctx, tc.backend);
+
+    bool ok = true;
+    int  n_bad = 0;
+    if (!ggml_backend_dev_supports_op(tc.dev, op_m) || w->extra == nullptr) {
+        printf("  %-72s FAIL (not repacked)\n", name);
+        ok = false;
+    }
+
+    if (ok) {
+        const std::vector<uint8_t> wq = random_mxfp4(k, n * (is_id ? n_exp : 1));
+        ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
+
+        const std::vector<float> xv = random_f32((size_t) k * m);
+        ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+        if (is_id) {
+            const std::vector<int32_t> iv(m, 0);   // every column on expert 0 -> one kernel call, 4 columns
+            ggml_backend_tensor_set(ids, iv.data(), 0, iv.size() * sizeof(int32_t));
+        }
+
+        auto compute = [&](ggml_tensor * op) {
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, op);
+            const ggml_status st = ggml_backend_graph_compute(tc.backend, gf);
+            GGML_ASSERT(st == GGML_STATUS_SUCCESS);
+            std::vector<float> out(ggml_nelements(op));
+            ggml_backend_tensor_get(op, out.data(), 0, out.size() * sizeof(float));
+            return out;
+        };
+
+        // both dst layouts are [n, 1, m] (MUL_MAT_ID: [n, n_ids = 1, m]), so column c starts at c*n
+        const std::vector<float> o_m = compute(op_m);
+        for (int64_t c = 0; c < m; ++c) {
+            const std::vector<float> o_1 = compute(op_1[c]);
+            for (int64_t i = 0; i < n; ++i) {
+                if (memcmp(&o_1[i], &o_m[c * n + i], sizeof(float)) != 0) {
+                    n_bad++;
+                    break;
+                }
+            }
+        }
+        ok = n_bad == 0;
+        printf("  %-72s %s\n", name, ok ? "OK" : ("FAIL (" + std::to_string(n_bad) + " of 4 columns differ)").c_str());
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx);
+    ggml_free(ctx_w);
+    return ok;
+}
+
 // shapes the repack must refuse (row count not a multiple of 4): the loader then keeps them in the plain buffer
 static bool check_unsupported(test_ctx & tc, int64_t k, int64_t n) {
     ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
@@ -258,6 +347,17 @@ int main(int argc, char ** argv) {
         tally(run_case(tc, true, 96, 20, t, 1, 6, 3, 3));
     }
     tally(run_case(tc, true, 512, 128, 33, 1, 16, 4, 1));
+
+    // task 036: bitwise column invariance of the shared-weight kernel (what makes -np 2..3 lossless)
+    for (int64_t k : ks) {
+        for (int64_t n : ns) {
+            tally(run_columns_case(tc, false, k, n, 0));
+        }
+    }
+    tally(run_columns_case(tc, false, 1024, 1028, 0));
+    tally(run_columns_case(tc, true, 256, 64, 8));
+    tally(run_columns_case(tc, true, 96, 20, 6));
+    tally(run_columns_case(tc, true, 512, 128, 16));
 
     tally(check_unsupported(tc, 256, 6));
     tally(check_unsupported(tc, 64, 2));
