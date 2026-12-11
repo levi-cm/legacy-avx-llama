@@ -142,7 +142,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |
 | 043 | q8_0-pp-gemm | M3 | (032, 034) | open |
 | 045 | iq4-q4_0-pp-gemm | M3 | (035) | merged #39 |
-| 046 | fa-prefill-residual | invest. | (039) | PR #51 (review) |
+| 046 | fa-prefill-residual | invest. | (039) | merged #51 (path ON) |
 | 048 | indexer-prefill-gemm | M3 | (016, 039) | merged #50 |
 | 049 | prefix-cache | B | (039) | merged #38 |
 | 050 | dsv41-drift | M1 check | — Opus | merged #43 |
