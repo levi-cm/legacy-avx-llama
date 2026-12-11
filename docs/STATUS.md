@@ -13,6 +13,17 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **Hotfix `3da0ce3`** (orchestrator, found by lane 035): SNB MXFP4 R4 MUL_MAT_ID (#8) and fused gate/up (#17) sized the
+  per-expert row map `n_tokens` — ggml allows duplicate expert ids per token row → **buffer overflow**; now `n_ids × n_tokens`
+  (like ggml-cpu.c). MXFP4 added to test-backend-ops' duplicate-id cases: unfixed 0/4 (ERR 0.12–0.14), fixed 4/4 under SDE. Gate PASS.
+- 2026-12-11 · **026 merged (#28)**: FA decode on q8_0 K/V with heads-as-columns (`fa-q8_0-hc.h`): fp16 block scales via #6 converter,
+  one K row × H quantized Q rows, fused V mad (no F32 scratch), n_q 1..4; dispatch only q8_0 K+V, rk2 ≥ 2. KLD 0 / PPL identical vs
+  main; 112/112 SDE FA cases; uiCA 5.0–6.0 MAC/cycle. Gap: head block follows thread count (32 threads → h = 2, rows read 32×) →
+  KV-range split follow-up.
+- 2026-12-11 · **035 merged (#33)**: Q4_0 / IQ4_NL / IQ4_XS R4 repack + AVX1 GEMV, byte-neutral (fp16 scales widened in registers,
+  bit-identical to GGML_CPU_FP16_TO_FP32); uiCA n=1 6.67 / 4.57 / 4.15 weights/cycle (1.7–2.8× margin); IQ4 is p15-bound (signed codebook
+  → psignb). 312/312 unit cases incl. duplicate ids; tbo `--repack` groups for the three formats. Follow-up (protocol 6b): PP GEMM for these
+  formats (n > 4 currently chunked GEMV). Orchestrator merged main (list conflicts) + full gate PASS.
 - 2026-12-11 · **036 merged (#30)**: 1–3 streams — decode graphs for 1 vs 3 slots node-for-node identical, every node keeps its
   path, only columns scale; no kernel fix needed (4-columns == 1-column bitwise test added). Cost model `--streams`: aggregate
   1.65× (DSV4.1 d26) / 1.38× (GLM q4k) at 3 streams (extra streams bring their own experts). Concurrent vs sequential differ by
@@ -206,7 +217,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 023 backend-ops-repack-mode | pi | #24 | **merged** |
 | 024 numa-planner-v2 | pi | #22 | **merged** |
 | 025 q4_K-tg-kernel | – | – | starting |
-| 026 fa-q8_0-decode | – | – | starting |
+| 026 fa-q8_0-decode | pi | #28 | **merged** |
 | 027 scan-object-attribution | – | – | starting |
 | 028 tiny-ops-round2 | pi | #20 | **merged** |
 | 029 kit-e2e-qemu | – | – | starting |
@@ -215,12 +226,13 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 032 expert-row-shard (Opus) | claude | #29 | **merged** |
 | 033 autotune-apply | – | – | starting |
 | 034 q6_K-tg-kernel | – | – | starting |
-| 035 iq4-q4_0-tg-kernels | – | – | starting |
+| 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
 | 036 multi-stream-serving | pi | #30 | **merged** |
 | 037 glm-dsa-long-context | – | – | starting |
 | 038 op-profile-for-kit | – | – | starting |
 | 039 long-prefill (Opus) | – | – | starting |
 | 040 numa-aware-repack (Opus) | – | – | starting |
+| 041 fa-decode-kv-split | – | – | starting |
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
 
