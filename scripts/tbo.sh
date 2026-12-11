@@ -115,6 +115,7 @@ fi
 TYPES='f32|bf16|f16|q8_0|q4_0|mxfp4|iq4_nl|q4_K|q6_K|f8_e4m3'
 
 SUBSET=(
+    "dsv4_hc_mix;DSV4_HC_MIX;.*"
     # MUL_MAT: canonical 16x{1,4}x256 block from the all-types loop => 10 types x {n=1,n=4}
     "mul_mat;MUL_MAT;^type_a=($TYPES),type_b=f32,m=16,n=(1|4),k=256,bs=\[1,1\],nr=\[1,1\],per=\[0,1,2,3\],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0,scale_gran=0,scale_view=0\$"
     # MUL_MAT_ID (MoE): canonical 8-expert block (q4_K n=1/n=32, mxfp4 n=32, f8_e4m3 n=4, bf16

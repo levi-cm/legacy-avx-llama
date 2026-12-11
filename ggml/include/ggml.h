@@ -437,6 +437,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_DSV4_HC_MIX,
+
         GGML_OP_COUNT,
     };
 
@@ -2547,6 +2549,20 @@ extern "C" {
             struct ggml_tensor  * scale,
             struct ggml_tensor  * base,
             float                 eps,
+            int32_t               n_iter);
+
+    // F32 mHC mixes: x [n_embd, 4, n_tokens], fn [4*n_embd, 24],
+    // scale [3], base [24]. Output [24, n_tokens] packs pre [0:4],
+    // post [4:8], and Sinkhorn comb [8:24] (dst-major within each src).
+    // Each result is exposed by a strided view; no extra computed nodes.
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * fn,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * base,
+            float                 rms_eps,
+            float                 hc_eps,
             int32_t               n_iter);
 
     // hc_pre: x [n_embd, hc, n_tokens], weights [hc, n_tokens] -> [n_embd, n_tokens]
