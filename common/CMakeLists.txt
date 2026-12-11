@@ -189,6 +189,10 @@ endif()
 
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
 
+# Machine profile reader + tuning policy (task 033): task 033's `--tune-profile` application lives in
+# common.cpp, the policy itself is a dependency-free static library (also unit-tested directly).
+target_link_libraries(${TARGET} PUBLIC llama-tune-profile-core)
+
 if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
     target_link_libraries(${TARGET} PRIVATE -lbsd)

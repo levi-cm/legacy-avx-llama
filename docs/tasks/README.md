@@ -117,7 +117,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 022 | fused-moe-gate-up | B/M2 | (008) — Opus lane | merged #17 |
 | 023 | backend-ops-repack-mode | B | (008) | merged #24 |
 | 024 | numa-planner-v2 | B | (010, 021) | merged #22 |
-| 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | open |
+| 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | merged #25 |
 | 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | merged #28 |
 | 027 | scan-object-attribution | B | (001) | open |
 | 028 | tiny-ops-round2 | B | (017) | merged #20 |
@@ -125,7 +125,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 030 | mxfp4-pp-gemm | M3 | (008) | merged #21 |
 | 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | merged #27 |
 | 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | merged #29 |
-| 033 | autotune-apply | M1 | (006, 015, 009) | open |
+| 033 | autotune-apply | M1 | (006, 015, 009) | merged #26 |
 | 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
 | 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | merged #33 |
 | 036 | multi-stream-serving | B | (008, 013) | merged #30 |
@@ -140,6 +140,11 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 046 | fa-prefill-residual | invest. | (039) | open |
 | 048 | indexer-prefill-gemm | M3 | (016, 039) | open |
 | 049 | prefix-cache | B | (039) | open |
+| 050 | dsv41-drift | M1 check | — Opus | open |
+| 051 | expert-prefetch | M2 | (029) — Opus | open |
+| 055 | kv-placement | M2 | (018, 029, 041) — Opus | open |
+| 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | open |
+| 058 | upstream-scan | B | — Opus | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.

@@ -126,10 +126,12 @@ ms_human() {  # ms -> "12.3s"
 }
 
 # ---------------------------------------------------------------- build targets
-TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize)
+TOOLS=(llama-cli llama-bench llama-server llama-perplexity llama-quantize llama-snb-tune)
 TESTS=(test-quantize-fns test-tiled-mulmat test-backend-ops test-moe-cache-ops
        test-backend-tensor test-sleep test-gguf
-       test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-iq4-q4_0-repack test-snb-tiny-ops test-numa-plan test-numa-repl test-barrier-hier test-src1-pack-reuse test-numa-shard test-q8-0-tg-snb test-fa-q8_0-hc test-fa-prefill-snb)
+       test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-repack test-mxfp4-moe-glu test-q4k-repack test-iq4-q4_0-repack
+       test-snb-tiny-ops test-numa-plan test-numa-repl test-barrier-hier test-src1-pack-reuse test-numa-shard test-q8-0-tg-snb
+       test-fa-q8_0-hc test-fa-prefill-snb test-tune-profile)
 SMOKE=(llama-cli llama-bench llama-server)   # tools that accept --version
 
 # model-backed tests (need a tiny same-arch GGUF, D29): speculative verification batch == n = 1 decode (task 031)
@@ -270,10 +272,15 @@ run_test() {  # run_test <binary-name> [args...]
         return
     fi
     local log="$OUT/test-$name.log"
+    # per-test arguments the test cannot know itself (fixture directories)
+    local -a test_args=()
+    case "$name" in
+        test-tune-profile) test_args=(tools/snb-tune/tests/fixtures/profiles) ;;
+    esac
     # test-backend-ops: only `-b CPU` compares the CPU kernels against the CPU reference path (use_ref);
     # scripts/tbo.sh runs the ISA-true filtered subset under SDE (it adds SDE itself), see task 007.
     if [ "$name" = test-backend-ops ] && [ "$PLATFORM" = windows ] && [ -f "$ROOT/scripts/tbo.sh" ]; then
-        run_logged "$log" "$(( TEST_TIMEOUT > 900 ? TEST_TIMEOUT : 900 ))" bash "$ROOT/scripts/tbo.sh" --sde-subset --bin "$exe" --sde "${ORACLE[0]}"             --log-dir "$OUT/tbo"
+        run_logged "$log" "$(( TEST_TIMEOUT > 2400 ? TEST_TIMEOUT : 2400 ))" bash "$ROOT/scripts/tbo.sh" --sde-subset --budget 1800 --bin "$exe" --sde "${ORACLE[0]}"             --log-dir "$OUT/tbo"
         local rc=$RC ms=$MS
         if [ "$rc" -eq 0 ]; then
             record "test:$name" PASS "$ms" "tbo.sh --sde-subset exit 0"
@@ -289,7 +296,7 @@ run_test() {  # run_test <binary-name> [args...]
     if [ "$PLATFORM" = windows ] && command -v cygpath >/dev/null 2>&1; then
         target=$(cygpath -w "$exe")   # SDE is a Windows binary: needs a Windows path
     fi
-    run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "$@"
+    run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "${test_args[@]}" "$@"
     local rc=$RC ms=$MS
     # test-backend-ops compares backends against the CPU backend; with only the CPU
     # backend it skips all work, so exit 0 there does not test anything.

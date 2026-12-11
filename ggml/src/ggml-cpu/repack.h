@@ -282,6 +282,42 @@ void ggml_gemv_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, s
 void ggml_gemm_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
 #endif
 
+// Q4_K "R4 SNB" layout for Sandy Bridge (AVX1 float + 128-bit integer), see docs/research/kernel-q4_K-tg.md.
+// Weights, per group of 4 rows, per 256-block (576 bytes = 144 bytes per row and block, 4.5 bpw: byte-neutral with
+// the plain block_q4_K, protocol item 6a). nrows/4 groups, each group nb = n / QK_K blocks of 576 bytes:
+//   qs[512] : byte 16*i + 4*r + c = row r, plain qs[32*(i/8) + 4*(i%8) + c] (i = 0..31, c = 0..3);
+//             low nibble of load i -> sub-block 2*(i/8), k = 64*(i/8) + 4*(i%8) + c,
+//             high nibble            -> sub-block 2*(i/8)+1, k = the same + 32
+//   sm[48]  : the 12 packed 6-bit scale/min bytes of the four rows (block_q4_K scales[12]), transposed into three
+//             16-byte groups so that all four rows' fields come out of one 16-byte load each:
+//               +512 A[4*r + j] = row r scales[j]     (j = 0..3)
+//               +528 B[4*r + j] = row r scales[4 + j] (j = 0..3)
+//               +544 C[4*r + j] = row r scales[8 + j] (j = 0..3)
+//             Same 6-bit packing as block_q4_K, same 12 bytes per row: with j = sub-block & 3,
+//               sub-block j     : scale = A[4r+j] & 63,          min = B[4r+j] & 63
+//               sub-block 4 + j : scale = (A[4r+j] >> 6) << 4 | (C[4r+j] & 0x0f),
+//                                 min   = (B[4r+j] >> 6) << 4 | (C[4r+j] >> 4)
+//   dm[16]  : +560 fp16 d[4] (super-block scale), fp16 dmin[4] (super-block min), one per row, raw bits, i.e.
+//             exactly the 2+2 bytes of each row's block_q4_K; converted per block in registers with
+//             ggml_snb_f16_to_f32_x8() (simd-fp16-snb.h) - no fp16 LUT and no bytes added.
+//   (all 16-byte aligned inside the block: qs at +0, sm at +512, dm at +560, 4 lines + 64 bytes per block.)
+// The kernel unpacks the 6-bit scales/mins per block with SSSE3 pshufb/shift/and into the int16 pmaddwd operands
+// (arch/x86/repack.cpp); nothing is de-packaged at load beyond the row transpose.
+// Activations, per src1 column (ggml_q4_K_r4_snb_act_stride(n) bytes, 64-byte aligned), block b at +b*1104:
+//   +0    yq[64][16] int8 : quad 2*i   = q8_K quants k = 64*(i/8) + 4*(i%8) + 0..3, repeated 4x (one copy per row)
+//                           quad 2*i+1 = q8_K quants k = the same + 32, repeated 4x
+//   +1024 dy        float : the q8_K block scale d
+//   +1040 bs[4][16] int16 : [bs(2p), bs(2p+1)] repeated 4x, bs(sb) = sum of the 32 q8_K quants of sub-block sb
+// s[c] points at the output of the first row of the first group for column c.
+#define GGML_Q4_K_R4_SNB_GROUP      576
+#define GGML_Q4_K_R4_SNB_ACT_BLOCK 1104
+size_t ggml_q4_K_r4_snb_act_stride(int64_t n);
+void ggml_q4_K_r4_snb_quantize_act(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t b0, int64_t b1);
+void ggml_gemv_q4_K_r4_snb_generic(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+#if defined(__AVX__) && !defined(__AVX2__)
+void ggml_gemv_q4_K_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s);
+#endif
+
 // Q4_0 / IQ4_NL / IQ4_XS "R4 SNB" layouts for Sandy Bridge (task 035): the same 4-row interleave and
 // kernel structure as MXFP4 above, with the format's own codebook and scale handling.
 // Design and cost model: docs/research/kernel-iq4-q4_0-tg.md.
