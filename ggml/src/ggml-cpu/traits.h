@@ -34,6 +34,12 @@ class tensor_traits {
         (void) params; (void) gate; (void) up; (void) glu;
         return false;
     }
+
+    // task 032: true if every MUL_MAT_ID path of these traits (incl. compute_forward_mmid_glu) splits rows with
+    // ggml_cpu_mmid_work_init and reads experts via ggml_cpu_mmid_expert_data, and the repacked layout keeps rows
+    // [r0, r1) at bytes [r0 * nb01, r1 * nb01) of each expert for r0, r1 multiples of GGML_NUMA_SHARD_ROW_ALIGN.
+    // Only then may a CPU_NUMA_SHARD buffer hold such weights in the repacked layout (else they stay x1 in CPU_REPACK).
+    virtual bool numa_shard_ok() const { return false; }
 };
 
 class extra_buffer_type {

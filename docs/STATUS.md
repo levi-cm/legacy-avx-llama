@@ -13,6 +13,32 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **031 merged (#27)** (Opus lane): speculative decoding made **lossless** on CPU/SNB. Root cause: verify batches
+  (n ≥ 2) took llamafile tinyBLAS / tiled K-quant GEMM with a different reduction order than n = 1 decode (logits differed up to
+  2.9e-6; DSpark/self-draft greedy diverged at token 16). Fix: `GGML_CPU_BATCH_INVARIANT_N = 16` — matmuls with ≤ 16 tokens stay
+  on the per-column path; drafts capped at 15. DSpark, MTP, n-gram (+ self-draft 43–90 % accepted) token-identical to non-spec
+  (256 tokens, native + SDE). `test-spec-batch-invariance` (n = 2–16 bit-identical, n = 17 differs → confirms boundary) in gate;
+  orchestrator re-checked on an all-MXFP4 dense model with repack active (n = 2–16 identical). Modelled gain (independent
+  expert choice, worst case): DSV4.1+DSpark 1.19–1.25× @0.7 / 1.47–1.58× @0.85 acceptance; GLM+MTP 1.12–1.32×; 1.66× at the
+  published 98.3 % MTP acceptance. Proposed defaults (not applied): DSV4.1 `--spec-draft-n-max 3 --spec-draft-p-min 0.5`, GLM
+  n_max 2 (4 after Q4_K/Q6_K kernels + measured acceptance ≥ 0.9), n-gram off, streams × (1+n_max) ≤ 16. Full gate on #27 + main PASS.
+- 2026-12-11 · **018 merged (#23)**: packed-src1 reuse — a matmul packs its activation into one of 4 dedicated slots
+  (in front of wdata) with a key (src1 ptr/type/vec_dot_type/ne/nb); later matmuls with the identical src1 skip the
+  re-quantization **and** the publishing barrier; keys dropped when a node writes into the src1 range; never with use_ref or
+  `GGML_SRC1_PACK_REUSE=0`. Per batch-1 token: packs 63 → 40 (DSV4.1 q8_0), 52 → 34 (GLM q4_K); pack barriers −28…−41 %.
+  Lane's oracle found + fixed two real bugs (tiled MUL_MAT_ID read the pack from wdata; slot after the work buffer got
+  wiped by CONV_2D's memset). Logits byte-identical on 6 tiny models; full gate on #23 + main PASS; test-src1-pack-reuse
+  under SDE PASS (digest 8fe309de04a6688b), now in gate.sh.
+- 2026-12-11 · **030 merged (#21)**: MXFP4 PP GEMM on the R4 layout (decode once, 8 columns per pass, 2 columns per ymm
+  accumulator); > 4 columns → GEMM, else #8's GEMV. Honest size: +10 % on the expert GEMM, +4.9 % modelled DSV4.1 PP (MXFP4
+  decode is already cheap; the §5.2 ceiling needs per-256 activation scales + int16 weight scales, +5.9 % bytes → follow-up).
+  **Gate caught an interaction:** with #21 the fused gate/up (#17) and unfused MUL_MAT_ID diverged for > 4 tokens/expert
+  (different reduction order, ulp up to 18 019, nmse ~3e-15) → orchestrator made the fused path use the same GEMM/GEMV column
+  chunking: bit-identical again, fused PP gets the GEMM. Full gate on #21 + main + fix PASS.
+- 2026-12-11 · **023 merged (#24)**: `test-backend-ops --repack` (or `GGML_TEST_REPACK=1`): src0 weights in the CPU extra
+  (repack) buffer types like the model loader, reference graph on plain buffers + use_ref; fails if a type with a repack path
+  got no repacked case. MXFP4: MUL_MAT 92/92 (53 repacked), MUL_MAT_ID 99/99 (98 repacked) under SDE; a planted sign flip
+  passes the old mode and fails `--repack` (39/92). Wired into `tbo.sh --sde-subset` (repack groups) by the orchestrator.
 - 2026-12-11 · **024 merged (#22)**: NUMA planner v2 — expert replicas r (holders `{(e+shift+j) mod N}`: byte/traffic
   balance by construction, replica pairs on 1-hop QPI edges), r chosen largest-layer-first under the budget with per-layer
   degrade, `--expert-replicas 1` = v1 exactly; plan schema 2 (holders/owner/per-layer E[max]). E[max] matches costmodel v2 to
@@ -156,25 +182,28 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 015 numa-exec (Opus) | claude | #18 | **merged** |
 | 016 indexer-fused | pi | #16 | **merged** |
 | 017 avx1-tiny-ops | pi | #13 | **merged** |
-| 018 src1-pack-reuse | – | – | starting |
+| 018 src1-pack-reuse | pi | #23 | **merged** |
 | 019 avx1-src1-quantizers | pi | #15 | **merged** |
 | 020 q8_0-tg-kernel | – | – | starting |
 | 021 costmodel-v2 | pi | #10 | **merged** |
 | 022 fused-moe-gate-up (Opus) | claude | #17 | **merged** |
-| 023 backend-ops-repack-mode | – | – | starting |
+| 023 backend-ops-repack-mode | pi | #24 | **merged** |
 | 024 numa-planner-v2 | pi | #22 | **merged** |
 | 025 q4_K-tg-kernel | – | – | starting |
 | 026 fa-q8_0-decode | – | – | starting |
 | 027 scan-object-attribution | – | – | starting |
 | 028 tiny-ops-round2 | pi | #20 | **merged** |
 | 029 kit-e2e-qemu | – | – | starting |
-| 030 mxfp4-pp-gemm | – | – | starting |
-| 031 spec-decoding-snb (Opus) | – | – | starting |
+| 030 mxfp4-pp-gemm | pi | #21 | **merged** |
+| 031 spec-decoding-snb (Opus) | claude | #27 | **merged** |
 | 032 expert-row-shard (Opus) | – | – | starting |
 | 033 autotune-apply | – | – | starting |
 | 034 q6_K-tg-kernel | – | – | starting |
 | 035 iq4-q4_0-tg-kernels | – | – | starting |
 | 036 multi-stream-serving | – | – | starting |
+| 037 glm-dsa-long-context | – | – | starting |
+| 038 op-profile-for-kit | – | – | starting |
+| 039 long-prefill (Opus) | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
@@ -190,6 +219,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- #25 (Q4_K repack, 025): changes required — 4.75 bpw (+5.6 % bytes, ≈ −5 % GLM TG on a memory-bound target) → byte-neutral
+  rework (fp16 d/dmin via SNB converter, packed 6-bit scales unpacked in-loop) by lane 025b. Protocol item 6a (bytes rule).
 - Planner: add `expert-rows` placement (node i holds rows R_i of every expert, ×1 RAM) for task 032's executor; call the
   planner at model load (#18 follow-up).
 - NUMA (#18): call the 010 planner at load instead of env policy; explicit placement of single-copy weights + KV; replicas of
