@@ -14706,6 +14706,162 @@ static inline const float * ggml_indexer_tile_row(const char * k_row, float * ds
     return ggml_indexer_row_to_f32(k_row, dst, n, type);
 }
 
+// Decode-only full tiles. Six rows x two heads use all 16 YMM registers
+// (12 accumulators, 2 queries, 1 K vector, 1 product). Aligned scratch/query
+// avoids GCC's Sandy Bridge split unaligned loads; the 4-row path handles tails.
+// Each accumulator still receives exactly the old sequence of 8-lane products.
+#define GGML_INDEXER_TG_ROWS 6
+
+template <int N>
+static inline void ggml_indexer_dots6(
+        const float * k, const float * q0, const float * q1,
+        const float w0, const float w1, __m128 & score, __m128 & score45) {
+    __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+    __m256 a4 = _mm256_setzero_ps(), b4 = _mm256_setzero_ps();
+    __m256 a5 = _mm256_setzero_ps(), b5 = _mm256_setzero_ps();
+
+    for (int j = 0; j < N; j += 8) {
+        const __m256 qv0 = _mm256_load_ps(q0 + j);
+        const __m256 qv1 = _mm256_load_ps(q1 + j);
+        const __m256 kv0 = _mm256_load_ps(k + 0*N + j);
+        a0 = _mm256_add_ps(_mm256_mul_ps(qv0, kv0), a0);
+        b0 = _mm256_add_ps(_mm256_mul_ps(qv1, kv0), b0);
+        const __m256 kv1 = _mm256_load_ps(k + 1*N + j);
+        a1 = _mm256_add_ps(_mm256_mul_ps(qv0, kv1), a1);
+        b1 = _mm256_add_ps(_mm256_mul_ps(qv1, kv1), b1);
+        const __m256 kv2 = _mm256_load_ps(k + 2*N + j);
+        a2 = _mm256_add_ps(_mm256_mul_ps(qv0, kv2), a2);
+        b2 = _mm256_add_ps(_mm256_mul_ps(qv1, kv2), b2);
+        const __m256 kv3 = _mm256_load_ps(k + 3*N + j);
+        a3 = _mm256_add_ps(_mm256_mul_ps(qv0, kv3), a3);
+        b3 = _mm256_add_ps(_mm256_mul_ps(qv1, kv3), b3);
+        const __m256 kv4 = _mm256_load_ps(k + 4*N + j);
+        a4 = _mm256_add_ps(_mm256_mul_ps(qv0, kv4), a4);
+        b4 = _mm256_add_ps(_mm256_mul_ps(qv1, kv4), b4);
+        const __m256 kv5 = _mm256_load_ps(k + 5*N + j);
+        a5 = _mm256_add_ps(_mm256_mul_ps(qv0, kv5), a5);
+        b5 = _mm256_add_ps(_mm256_mul_ps(qv1, kv5), b5);
+    }
+
+    const __m128 zero = _mm_setzero_ps();
+    score = _mm_add_ps(score, _mm_mul_ps(_mm_max_ps(ggml_indexer_reduce4(a0, a1, a2, a3), zero), _mm_set1_ps(w0)));
+    score = _mm_add_ps(score, _mm_mul_ps(_mm_max_ps(ggml_indexer_reduce4(b0, b1, b2, b3), zero), _mm_set1_ps(w1)));
+
+    // Pack rows 4/5 of both heads into one reduction, then add head 0 followed
+    // by head 1, just as for rows 0..3. Only the low two score45 lanes are used.
+    const __m128 dots45 = ggml_indexer_reduce4(a4, a5, b4, b5);
+    const __m128 weighted45 = _mm_mul_ps(_mm_max_ps(dots45, zero), _mm_setr_ps(w0, w0, w1, w1));
+    score45 = _mm_add_ps(score45, weighted45);
+    score45 = _mm_add_ps(score45, _mm_movehl_ps(weighted45, weighted45));
+}
+
+// Same bit operations as the original F16 converter, but do the high and low
+// halves of all 8 results in 16-bit lanes at once. In particular, keep the
+// original sign-before-subnormal-fixup order for bit identity with the fused
+// path (do not substitute a different F16 conversion here).
+static inline __m256 ggml_indexer_tg_f16x8(const __m128i h) {
+    const __m128i mag = _mm_and_si128(h, _mm_set1_epi16(0x7fff));
+    const __m128i lo = _mm_slli_epi16(mag, 13);
+    const __m128i is_inf = _mm_cmpgt_epi16(mag, _mm_set1_epi16(0x7bff));
+    const __m128i is_sub = _mm_cmpgt_epi16(_mm_set1_epi16(0x0400), mag);
+    // (mag << 13) + (112 << 23), then add another (112 << 23)
+    // for exp==31. Only the high 16 bits are affected by those adds.
+    __m128i hi = _mm_add_epi16(_mm_srli_epi16(mag, 3), _mm_set1_epi16(0x3800));
+    hi = _mm_or_si128(hi, _mm_and_si128(is_inf, _mm_set1_epi16(0x3800)));
+    hi = _mm_or_si128(hi, _mm_and_si128(h, _mm_set1_epi16((short) 0x8000)));
+    const __m256 fn = _mm256_set_m128(_mm_castsi128_ps(_mm_unpackhi_epi16(lo, hi)),
+                                      _mm_castsi128_ps(_mm_unpacklo_epi16(lo, hi)));
+    const __m256 sub = _mm256_set_m128(_mm_castsi128_ps(_mm_unpackhi_epi16(is_sub, is_sub)),
+                                       _mm_castsi128_ps(_mm_unpacklo_epi16(is_sub, is_sub)));
+    const __m256 fs = _mm256_sub_ps(_mm256_add_ps(fn, fn), _mm256_set1_ps(0x1p-14f));
+    return _mm256_blendv_ps(fn, fs, sub);
+}
+
+template <int N>
+static inline void ggml_indexer_tg_convert(const char * k, float * dst, ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F16:
+            for (int j = 0; j < N; j += 8) {
+                _mm256_store_ps(dst + j, ggml_indexer_tg_f16x8(_mm_loadu_si128((const __m128i *) (k + j*sizeof(ggml_fp16_t)))));
+            }
+            break;
+        case GGML_TYPE_BF16:
+            for (int j = 0; j < N; j += 8) {
+                _mm256_store_ps(dst + j, ggml_indexer_bf16x8_to_f32(_mm_loadu_si128((const __m128i *) (k + j*sizeof(ggml_bf16_t)))));
+            }
+            break;
+        case GGML_TYPE_Q8_0:
+            {
+                static_assert(N % QK8_0 == 0, "whole Q8_0 blocks");
+                const block_q8_0 * blocks = (const block_q8_0 *) k;
+                for (int b = 0; b < N/QK8_0; ++b) {
+                    const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(blocks[b].d));
+                    for (int j = 0; j < QK8_0; j += 8) {
+                        const __m128i q8 = _mm_loadl_epi64((const __m128i *) (blocks[b].qs + j));
+                        const __m128i lo = _mm_cvtepi8_epi32(q8);
+                        const __m128i hi = _mm_cvtepi8_epi32(_mm_srli_si128(q8, 4));
+                        const __m256i q32 = _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
+                        _mm256_store_ps(dst + b*QK8_0 + j, _mm256_mul_ps(_mm256_cvtepi32_ps(q32), d));
+                    }
+                }
+                break;
+            }
+        default:
+            GGML_ABORT("unsupported decode indexer K type");
+    }
+}
+
+template <int N>
+static int ggml_indexer_tg_tiles(
+        const char * k_data, size_t nbk2, ggml_type type,
+        const char * q_s, size_t nbq1, int n_head, const float * w_row,
+        const ggml_fp16_t * m_row, float * dst_row, int ik, int ik1) {
+    // Only copy Q if required: one copy per visible run, amortized over the
+    // tiles. The 32-head target Q fits in L1 together with the K tile.
+    alignas(32) float qbuf[32*N];
+    if (((uintptr_t) q_s | nbq1) % 32 != 0) {
+        for (int h = 0; h < n_head; ++h) {
+            memcpy(qbuf + h*N, q_s + h*nbq1, N*sizeof(float));
+        }
+        q_s = (const char *) qbuf;
+        nbq1 = N*sizeof(float);
+    }
+
+    alignas(32) float kbuf[GGML_INDEXER_TG_ROWS*N];
+    for (; ik + GGML_INDEXER_TG_ROWS <= ik1; ik += GGML_INDEXER_TG_ROWS) {
+        for (int r = 0; r < GGML_INDEXER_TG_ROWS; ++r) {
+            ggml_indexer_tg_convert<N>(k_data + (size_t) (ik + r)*nbk2, kbuf + r*N, type);
+        }
+
+        __m128 score = _mm_setzero_ps();
+        __m128 score45 = _mm_setzero_ps();
+        for (int h = 0; h < n_head; h += 2) {
+            ggml_indexer_dots6<N>(kbuf, (const float *) (q_s + h*nbq1),
+                    (const float *) (q_s + (h + 1)*nbq1), w_row[h], w_row[h + 1], score, score45);
+        }
+        alignas(16) float scores[8];
+        _mm_store_ps(scores, score);
+        _mm_store_ps(scores + 4, score45);
+        for (int r = 0; r < GGML_INDEXER_TG_ROWS; ++r) {
+            dst_row[ik + r] = scores[r] + GGML_CPU_FP16_TO_FP32(m_row[ik + r]);
+        }
+    }
+    return ik;
+}
+
+// A/B against task 016's four-row fused path, without switching to the
+// differently ordered scalar reference (GGML_INDEXER_REF).
+static bool ggml_indexer_use_tg_tiles(void) {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_INDEXER_TG_TILE");
+        return env == NULL || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 static bool ggml_indexer_use_ref(void) {
     static const bool use_ref = []() {
         const char * env = getenv("GGML_INDEXER_REF");
@@ -14749,7 +14905,8 @@ static void ggml_indexer_row_scan(
         const int ik0,
         const int ik1,
         float * kbuf,
-        float * score4) {
+        float * score4,
+        const bool decode_tiles = false) {
     int ik = ik0;
     while (ik < ik1) {
         // a -inf mask makes the score -inf whatever the dots are: no work for that row
@@ -14765,7 +14922,20 @@ static void ggml_indexer_row_scan(
             ++ik1r;
         }
 
-        for (int r = ik; r < ik1r; r += GGML_INDEXER_ROWS) {
+        int r0 = ik;
+        // Decode-only full tiles; leave prefill and the ragged row-scan tail
+        // on the original four-row path. No changes to thread split or mask.
+        if (decode_tiles && sh.n_head <= 32 && sh.n_head % 2 == 0 &&
+                ik1r - ik >= GGML_INDEXER_TG_ROWS &&
+                (sh.k_type == GGML_TYPE_F16 || sh.k_type == GGML_TYPE_BF16 || sh.k_type == GGML_TYPE_Q8_0)) {
+            switch (sh.n_embd) {
+                case 64:  r0 = ggml_indexer_tg_tiles<64> (sh.k_data, sh.nbk2, sh.k_type, q_s, sh.nbq1, sh.n_head, w_row, m_row, dst_row, ik, ik1r); break;
+                case 96:  r0 = ggml_indexer_tg_tiles<96> (sh.k_data, sh.nbk2, sh.k_type, q_s, sh.nbq1, sh.n_head, w_row, m_row, dst_row, ik, ik1r); break;
+                case 128: r0 = ggml_indexer_tg_tiles<128>(sh.k_data, sh.nbk2, sh.k_type, q_s, sh.nbq1, sh.n_head, w_row, m_row, dst_row, ik, ik1r); break;
+                default: break;
+            }
+        }
+        for (int r = r0; r < ik1r; r += GGML_INDEXER_ROWS) {
             const int nr = MIN(GGML_INDEXER_ROWS, ik1r - r);
 
             const float * kr[GGML_INDEXER_ROWS];
@@ -14866,7 +15036,8 @@ static void ggml_compute_forward_lightning_indexer_fused(
             float             * dst_row =       (float *) ((char *) dst->data + (size_t) t*nb1  +        (size_t) s*nb3 );
             const char        * q_s     =                     (char *)   q->data + (size_t) t*nbq2 +        (size_t) s*nbq3;
 
-            ggml_indexer_row_scan(sh, q_s, w_row, m_row, dst_row, ir0, ir1, kbuf, score4);
+            ggml_indexer_row_scan(sh, q_s, w_row, m_row, dst_row, ir0, ir1, kbuf, score4,
+                    n_tokens == 1 && ggml_indexer_use_tg_tiles());
         }
     }
 }
