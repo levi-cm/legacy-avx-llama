@@ -444,7 +444,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
             auto * buf_extra = (ggml::cpu::extra_buffer_type *) op->src[i]->buffer->buft->context;
             if (ggml_cpu_is_numa_buft(op->src[i]->buffer->buft)) {
-                // NUMA replicas / node-sharded experts (tasks 015/032/040): apply the placement policy; a standard
+                // NUMA replicas / node-sharded experts (tasks 015/032/040) / row-sharded tables (task 055): apply the placement policy; a standard
                 // layout (no repack traits in the base tensor's extra) then gets the normal checks, a repacked one
                 // runs its traits' kernel (supports_op asked the traits)
                 if (!buf_extra->supports_op(dev, op)) {
@@ -600,7 +600,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
 }
 
 static bool ggml_backend_cpu_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    return ggml_backend_buft_is_host(buft) || ggml_backend_cpu_is_extra_buffer_type(buft);
+    // task 055: KV replicas (CPU_NUMA_KV) are not an extra buffer type (the weight probe must never see them)
+    return ggml_backend_buft_is_host(buft) || ggml_backend_cpu_is_extra_buffer_type(buft) ||
+           (buft != nullptr && buft == ggml_backend_cpu_numa_kv_buffer_type());
     GGML_UNUSED(dev);
 }
 
@@ -785,6 +787,12 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_numa_init") == 0) {
         return (void *)ggml_numa_init;
+    }
+    if (strcmp(name, "ggml_backend_cpu_numa_kv_buffer_type") == 0) {
+        return (void *)ggml_backend_cpu_numa_kv_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_cpu_numa_rows_buffer_type") == 0) {
+        return (void *)ggml_backend_cpu_numa_rows_buffer_type;
     }
     if (strcmp(name, "ggml_backend_cpu_is_numa") == 0) {
         return (void *)ggml_is_numa;
