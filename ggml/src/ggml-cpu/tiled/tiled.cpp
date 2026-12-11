@@ -854,7 +854,10 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
     const enum ggml_type vec_dot_type = ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
 
     const size_t nbw1 = (src1->type == vec_dot_type) ? nb11 : ggml_row_size(vec_dot_type, ne10);
-    const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+    // task 018: the caller may have packed src1 into a dedicated region instead of wdata
+    // (ggml_compute_params.src1_packed); the bytes are the same, so the result does not change
+    const void * wdata = (src1->type == vec_dot_type) ? src1->data
+                       : (params->src1_packed != NULL ? params->src1_packed : params->wdata);
 
     const char * src0_cur = (const char *) ggml_cpu_src_data(params, src0) + cur_a * nb02;
 
