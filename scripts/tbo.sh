@@ -139,6 +139,8 @@ REPACK_FULL=(
     "mul_mat_id_repack_iq4;MUL_MAT_ID;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
     "mul_mat_repack_q4k;MUL_MAT;^type_a=q4_K,;--repack"
     "mul_mat_id_repack_q4k;MUL_MAT_ID;^type_a=q4_K,;--repack"
+    "mul_mat_repack_q6_K;MUL_MAT;^type_a=q6_K,;--repack"
+    "mul_mat_id_repack_q6_K;MUL_MAT_ID;^type_a=q6_K,;--repack"
 )
 REPACK_SUBSET=()
 for entry in "${REPACK_FULL[@]}"; do
