@@ -320,6 +320,13 @@ def profile_section(out):
     return lines
 
 
+def human_bytes(n):
+    n = float(n or 0)
+    if n >= 1e9:
+        return "%.2f GB" % (n / 1e9)
+    return "%.1f MB" % (n / 1e6)
+
+
 def op_profile_section(out):
     files = sorted(glob.glob(os.path.join(out, "op-profile", "*.json")))
     if not files:
@@ -336,9 +343,9 @@ def op_profile_section(out):
         totals = data.get("totals") or {}
         barrier = build.get("barrier") or {}
         numa = build.get("numa") or {}
-        layouts = ", ".join("%s %.2f GB" % (l.get("name"), float(l.get("bytes") or 0) / 1e9)
+        layouts = ", ".join("%s %s" % (l.get("name"), human_bytes(l.get("bytes")))
                             for l in (build.get("layouts") or []))
-        repack = ", ".join("%s %.2f GB" % (r.get("type"), float(r.get("bytes") or 0) / 1e9)
+        repack = ", ".join("%s %s" % (r.get("type"), human_bytes(r.get("bytes")))
                            for r in (build.get("repack_types") or []))
         lines += ["### `%s`" % name, ""]
         lines.append("- %s decode graphs (batch %s), %s threads, barrier %s/%s groups, %s NUMA "
@@ -351,22 +358,22 @@ def op_profile_section(out):
         if repack:
             lines.append("- repacked weight types: %s" % repack)
         lines.append("- per token: **%.3f ms** wall = %.3f ms node spans + %.3f ms barrier/idle "
-                     "(%.1f %%), %.1f nodes, %.3f GB weights read" % (
+                     "(%.1f %%), %.1f nodes, %s weights read" % (
                          float(totals.get("wall_ms_per_token") or 0),
                          float(totals.get("node_ms_per_token") or 0),
                          float(totals.get("sync_ms_per_token") or 0),
                          100.0 * float(totals.get("sync_share") or 0),
                          float(totals.get("nodes_per_token") or 0),
-                         float(totals.get("weight_gb_per_token") or 0)))
+                         human_bytes(1e9 * float(totals.get("weight_gb_per_token") or 0))))
         rows = (data.get("by_op") or [])[:8]
         if rows:
             lines.append("")
             lines += md_table(
-                ["op", "nodes/token", "ms/token", "sync ms", "GB read", "GB/s"],
+                ["op", "nodes/token", "ms/token", "sync ms", "MB read", "GB/s"],
                 [("`%s`" % r.get("op"), "%.1f" % float(r.get("nodes_per_token") or 0),
                   "%.3f" % float(r.get("wall_ms_per_token") or 0),
                   "%.3f" % float(r.get("sync_ms_per_token") or 0),
-                  "%.3f" % float(r.get("weight_gb_per_token") or 0),
+                  "%.1f" % (1000.0 * float(r.get("weight_gb_per_token") or 0)),
                   "%.1f" % float(r.get("achieved_gbps") or 0)) for r in rows])
         lines.append("")
     if lines:

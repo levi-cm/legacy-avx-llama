@@ -618,6 +618,10 @@ double prof_gb(int64_t bytes) {
     return prof_per_graph(bytes) / 1e9;
 }
 
+double prof_mb(int64_t bytes) {
+    return prof_per_graph(bytes) / 1e6;
+}
+
 double prof_gbps(int64_t bytes, int64_t ns) {
     return ns > 0 ? (double) bytes / (double) ns : 0.0; // bytes/ns == GB/s
 }
@@ -707,6 +711,16 @@ std::string prof_utc_now(void) {
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
                   tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
                   tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    return std::string(buf);
+}
+
+std::string prof_size_str(int64_t bytes) {
+    char buf[64];
+    if (bytes >= 1000000000LL) {
+        std::snprintf(buf, sizeof(buf), "%.2f GB", (double) bytes / 1e9);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", (double) bytes / 1e6);
+    }
     return std::string(buf);
 }
 
@@ -855,7 +869,7 @@ void prof_md_row(FILE * f, const prof_key & k) {
     std::fprintf(f, "| %s | %s | %s | %.1f | %.3f | %.3f | %.3f | %.3f | %.3f | %.1f |\n",
                  prof_op_name(k.op), prof_type_name(k.type), prof_role_name(k.role),
                  prof_per_graph(k.count), prof_ms(k.span_ns), prof_ms(k.sync_ns),
-                 prof_ms(k.skew_ns), prof_ms(k.t0_ns), prof_gb(k.wbytes),
+                 prof_ms(k.skew_ns), prof_ms(k.t0_ns), prof_mb(k.wbytes),
                  prof_gbps(k.wbytes, k.span_ns));
 }
 
@@ -883,9 +897,9 @@ void prof_write_md(FILE * f) {
     if (!g_prof.layouts.empty()) {
         std::fprintf(f, "- weight layouts: ");
         for (size_t i = 0; i < g_prof.layouts.size(); i++) {
-            std::fprintf(f, "%s%s %.2f GB (%lld tensors)", i == 0 ? "" : ", ",
+            std::fprintf(f, "%s%s %s (%lld tensors)", i == 0 ? "" : ", ",
                          g_prof.layouts[i].name.c_str(),
-                         (double) g_prof.layouts[i].bytes / 1e9,
+                         prof_size_str(g_prof.layouts[i].bytes).c_str(),
                          (long long) g_prof.layouts[i].tensors);
         }
         std::fprintf(f, "\n");
@@ -893,8 +907,8 @@ void prof_write_md(FILE * f) {
     if (!g_prof.layout_types.empty()) {
         std::fprintf(f, "- repacked weight types: ");
         for (size_t i = 0; i < g_prof.layout_types.size(); i++) {
-            std::fprintf(f, "%s%s (%.2f GB)", i == 0 ? "" : ", ", g_prof.layout_types[i].name.c_str(),
-                         (double) g_prof.layout_types[i].bytes / 1e9);
+            std::fprintf(f, "%s%s (%s)", i == 0 ? "" : ", ", g_prof.layout_types[i].name.c_str(),
+                         prof_size_str(g_prof.layout_types[i].bytes).c_str());
         }
         std::fprintf(f, "\n");
     }
@@ -911,7 +925,7 @@ void prof_write_md(FILE * f) {
 
     std::fprintf(f, "## By op, weight type and layer role (per token, top %d)\n\n",
                  (int) (rows.size() < 20 ? rows.size() : 20));
-    std::fprintf(f, "| op | src0 | role | nodes | ms | sync | straggler | t0 work | GB read | GB/s |\n");
+    std::fprintf(f, "| op | src0 | role | nodes | ms | sync | straggler | t0 work | MB read | GB/s |\n");
     std::fprintf(f, "|---|---|---|---|---|---|---|---|---|---|\n");
     for (size_t i = 0; i < rows.size() && i < 20; i++) {
         prof_md_row(f, rows[i]);
@@ -921,27 +935,27 @@ void prof_write_md(FILE * f) {
     std::vector<prof_key> roles = prof_aggregate(2);
     prof_sort_by_span_desc(roles);
     std::fprintf(f, "## By layer role\n\n");
-    std::fprintf(f, "| role | nodes | ms | sync | straggler | t0 work | GB read | GB/s |\n");
+    std::fprintf(f, "| role | nodes | ms | sync | straggler | t0 work | MB read | GB/s |\n");
     std::fprintf(f, "|---|---|---|---|---|---|---|---|\n");
     for (size_t i = 0; i < roles.size(); i++) {
         std::fprintf(f, "| %s | %.1f | %.3f | %.3f | %.3f | %.3f | %.3f | %.1f |\n",
                      prof_role_name(roles[i].role), prof_per_graph(roles[i].count),
                      prof_ms(roles[i].span_ns), prof_ms(roles[i].sync_ns),
                      prof_ms(roles[i].skew_ns), prof_ms(roles[i].t0_ns),
-                     prof_gb(roles[i].wbytes), prof_gbps(roles[i].wbytes, roles[i].span_ns));
+                     prof_mb(roles[i].wbytes), prof_gbps(roles[i].wbytes, roles[i].span_ns));
     }
     std::fprintf(f, "\n");
 
     std::vector<prof_key> ops = prof_aggregate(0);
     prof_sort_by_span_desc(ops);
     std::fprintf(f, "## By op (per token)\n\n");
-    std::fprintf(f, "| op | nodes | ms | sync | straggler | t0 work | GB read | GB/s |\n");
+    std::fprintf(f, "| op | nodes | ms | sync | straggler | t0 work | MB read | GB/s |\n");
     std::fprintf(f, "|---|---|---|---|---|---|---|---|\n");
     for (size_t i = 0; i < ops.size(); i++) {
         std::fprintf(f, "| %s | %.1f | %.3f | %.3f | %.3f | %.3f | %.3f | %.1f |\n",
                      prof_op_name(ops[i].op), prof_per_graph(ops[i].count),
                      prof_ms(ops[i].span_ns), prof_ms(ops[i].sync_ns), prof_ms(ops[i].skew_ns),
-                     prof_ms(ops[i].t0_ns), prof_gb(ops[i].wbytes),
+                     prof_ms(ops[i].t0_ns), prof_mb(ops[i].wbytes),
                      prof_gbps(ops[i].wbytes, ops[i].span_ns));
     }
     std::fprintf(f, "\n");
@@ -949,12 +963,12 @@ void prof_write_md(FILE * f) {
     std::vector<prof_key> types = prof_aggregate(1);
     prof_sort_by_span_desc(types);
     std::fprintf(f, "## By weight (src0) type\n\n");
-    std::fprintf(f, "| src0 | nodes | ms | GB read | GB/s |\n");
+    std::fprintf(f, "| src0 | nodes | ms | MB read | GB/s |\n");
     std::fprintf(f, "|---|---|---|---|---|\n");
     for (size_t i = 0; i < types.size(); i++) {
         std::fprintf(f, "| %s | %.1f | %.3f | %.3f | %.1f |\n",
                      prof_type_name(types[i].type), prof_per_graph(types[i].count),
-                     prof_ms(types[i].span_ns), prof_gb(types[i].wbytes),
+                     prof_ms(types[i].span_ns), prof_mb(types[i].wbytes),
                      prof_gbps(types[i].wbytes, types[i].span_ns));
     }
     std::fprintf(f, "\n");
