@@ -5,6 +5,14 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **072 merged (#52)**: DSV4.1 Engram MXFP8 end-to-end proof on tiny `deepseek41` — typed MXFP8, Unsloth-style mislabeled
+  F8_E4M3 (33-byte blocks) and an F32 table give bit-identical gathered rows + logits (384 values / 24 576 logits), NUMA off and
+  `GGML_NUMA_FAKE_NODES=2 --numa replicate`; the table stays single-copy (`CPU_Mapped`, lazy + prefetch); truncated / odd-size /
+  odd-width tables fail cleanly. `test-engram-mxfp8` in the gate (fixtures from `scripts/tiny-models/gen_engram_tiny.py`, stdlib).
+  Sol lane's run was stopped by OpenAI's content filter after its tests passed; orchestrator gated (main + 072 + #50 PASS) and opened #52.
+- 2026-12-11 · **048 merged (#50)**: indexer **prefill** tile — 8 query rows walk the visible K rows once, each 4-row K block converted
+  once; #16's per-output arithmetic kept (bit-exact: 372/372 dual-path memcmp, byte-identical logits on 3 tiny models); decode loop
+  moved verbatim into `ggml_indexer_row_scan()`. llvm-mca 5.65 → 7.0 MAC/cycle; −1.3…−2.6 % of the 128K–256K prompt token.
 - 2026-12-11 · **060 merged (#49)**: Q4_K R4 and Q4_0 / IQ4_NL / IQ4_XS R4 opt in to #42's NUMA layout interface (node replicas for
   dense, row-shards for experts, own kernels incl. #39's PP GEMM); logits byte-identical NUMA off vs on (6 comparisons), SDE + QEMU.
   This is #48's top TG lever for GLM-5.3 (+55 % modelled). Q6_K → task 069. Gated with #35 (combo PASS, SDE 576/576).
@@ -343,8 +351,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
 | 045 iq4-q4_0-pp-gemm | pi | #39 | **merged** |
-| 046 fa-prefill-residual | – | – | starting |
-| 048 indexer-prefill-gemm | pi | #50 | gating (combo with 072) |
+| 046 fa-prefill-residual | pi | #51 | review: residual = fp32 noise; orchestrator truth check of re-enabling |
+| 048 indexer-prefill-gemm | pi | #50 | **merged** |
 | 049 prefix-cache | pi | #38 | **merged** |
 | 050 dsv41-drift (Opus) | claude | #43 | **merged** (not a bug) |
 | 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
@@ -364,7 +372,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 069 q6k-numa-opt-in (Sol) | codex | – | starting |
 | 070 indexer-tg-tiling (Sol) | codex | – | starting |
 | 071 numa-spec-invariance (Sol) | codex | – | starting |
-| 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | – | gating (Sol run stopped by OpenAI cyber filter after its tests passed) |
+| 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | #52 | **merged** |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
