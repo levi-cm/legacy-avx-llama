@@ -158,8 +158,8 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 064 | perf-budget-audit | analysis | (002, 021, all merged) — Codex | merged #48 |
 | 065 | kernel-margin-audit | analysis | (008…045) — Codex | merged #45 |
 | 066 | rmsnorm-quant-fusion | M2 | (018, 019) — Codex | stopped (< 1 %, #48) |
-| 067 | numa-plan-at-load | M2 | (010, 024, 040 #42) — Codex | PR #53 (gating) |
-| 068 | q4k-pp-gemm | M3 | (025, 045) — Codex | open |
+| 067 | numa-plan-at-load | M2 | (010, 024, 040 #42) — Codex | merged #53 |
+| 068 | q4k-pp-gemm | M3 | (025, 045) — Codex | PR #58 |
 | 069 | q6k-numa-opt-in | M2 | (034, 060) — Codex | merged #54 |
 | 070 | indexer-tg-tiling | M2 | (016, 065) — Codex | closed #55 (< 1 %) |
 | 071 | numa-spec-invariance | M1/M2 | (031, 040, 060) — Codex | open |
@@ -167,7 +167,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 073 | perf-budget-v2 | analysis | (064, all merged) — Codex | merged #56 |
 | 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | open |
 | 075 | mmid-edge-review | review | (008…060, 034) — Codex | gating |
-| 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | spec, after #53 |
+| 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
