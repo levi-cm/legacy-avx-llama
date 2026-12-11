@@ -149,7 +149,7 @@ shared memory, ≈ 3/4 of each intermediate crosses QPI; A: explicit 13 MB/token
 | numerics | partial-sum order changes → KLD-bounded | bit-identical |
 | RAM/node DSV4.1 D26 (dense ×4, experts ×1, Engram ×1) | ≈ 132 GB | ≈ 132 GB |
 | expert bytes local | yes (row split) | this PR: 1/4 (interleaved); M2: yes (node rows) |
-| code size | async CPU backend + comm + device split + split-state audit: several kLOC across ggml-cpu, ggml-backend-meta, llama | this PR ≈ 330 LOC ggml-cpu + 10 read sites; M2 ≈ node-aware chunking in 2 kernels + a split buffer type |
+| code size | async CPU backend + comm + device split + split-state audit: several kLOC across ggml-cpu, ggml-backend-meta, llama | this PR: numa-repl.cpp ≈ 360 lines (with comments) + 10 read sites + ≈ 30 lines of hooks; M2 ≈ node-aware chunking in 2 kernels + a split buffer type |
 | risks | unverified DSV4.1 split rules on CPU; per-op launch overhead in PP; upstream code we do not own | kernel work split must match placement (M2); repack interplay |
 
 ## 5. Decision and path to M2
