@@ -1362,9 +1362,9 @@ static void test_load_budget() {
     CHECK(llama_numa_load_class_of("per_layer_token_embd.weight", nullptr) == LLAMA_NUMA_LOAD_ENGRAM);
     CHECK(llama_numa_load_class_of("blk.0.ffn_up_exps.weight", expert_ne) == LLAMA_NUMA_LOAD_EXPERTS);
     CHECK(llama_numa_load_class_of("token_embd.weight", nullptr) == LLAMA_NUMA_LOAD_LOOKUP);
-    CHECK(llama_numa_load_class_of("output.weight", nullptr) == LLAMA_NUMA_LOAD_LOOKUP);
+    CHECK(llama_numa_load_class_of("output.weight", nullptr) == LLAMA_NUMA_LOAD_HEAD);
     CHECK(llama_numa_load_class_of("blk.0.attn_q.weight", nullptr) == LLAMA_NUMA_LOAD_DENSE);
-    CHECK(llama_numa_load_preference("output.weight", nullptr) == LLAMA_NUMA_PLACE_INTERLEAVE);
+    CHECK(llama_numa_load_preference("output.weight", nullptr) == LLAMA_NUMA_PLACE_SHARD_ROWS);
     CHECK(llama_numa_load_preference("blk.0.attn_q.weight", nullptr) == LLAMA_NUMA_PLACE_REPLICATE);
     const std::vector<llama_numa_profile_node> nodes = {{0, 100000}, {1, 200000}};
     const std::vector<llama_numa_load_item> items = {
@@ -1398,6 +1398,26 @@ static void test_load_budget() {
         {"a", LLAMA_NUMA_PLACE_REPLICATE, {UINT64_MAX, UINT64_MAX}},
         {"b", LLAMA_NUMA_PLACE_REPLICATE, {1, 1}}}, 0);
     CHECK(!overflow.feasible && overflow.used[0] == UINT64_MAX);
+    for (const int n : {2, 4}) {
+        for (const uint64_t row_bytes : {5440, 5040}) { // Q8_0 DSV4.1 and Q6_K GLM-5.3
+            const uint64_t balanced = row_bytes * 32768;
+            std::vector<llama_numa_load_item> with_head = {
+                {"output.weight", LLAMA_NUMA_PLACE_SHARD_ROWS, std::vector<uint64_t>(n, balanced), LLAMA_NUMA_LOAD_HEAD},
+            };
+            // A whole page-aligned group at the tail makes the last node's head larger.
+            const uint64_t tail = 4 * 1024 * 1024;
+            with_head[0].node_bytes.back() += tail;
+            const auto topology = make_nodes(n, 2ULL << 30);
+            const auto roomy = llama_numa_load_check(topology, with_head, 0);
+            CHECK(roomy.feasible && roomy.by_class[LLAMA_NUMA_LOAD_HEAD].back() == balanced + tail);
+            const std::vector<uint64_t> remaining(n, balanced + tail / n);
+            CHECK(!llama_numa_load_check(topology, with_head, 0, remaining).feasible);
+            with_head[0].placement = LLAMA_NUMA_PLACE_INTERLEAVE;
+            with_head[0].node_bytes = remaining;
+            CHECK(llama_numa_load_check(topology, with_head, 0, remaining).feasible);
+        }
+    }
+    std::printf("load plan: Q8_0 and Q6_K head budgets at 2/4 nodes, tied lookup, and over-budget interleave OK\n");
     std::printf("load plan: placement, padded unequal shards, Engram row split, per-node refusal, KV reservation OK\n");
 }
 

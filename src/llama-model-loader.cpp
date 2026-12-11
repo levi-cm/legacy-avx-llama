@@ -1226,28 +1226,47 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 }
 
 // find the first buffer type in the list that can use the tensor
-static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list, bool interleave_dense) {
+static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list, bool interleave_dense, bool interleave_head) {
     GGML_ASSERT(!buft_list->empty());
     const bool numa = ggml_backend_cpu_numa_repl_n_replicas() > 0;
     const bool override_cap = std::getenv("GGML_NUMA_REPL_MAX_MIB") != nullptr;
     const bool override_experts = std::getenv("GGML_NUMA_REPL_EXPERTS") != nullptr ||
                                   std::getenv("GGML_NUMA_SHARD_EXPERTS") != nullptr;
+    const bool output_head = op == GGML_OP_MUL_MAT && std::strcmp(tensor->name, "output.weight") == 0;
     const auto preferred = op == GGML_OP_MUL_MAT_ID ? LLAMA_NUMA_PLACE_SHARD_ROWS :
+                           output_head && interleave_head ? LLAMA_NUMA_PLACE_INTERLEAVE :
                            llama_numa_load_preference(tensor->name, tensor->ne);
-    // Task 076: the plan row-splits the Engram/PLE table by node (CPU_NUMA_ROWS). Try that buffer type
-    // before the x1 layout buffer types (e.g. CPU_SNB_Q8_0 for a q8_0 table): the table is only read by
-    // GET_ROWS, which dequantizes the same values from either layout (logits byte-identical, checked by
-    // scripts/numa-load-check.sh), and a repacked layout gains a lookup table nothing.
-    if (numa && !override_cap && op == GGML_OP_GET_ROWS && preferred == LLAMA_NUMA_PLACE_SHARD_ROWS) {
-        if (ggml_backend_buffer_type_t rows = ggml_backend_cpu_numa_rows_buffer_type()) {
+    const auto rows = ggml_backend_cpu_numa_rows_buffer_type();
+    const auto packed_rows = ggml_backend_cpu_numa_rows_packed_buffer_type();
+    if (numa && !override_cap && output_head && preferred == LLAMA_NUMA_PLACE_SHARD_ROWS) {
+        // Preserve the regular R4 kernels for the quantized head, including their PP paths.
+        // Tied heads keep the embedding's single-copy interleaved layout for GET_ROWS.
+        const bool quantized = tensor->type == GGML_TYPE_Q8_0 || tensor->type == GGML_TYPE_Q6_K;
+        const bool plain = tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_F32;
+        const auto candidate = quantized ? packed_rows : plain ? rows : nullptr;
+        if (candidate) {
             for (const auto & cur : *buft_list) {
-                if (cur.second == rows && weight_buft_supported(hparams, tensor, scale_meta, op, cur.second, cur.first)) {
-                    return rows;
+                if (cur.second == candidate && weight_buft_supported(hparams, tensor, scale_meta, op, candidate, cur.first)) {
+                    return candidate;
                 }
             }
         }
     }
+    // Task 076: the plan row-splits the Engram/PLE table by node (CPU_NUMA_ROWS). Try that buffer type
+    // before the x1 layout buffer types (e.g. CPU_SNB_Q8_0 for a q8_0 table): the table is only read by
+    // GET_ROWS, which dequantizes the same values from either layout (logits byte-identical, checked by
+    // scripts/numa-load-check.sh), and a repacked layout gains a lookup table nothing.
+    if (numa && !override_cap && rows && op == GGML_OP_GET_ROWS && preferred == LLAMA_NUMA_PLACE_SHARD_ROWS) {
+        for (const auto & cur : *buft_list) {
+            if (cur.second == rows && weight_buft_supported(hparams, tensor, scale_meta, op, rows, cur.first)) {
+                return rows;
+            }
+        }
+    }
     for (const auto & cur : *buft_list) {
+        if (cur.second == packed_rows || (cur.second == rows && op != GGML_OP_GET_ROWS)) {
+            continue; // heads use the explicit row-placement probe above
+        }
         if (interleave_dense && op != GGML_OP_MUL_MAT_ID &&
                 (cur.second == ggml_backend_cpu_numa_repl_buffer_type() ||
                  cur.second == ggml_backend_cpu_numa_repl_packed_buffer_type())) {
@@ -1257,14 +1276,13 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
             const bool repl = cur.second == ggml_backend_cpu_numa_repl_buffer_type() ||
                               cur.second == ggml_backend_cpu_numa_repl_packed_buffer_type();
             const bool shard = cur.second == ggml_backend_cpu_numa_shard_buffer_type();
-            const bool rows = cur.second == ggml_backend_cpu_numa_rows_buffer_type();
             // x1 layout buffers remain a valid fallback when the selected layout is not
             // NUMA-aware (task 040). Never replace that layout by a different kernel.
             // Task 076: CPU_NUMA_ROWS only for the GET_ROWS tables the plan row-splits (Engram/PLE);
             // with GGML_NUMA_ROWS=0 such a table falls through to the interleaved x1 buffer.
             if ((repl && preferred != LLAMA_NUMA_PLACE_REPLICATE) ||
                 (shard && (op != GGML_OP_MUL_MAT_ID || preferred != LLAMA_NUMA_PLACE_SHARD_ROWS)) ||
-                (rows && (op != GGML_OP_GET_ROWS || preferred != LLAMA_NUMA_PLACE_SHARD_ROWS))) {
+                (cur.second == rows && preferred != LLAMA_NUMA_PLACE_SHARD_ROWS)) {
                 continue;
             }
         }
@@ -1497,7 +1515,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 if (std::regex_search(tensor_name, pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
-                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu, interleave_dense);
+                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu, interleave_dense, interleave_head);
                         if (use_mmap) {
                             static std::once_flag once;
                             std::call_once(once, [] {
@@ -1518,7 +1536,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         if (!buft) {
-            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list, interleave_dense);
+            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list, interleave_dense, interleave_head);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
             }

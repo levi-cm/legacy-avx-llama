@@ -222,7 +222,7 @@ bool llama_numa_plan_compute(
 
 // Design B load-time policy (tasks 067 + 076): dense weights replicated, routed expert rows sharded
 // (CPU_NUMA_SHARD), the Engram/PLE table row-split by node with node-local fetch (CPU_NUMA_ROWS),
-// token embeddings / output head single-copy interleaved. KV caches: one full copy per node
+// the output head row-split by node, and token embeddings single-copy interleaved. KV caches: one full copy per node
 // (CPU_NUMA_KV), reserved per node by the caller of llama_numa_load_check.
 llama_numa_placement llama_numa_load_preference(const char * name, const int64_t ne[4]);
 
@@ -231,7 +231,8 @@ enum llama_numa_load_class {
     LLAMA_NUMA_LOAD_DENSE   = 0, // replicated per node
     LLAMA_NUMA_LOAD_EXPERTS = 1, // routed expert rows sharded per node
     LLAMA_NUMA_LOAD_ENGRAM  = 2, // Engram/PLE table, row range per node
-    LLAMA_NUMA_LOAD_LOOKUP  = 3, // token embeddings / output head, single-copy interleaved
+    LLAMA_NUMA_LOAD_LOOKUP  = 3, // token embeddings, single-copy interleaved
+    LLAMA_NUMA_LOAD_HEAD    = 4, // standalone output head, row-split or interleaved
     LLAMA_NUMA_LOAD_CLASS_COUNT,
 };
 llama_numa_load_class llama_numa_load_class_of(const char * name, const int64_t ne[4]);

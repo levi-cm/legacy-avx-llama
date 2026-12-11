@@ -23,6 +23,7 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -499,6 +500,89 @@ static int real_mode_check() {
     return g_fail == 0 ? 0 : 1;
 }
 
+static std::vector<std::atomic<int>> head_row_thread;
+static void record_head_row(int ith, int64_t row) {
+    int unset = -1;
+    if (!head_row_thread[row].compare_exchange_strong(unset, ith)) {
+        head_row_thread[row] = -2;
+    }
+}
+
+static void test_output_head(const env & E, ggml_type type) {
+    const auto packed = ggml_backend_cpu_numa_rows_packed_buffer_type();
+    const auto ordinary = type == GGML_TYPE_Q8_0 ? E.snb_q8 : E.repack;
+    const int64_t k = 1024;
+    const int64_t rows = type == GGML_TYPE_Q8_0 ? 2051 : 2052;
+    const std::string name = ggml_type_name(type);
+    const std::vector<ggml_backend_buffer_type_t> only = {packed};
+    CHECK(probe(E, type, k, rows, 1, P_MUL_MAT, &only) == "CPU_NUMA_ROWS_PACKED",
+          "%s output head probe", name.c_str());
+    CHECK(probe(E, type, k, rows, 1, P_GET_ROWS, &only) == "none",
+          "%s packed head must not take over embedding lookup", name.c_str());
+
+    auto * ctx = ggml_init({16 * ggml_tensor_overhead(), nullptr, true});
+    auto * wr = ggml_new_tensor_2d(ctx, type, k, rows);
+    auto * wi = ggml_dup_tensor(ctx, wr);
+    ggml_set_name(wr, "output.weight");
+    ggml_set_name(wi, "output.weight");
+    auto * br = ggml_backend_buft_alloc_buffer(packed, ggml_backend_buft_get_alloc_size(packed, wr));
+    auto * bi = ggml_backend_buft_alloc_buffer(ordinary, ggml_backend_buft_get_alloc_size(ordinary, wi));
+    CHECK(br && bi, "%s output head buffers", name.c_str());
+    if (br && bi) {
+        ggml_backend_tensor_alloc(br, wr, ggml_backend_buffer_get_base(br));
+        ggml_backend_tensor_alloc(bi, wi, ggml_backend_buffer_get_base(bi));
+        const auto weights = make_weight(type, k, rows);
+        ggml_backend_tensor_set(wr, weights.data(), 0, weights.size());
+        ggml_backend_tensor_set(wi, weights.data(), 0, weights.size());
+        size_t bytes = 0;
+        for (int node = 0; node < E.n; ++node) {
+            bytes += ggml_backend_cpu_numa_rows_alloc_size(wr, node);
+        }
+        const size_t ordinary_bytes = ggml_backend_buft_get_alloc_size(ordinary, wi);
+        CHECK(memcmp(wr->data, wi->data, ordinary_bytes) == 0, "%s packed head bytes", name.c_str());
+        CHECK(bytes >= ordinary_bytes && bytes - ordinary_bytes < 4096,
+              "%s head bytes include only tail-page alignment", name.c_str());
+
+        for (const int cols : {1, 16, 19}) {
+            auto * actx = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
+            auto * x = ggml_new_tensor_2d(actx, GGML_TYPE_F32, k, cols);
+            auto * yr = ggml_mul_mat(actx, wr, x);
+            auto * yi = ggml_mul_mat(actx, wi, x);
+            auto * ab = ggml_backend_alloc_ctx_tensors(actx, E.be);
+            const auto activation = random_f32(k * cols);
+            ggml_backend_tensor_set(x, activation.data(), 0, activation.size() * sizeof(float));
+
+            head_row_thread = std::vector<std::atomic<int>>(rows);
+            for (auto & thread : head_row_thread) {
+                thread = -1;
+            }
+            ggml_backend_cpu_numa_rows_set_trace(record_head_row);
+            compute(E.be, actx, yr);
+            ggml_backend_cpu_numa_rows_set_trace(nullptr);
+            compute(E.be, actx, yi);
+            const bool identical = read_bytes(yr) == read_bytes(yi);
+            CHECK(identical, "%s head n=%d logits", name.c_str(), cols);
+            bool owned = true;
+            for (int node = 0; node < E.n; ++node) {
+                int64_t r0, r1;
+                ggml_backend_cpu_numa_rows_part(wr, node, &r0, &r1);
+                for (int64_t r = r0; r < r1; ++r) {
+                    const int ith = head_row_thread[r];
+                    owned &= ith >= 0 && ith % std::min(E.n, E.nth) == node % std::min(E.n, E.nth);
+                }
+            }
+            CHECK(owned, "%s head n=%d ownership", name.c_str(), cols);
+            printf("output.weight %s n=%d: %s (%d nodes, %d threads)\n", name.c_str(), cols,
+                   owned && identical ? "byte-identical and owner rows" : "FAIL", E.n, E.nth);
+            ggml_backend_buffer_free(ab);
+            ggml_free(actx);
+        }
+    }
+    ggml_backend_buffer_free(br);
+    ggml_backend_buffer_free(bi);
+    ggml_free(ctx);
+}
+
 int main(int argc, char ** argv) {
     if (env_int("GGML_NUMA_REPACK_TEST_REAL", 0) != 0) {
         ggml_numa_init(GGML_NUMA_STRATEGY_REPLICATE);
@@ -546,6 +630,11 @@ int main(int argc, char ** argv) {
     if (E.n < 2 || !E.packed || !E.repl || !E.shard || !E.repack || !E.snb_q8) {
         fprintf(stderr, "FAIL: needs >= 2 (fake) nodes, the NUMA buffer types, CPU_REPACK and CPU_SNB_Q8_0 (SNB build)\n");
         return 1;
+    }
+
+    if (E.numa_repack && ggml_backend_cpu_numa_rows_packed_buffer_type()) {
+        test_output_head(E, GGML_TYPE_Q8_0);
+        test_output_head(E, GGML_TYPE_Q6_K);
     }
 
     // 1. order
