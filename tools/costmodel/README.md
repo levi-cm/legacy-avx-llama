@@ -591,3 +591,21 @@ Two things worth knowing when comparing:
 * New architecture family: add a `*_from_config()` that returns a `Model` (one `Comp` per cost
   component, one `KvSpec` subclass for the positional/KV scheme). `Comp.params` is the *logical*
   weight count read per token, `store_params` the count that must exist in RAM.
+
+## Prefill (task 039): `--prefill N[,N...]|all`
+
+```
+python tools/costmodel.py --model dsv41 --prefill all          # d26, 8K/32K/128K/256K
+python tools/costmodel.py --model glm53 --prefill 131072 --ubatch 2048
+python tools/costmodel.py --model glm53 --prefill all --json   # per component, both FA paths, levers
+```
+
+Time per **prompt token** of prefilling an N-token prompt from an empty cache, per component
+(weight GEMMs by type, routed experts with the per-expert column distribution of one ubatch, the
+flash-attention op over the visible keys and the mask walk, attention masks, indexer score pass and
+top-k, barriers per ubatch, QPI activation exchange), each costed as `max(compute, DRAM)` on 32 cores,
+for the FA per-row path of main (`old`) and the task-039 path (`new`), plus a lever table on top of each.
+Kernel rates (uiCA SNB where available, `"assumed": true` otherwise) and their sources live in
+`tools/costmodel/prefill.json`. DSV4.1 runs only its CED encoder layers (0..20) on every prompt token
+(`src/models/deepseek41.cpp` pruning); GLM-5.3 runs all 78. Write-up: `docs/research/prefill-snb.md`.
+`--selftest` includes 10 prefill checks.
