@@ -13,6 +13,12 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **022 merged (#17)** (Opus lane): MoE gate+up+SwiGLU(/clamp) fused on CPU for SNB MXFP4 repacked experts —
+  design (b): `ggml_cpu_try_fuse_ops` recognises MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU, packs the activation once, runs
+  008's kernel into per-thread scratch, applies SwiGLU there; no loader/graph change. 0 ulp vs unfused (SDE + QEMU),
+  identical PPL. Per DSV4.1 MoE layer 3 → 1 nodes, 5 → 2 barriers. Opt-outs `GGML_CPU_DISABLE_MOE_FUSION=1`,
+  `GGML_CPU_DISABLE_FUSION=1`, `--no-repack`. **Orchestrator fix from the lane's finding:** `build_moe_ffn` applied the
+  SwiGLU clamp only `if (gate_exps)` → merged `gate_up_exps` GGUFs of DSV4/clamp archs silently lost the clamp; now `has_gate`.
 - 2026-12-11 · **016 merged (#16)**: fused lightning-indexer kernel (4 K rows in L1 × 2 heads per pass, exact in-register
   f16/bf16/q8_0 conversion, masked rows skipped; old path via `use_ref` / `GGML_INDEXER_REF=1`); 348/348 under SDE, KLD
   ≤ 1e-6, top-1 100 %. uiCA: f16 K 1696 → 907, q8_0 K 1280 → 747 cycles per 128-wide row → GLM-5.3 @128K ≈ 50 → 27
@@ -129,7 +135,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 019 avx1-src1-quantizers | pi | #15 | **merged** |
 | 020 q8_0-tg-kernel | – | – | starting |
 | 021 costmodel-v2 | pi | #10 | **merged** |
-| 022 fused-moe-gate-up (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
+| 022 fused-moe-gate-up (Opus) | claude | #17 | **merged** |
 | 023 backend-ops-repack-mode | – | – | starting |
 | 024 numa-planner-v2 | – | – | starting |
 | 025 q4_K-tg-kernel | – | – | starting |

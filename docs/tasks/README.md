@@ -82,7 +82,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 019 | avx1-src1-quantizers | B | (012 findings) | merged #15 |
 | 020 | q8_0-tg-kernel | B | (008 repack framework; coordinate) | open |
 | 021 | costmodel-v2 | B | (002, 012, 004) | merged #10 |
-| 022 | fused-moe-gate-up | B/M2 | (008) — Opus lane | open |
+| 022 | fused-moe-gate-up | B/M2 | (008) — Opus lane | merged #17 |
 | 023 | backend-ops-repack-mode | B | (008) | open |
 | 024 | numa-planner-v2 | B | (010, 021) | open |
 | 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | open |
