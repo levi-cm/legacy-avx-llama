@@ -2,9 +2,41 @@
 
 Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/tasks/`.
 
+## M1 — done (2026-12-11)
+
+D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + autotune. What that means today:
+
+- **Correctness**: every kernel has a scalar reference + test under Intel SDE `-snb` (gate, ~33 steps incl. `tbo.sh --sde-subset`
+  597 cases); speculative decoding bit-exact for verify batches ≤ 16 tokens on 1/2/4 (fake) NUMA nodes for every format (#27, #59,
+  #60); graphs checked against the published DSV4.1 / GLM-5.3 reference code node by node (#67, 1 GLM bug fixed); quality = equal
+  distance to the F32 truth (`kld-truth.sh`) for every numerics change; Engram MXFP8 end to end (#52).
+- **AVX1-clean**: MSVC gate scan + SDE; Linux: `linux-syntax-check` gate step (#68 class) and the kit's ELF scan (one reviewed
+  exception: dr_flac `rep bsr` in libmtmd).
+- **NUMA-aware load** (`--numa replicate`): dense replicas (packed for every SNB R4 format), routed experts row-sharded, KV caches
+  replicated, Engram table row-split, all planned at load with a per-node RAM check before allocation (#18, #29, #42, #49, #54, #53,
+  #62); restricted runs (numactl/taskset/cgroups) handled, `NUMA-CHECK` self-checks in the kit report (#63).
+- **Kernels** (byte-neutral R4 repacks, AVX1 float + 128-bit int): MXFP4, Q8_0, Q4_K, Q6_K, Q4_0, IQ4_NL, IQ4_XS for TG and PP;
+  FA decode (heads-as-columns + KV-range split) and prefill paths, sparse DSA column walk, fused indexer + prefill tile, mHC fusion.
+- **Autotune** (#26) + **field kit** (#4, #36, #65: probe → build → scan → tests → tune → bench → server → report, rehearsed end to
+  end on Linux under QEMU SandyBridge on the Athlon).
+- **Modelled target speed** (D30, `docs/research/perf-budget-v2.md`, before #55/#58/#66/#69): TG @128K/32T DSV4.1 d26 8.43 t/s (91 % of
+  the byte ideal), GLM-5.3 q4k 3.79 t/s (75 %); cold PP @128K 62 / 13.6 t/s. Merged since: +4 % GLM TG (#66), +1.4 % (#55), +2 % (#54),
+  +14 % GLM PP (#58); #69 (+30 % DS PP) in the gate.
+- **Next for the owner**: run the kit on the box (`kit/README.md`); its report calibrates the cost model. Open choices: server answer
+  cap / `n_probs` cap / `--no-slots` (#64), GLM latent-norm eps 1e-5 vs 1e-6 (#67, references disagree).
+
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **029 merged (#65)**, M1's last blocker: field kit end to end on Linux under `qemu-x86_64 -cpu SandyBridge` on the Athlon —
+  9/9 stages ran (`--exec-prefix`/`KIT_EXEC_PREFIX`, TEST MODE marking; tbo native subset 941/941; tune, bench, server, report with 0
+  redaction leaks). Fixed in the kit: test timeouts, duplicated gate scan, `-no-cnv` → `-st`, non-executable scripts on fresh clones,
+  `python3-numpy`. Found **#68: main did not compile on Linux** (#62's Engram row-range `numa_mbind_range` call vs #63's new signature, in
+  the Linux-only path) → fixed on main (4529675) + new gate step `linux-syntax-check` (zig, 26 files). Kit scan: reviewed dr_flac
+  `lzcnt` in libmtmd now WARN instead of FAIL (7c9fdc5). Kit tests on #65 + main OK.
+- 2026-12-11 · **PCAlina C: was 100 % full (0 bytes free)**: ~80 finished lane worktrees kept their build dirs + tmp (~0.7 GB each).
+  Orchestrator deleted `.dev/build-*` and `tmp/` of finished lanes only (sources/git untouched) and old main-checkout artefacts →
+  44 GB free. Lanes should delete their build dir when done (protocol follow-up).
 - 2026-12-11 · **077 merged (#67)**, DSV4.1 / GLM-5.3 graphs vs the reference modeling code (Opus): **GLM-5.3 bug fixed** — the indexer
   key LayerNorm ran with eps 0 (`f_norm_eps` never set; reference `nn.LayerNorm(128, eps=1e-6)`, as deepseek32): low-variance keys
   blown up ~9×, a constant key divides by zero. DSV4.1: no semantic differences (mHC pre-mix lag, no q-norm / hash routing / hc_head,
@@ -421,7 +453,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 026 fa-q8_0-decode | pi | #28 | **merged** |
 | 027 scan-object-attribution | – | – | starting |
 | 028 tiny-ops-round2 | pi | #20 | **merged** |
-| 029 kit-e2e-qemu | – | – | starting |
+| 029 kit-e2e-qemu | pi | #65 | **merged** (M1) |
 | 030 mxfp4-pp-gemm | pi | #21 | **merged** |
 | 031 spec-decoding-snb (Opus) | claude | #27 | **merged** |
 | 032 expert-row-shard (Opus) | claude | #29 | **merged** |
@@ -435,7 +467,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 040 numa-aware-repack (Opus) | claude | #42 | **merged** |
 | 041 fa-decode-kv-split | pi | #66 | **merged** |
 | 042 kit-serving-defaults | – | – | starting |
-| 043 q8_0-pp-gemm | pi → codex | – | DeepSeek lane hung (vim) → Sol finishing on main |
+| 043 q8_0-pp-gemm | pi → codex | #69 | gating |
 | 045 iq4-q4_0-pp-gemm | pi | #39 | **merged** |
 | 046 fa-prefill-residual | pi | #51 | **merged** (path ON by default) |
 | 048 indexer-prefill-gemm | pi | #50 | **merged** |
