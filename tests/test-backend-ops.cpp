@@ -1225,6 +1225,284 @@ static bool op_filter_entry_matches(std::string_view entry, std::string_view op_
     return std::regex_search(op_name.data(), op_name.data() + op_name.size(), re);
 }
 
+// ##############################
+// ## --repack mode (task 023) ##
+// ##############################
+//
+// test-backend-ops allocates every weight in the plain CPU buffer, so the CPU backend's repacked kernels
+// (the "extra buffer type" kernels in ggml/src/ggml-cpu/repack.cpp) are never exercised.
+// With --repack (or GGML_TEST_REPACK=1) the src0 weights of the MUL_MAT / MUL_MAT_ID cases are allocated in the
+// CPU extra buffer types, exactly like llama-model-loader does for model weights, and the repacked kernels are
+// compared against the reference path (plain buffers + use_ref).
+// Cases for which no weight can be repacked run the regular comparison; the summary reports how many cases
+// actually ran repacked and why the others did not.
+// Without --repack nothing changes.
+
+static bool g_test_repack = false;  // --repack / GGML_TEST_REPACK=1
+
+static const char * TEST_REPACK_NO_BUFT = "no extra buffer type supports the op";
+
+struct test_repack_stats {
+    std::mutex mutex;
+    size_t n_cases_repacked = 0;  // cases with >= 1 weight in a CPU extra buffer type
+    size_t n_cases_plain    = 0;  // MUL_MAT/MUL_MAT_ID cases that fell back to the plain buffers
+    size_t n_tensors        = 0;  // weight tensors placed in a CPU extra buffer type
+    std::unordered_map<std::string, size_t> n_cases_by_type;  // ggml type name -> repacked cases
+    std::unordered_map<std::string, std::string> buft_by_type; // ggml type name -> extra buffer type name
+    std::unordered_map<std::string, size_t> n_skipped_by_reason;
+    std::set<std::string> types_with_repack_path;  // types for which an extra buffer type claims the node
+};
+
+static test_repack_stats g_test_repack_stats;
+
+// the CPU backend's extra buffer types (repack-at-load buffer types), as llama-model.cpp collects them
+static std::vector<ggml_backend_buffer_type_t> test_repack_extra_bufts(ggml_backend_dev_t dev) {
+    std::vector<ggml_backend_buffer_type_t> bufts;
+
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == nullptr) {
+        return bufts;
+    }
+    auto get_extra = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
+    if (get_extra == nullptr) {
+        return bufts;
+    }
+    for (ggml_backend_buffer_type_t * b = get_extra(dev); b != nullptr && *b != nullptr; ++b) {
+        bufts.push_back(*b);
+    }
+    return bufts;
+}
+
+// same layout: same type, shape and strides (ggml_are_same_layout is only in the internal ggml-impl.h)
+static bool test_same_layout(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->type != b->type || !ggml_are_same_shape(a, b)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (a->nb[i] != b->nb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// probe whether an extra buffer type claims `node` if its src0 lives in that buffer type, like
+// buft_supported() in llama-model.cpp (a zero-sized dummy buffer is enough, nothing is allocated)
+static ggml_backend_buffer_type_t test_repack_probe(ggml_backend_dev_t                     dev,
+                                                    const std::vector<ggml_backend_buffer_type_t> & bufts,
+                                                    ggml_tensor *                          node) {
+    ggml_tensor * w = node->src[0];
+    for (ggml_backend_buffer_type_t buft : bufts) {
+        ggml_backend_buffer_ptr probe(ggml_backend_buft_alloc_buffer(buft, 0));
+        if (probe == nullptr) {
+            continue;
+        }
+        GGML_ASSERT(w->buffer == nullptr);
+        w->buffer = probe.get();
+        const bool supported = ggml_backend_dev_supports_op(dev, node);
+        w->buffer = nullptr;
+        if (supported) {
+            return buft;
+        }
+    }
+    return nullptr;
+}
+
+struct test_repack_decision {
+    ggml_backend_buffer_type_t buft = nullptr;  // extra buffer type to use, nullptr = keep the plain buffer
+    ggml_backend_buffer_type_t path = nullptr;  // extra buffer type with a repack path for this node
+    std::string reason;                         // why the weight is not repacked (empty when buft != nullptr)
+};
+
+// can the src0 weight of a MUL_MAT / MUL_MAT_ID node be moved to an extra buffer type?
+static test_repack_decision test_repack_check(ggml_backend_dev_t                              dev,
+                                              const std::vector<ggml_backend_buffer_type_t> & bufts,
+                                              ggml_context *                                  ctx,
+                                              ggml_cgraph *                                   gf,
+                                              int                                             node_index) {
+    test_repack_decision res;
+
+    ggml_tensor * node = ggml_graph_node(gf, node_index);
+    ggml_tensor * w    = node->src[0];
+
+    // which extra buffer type claims this node (only for the verbose output; the "does this type have a
+    // repack path at all" question is answered separately, by test_repack_type_has_path())
+    ggml_backend_buffer_type_t buft = test_repack_probe(dev, bufts, node);
+    res.path = buft;
+
+    if (w->view_src != nullptr) {
+        res.reason = "src0 is a view (padded rows / offsets)";
+    } else if (w->op != GGML_OP_NONE) {
+        res.reason = "src0 is computed by a node";
+    } else if (!ggml_is_contiguous(w)) {
+        res.reason = "src0 is not contiguous";
+    } else if (ggml_is_empty(w)) {
+        res.reason = "src0 is empty";
+    } else if (node->src[3] != nullptr) {
+        // the repack kernels do not take the per-tensor/per-channel scale of mul_mat_ext / mul_mat_id_ext
+        res.reason = "node carries a scale tensor";
+    } else {
+        // the extra buffer type's data layout is opaque: nothing else may read the tensor
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src == w) {
+                res.reason = "src0 has views";
+                break;
+            }
+        }
+        for (int i = 0; i < ggml_graph_n_nodes(gf) && res.reason.empty(); i++) {
+            ggml_tensor * n = ggml_graph_node(gf, i);
+            const bool     matmul = n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID;
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                if (n->src[j] != w) {
+                    continue;
+                }
+                if (!matmul || j != 0) {
+                    res.reason = "src0 is used by another op";
+                    break;
+                }
+            }
+        }
+        if (res.reason.empty() && buft == nullptr) {
+            res.reason = TEST_REPACK_NO_BUFT;
+        }
+    }
+
+    if (buft != nullptr && res.reason.empty()) {
+        res.buft = buft;
+    }
+    return res;
+}
+
+// does this build have a repack path (a kernel in an extra buffer type) for a type at all? Probed with a
+// canonical weight shape, so that a run in which every case of that type was rejected for some other reason
+// (a view, an odd row count, ...) is still reported as "nothing was repacked" instead of passing silently.
+static bool test_repack_type_has_path(ggml_backend_dev_t                               dev,
+                                      const std::vector<ggml_backend_buffer_type_t> & bufts,
+                                      ggml_type                                       type) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<int, bool> cache;
+    {
+        std::lock_guard<std::mutex> guard(cache_mutex);
+        auto it = cache.find((int) type);
+        if (it != cache.end()) {
+            return it->second;
+        }
+    }
+
+    // only quantized types without a scale tensor can go through a plain ggml_mul_mat (and the repack kernels)
+    if (!ggml_is_quantized(type) || ggml_needs_scale(type)) {
+        std::lock_guard<std::mutex> guard(cache_mutex);
+        cache[(int) type] = false;
+        return false;
+    }
+
+    bool has_path = false;
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead()*4,
+        /* .mem_base = */ NULL,
+        /* .no_alloc = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    if (ctx != nullptr) {
+        ggml_tensor * w  = ggml_new_tensor_2d(ctx.get(), type, 256, 8);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 256, 1);
+        ggml_tensor * op = ggml_mul_mat(ctx.get(), w, x);
+        has_path = test_repack_probe(dev, bufts, op) != nullptr;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(cache_mutex);
+        cache[(int) type] = has_path;
+    }
+    return has_path;
+}
+
+static bool test_repack_all_allocated(ggml_context * ctx) {
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->data == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// copy the data of every tensor (same creation order) into the second context; a set_tensor on a tensor in an
+// extra buffer type triggers the repack
+static bool test_repack_copy_ctx(ggml_context * dst_ctx, ggml_context * src_ctx) {
+    ggml_tensor * s = ggml_get_first_tensor(src_ctx);
+    ggml_tensor * d = ggml_get_first_tensor(dst_ctx);
+
+    while (s != nullptr || d != nullptr) {
+        if (s == nullptr || d == nullptr) {
+            printf("repack: the second graph has a different number of tensors ");
+            return false;
+        }
+        if (!test_same_layout(s, d) || (s->view_src == nullptr) != (d->view_src == nullptr)) {
+            printf("repack: tensor %s has a different layout in the second graph ", s->name);
+            return false;
+        }
+        if (s->view_src == nullptr && !ggml_is_empty(s)) {
+            ggml_backend_tensor_set(d, s->data, 0, ggml_nbytes(s));
+        }
+        s = ggml_get_next_tensor(src_ctx, s);
+        d = ggml_get_next_tensor(dst_ctx, d);
+    }
+    return true;
+}
+
+static bool print_repack_summary() {
+    std::lock_guard<std::mutex> guard(g_test_repack_stats.mutex);
+
+    const size_t n_cases = g_test_repack_stats.n_cases_repacked + g_test_repack_stats.n_cases_plain;
+    if (n_cases == 0) {
+        return true;
+    }
+
+    std::vector<std::string> types;
+    for (const auto & it : g_test_repack_stats.n_cases_by_type) {
+        types.push_back(it.first);
+    }
+    for (const auto & it : g_test_repack_stats.types_with_repack_path) {
+        if (g_test_repack_stats.n_cases_by_type.find(it) == g_test_repack_stats.n_cases_by_type.end()) {
+            types.push_back(it);
+        }
+    }
+    std::sort(types.begin(), types.end());
+
+    std::vector<std::string> reasons;
+    for (const auto & it : g_test_repack_stats.n_skipped_by_reason) {
+        reasons.push_back(it.first);
+    }
+    std::sort(reasons.begin(), reasons.end());
+
+    printf("\nrepack: %zu of %zu MUL_MAT/MUL_MAT_ID cases ran with a src0 weight in a CPU extra buffer type (%zu weight tensors)\n",
+           g_test_repack_stats.n_cases_repacked, n_cases, g_test_repack_stats.n_tensors);
+    for (const std::string & type : types) {
+        auto n = g_test_repack_stats.n_cases_by_type.find(type);
+        if (n != g_test_repack_stats.n_cases_by_type.end()) {
+            printf("repack:   %-10s -> %-12s %zu case(s)\n", type.c_str(),
+                   g_test_repack_stats.buft_by_type.at(type).c_str(), n->second);
+        } else {
+            printf("repack:   %-10s -> no case repacked\n", type.c_str());
+        }
+    }
+    for (const std::string & reason : reasons) {
+        printf("repack:   skipped %zu node(s): %s\n", g_test_repack_stats.n_skipped_by_reason.at(reason), reason.c_str());
+    }
+
+    bool ok = true;
+    for (const std::string & type : g_test_repack_stats.types_with_repack_path) {
+        if (g_test_repack_stats.n_cases_by_type.find(type) == g_test_repack_stats.n_cases_by_type.end()) {
+            printf("repack: FAIL: type %s has a repack path but no case was repacked\n", type.c_str());
+            ok = false;
+        }
+    }
+    if (g_test_repack_stats.n_cases_repacked == 0) {
+        printf("repack: warning: no case ran repacked, --repack tested nothing for this selection\n");
+    }
+    return ok;
+}
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -1425,6 +1703,85 @@ struct test_case {
         return false;
     }
 
+    struct callback_userdata {
+        bool   ok;
+        test_case * tc;
+        ggml_backend_t backend1;
+        ggml_backend_t backend2;
+    };
+
+    // compare one node output of the backend under test (t1) with the reference backend (t2)
+    static bool compare_callback(int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) {
+        callback_userdata * ud = (callback_userdata *) user_data;
+        const char * bn1 = ggml_backend_name(ud->backend1);
+        const char * bn2 = ggml_backend_name(ud->backend2);
+
+        if (t1->op == GGML_OP_NONE) {
+            // sentinels must be unchanged
+            std::vector<uint8_t> t1_data(ggml_nbytes(t1));
+            std::vector<uint8_t> t2_data(ggml_nbytes(t2));
+            ggml_backend_tensor_get(t1, t1_data.data(), 0, ggml_nbytes(t1));
+            ggml_backend_tensor_get(t2, t2_data.data(), 0, ggml_nbytes(t2));
+
+            if (memcmp(t1_data.data(), t2_data.data(), ggml_nbytes(t1)) != 0) {
+                printf("sentinel mismatch: %s ", t1->name);
+                ud->ok = false;
+                return true;
+            }
+        }
+
+        std::vector<float> f1 = tensor_to_float(t1);
+        std::vector<float> f2 = tensor_to_float(t2);
+
+        for (size_t i = 0; i < f1.size(); i++) {
+            // check for nans
+            if (std::isnan(f1[i]) || std::isnan(f2[i])) {
+                printf("[%s] NaN at index %zu (%s=%f %s=%f) ", ggml_op_desc(t1), i, bn1, f1[i], bn2, f2[i]);
+                ud->ok = false;
+                return true;
+            }
+            // check for infs: both must be inf of the same sign, or both must be finite
+            if (isinf_or_max(f1[i]) || isinf_or_max(f2[i])) {
+                if (isinf_or_max(f1[i]) && isinf_or_max(f2[i])) {
+                    if (std::signbit(f1[i]) != std::signbit(f2[i])) {
+                        printf("[%s] inf sign mismatch: %s=%f %s=%f ", ggml_op_desc(t1), bn1, f1[i], bn2, f2[i]);
+                        ud->ok = false;
+                        return true;
+                    }
+                } else {
+                    printf("[%s] inf mismatch: %s=%f %s=%f ", ggml_op_desc(t1), bn1, f1[i], bn2, f2[i]);
+                    ud->ok = false;
+                    return true;
+                }
+            }
+        }
+
+        double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+        if (err > ud->tc->max_err(ud->backend1)) {
+            printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
+            //for (int i = 0; i < (int) f1.size(); i++) {
+            //    printf("%5d %9.6f %9.6f, diff = %9.6f\n", i, f1[i], f2[i], f1[i] - f2[i]);
+            //}
+            //printf("\n");
+            //exit(1);
+            ud->ok = false;
+        }
+        return true;
+
+        GGML_UNUSED(index);
+    }
+
+    // --repack mode: run the case with the src0 weights of the MUL_MAT / MUL_MAT_ID nodes in the CPU extra
+    // buffer types and compare against the reference path (plain buffers + use_ref).
+    // `handled` is false when nothing can be repacked: the caller then runs the regular comparison.
+    test_status_t eval_repack(ggml_backend_t backend,
+                              ggml_backend_t backend_ref,
+                              ggml_context *  ctx,
+                              ggml_context *  ctx_weights,
+                              ggml_tensor *   out,
+                              printer *       output_printer,
+                              bool &          handled);
+
     test_status_t eval(ggml_backend_t backend1,
                        ggml_backend_t backend2,
                        const char *   op_names_filter,
@@ -1485,6 +1842,17 @@ struct test_case {
             return test_status_t::NOT_SUPPORTED;
         }
 
+        // --repack: put the src0 weights of the MUL_MAT / MUL_MAT_ID nodes into the CPU extra buffer types and
+        // compare against the reference path. Falls back to the regular comparison below when nothing can be
+        // repacked (eval_repack then only records the reason for the summary).
+        if (g_test_repack) {
+            bool handled = false;
+            const test_status_t status = eval_repack(backend1, backend2, ctx.get(), ctx_weights.get(), out, output_printer, handled);
+            if (handled) {
+                return status;
+            }
+        }
+
         // post-graph sentinel
         add_sentinel(ctx.get());
         if (ctx_weights) {
@@ -1524,13 +1892,6 @@ struct test_case {
         }
 
         // compare
-        struct callback_userdata {
-            bool   ok;
-            test_case * tc;
-            ggml_backend_t backend1;
-            ggml_backend_t backend2;
-        };
-
         callback_userdata ud {
             true,
             this,
@@ -1538,71 +1899,11 @@ struct test_case {
             backend2,
         };
 
-        auto callback = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
-            callback_userdata * ud = (callback_userdata *) user_data;
-            const char * bn1 = ggml_backend_name(ud->backend1);
-            const char * bn2 = ggml_backend_name(ud->backend2);
-
-            if (t1->op == GGML_OP_NONE) {
-                // sentinels must be unchanged
-                std::vector<uint8_t> t1_data(ggml_nbytes(t1));
-                std::vector<uint8_t> t2_data(ggml_nbytes(t2));
-                ggml_backend_tensor_get(t1, t1_data.data(), 0, ggml_nbytes(t1));
-                ggml_backend_tensor_get(t2, t2_data.data(), 0, ggml_nbytes(t2));
-
-                if (memcmp(t1_data.data(), t2_data.data(), ggml_nbytes(t1)) != 0) {
-                    printf("sentinel mismatch: %s ", t1->name);
-                    ud->ok = false;
-                    return true;
-                }
-            }
-
-            std::vector<float> f1 = tensor_to_float(t1);
-            std::vector<float> f2 = tensor_to_float(t2);
-
-            for (size_t i = 0; i < f1.size(); i++) {
-                // check for nans
-                if (std::isnan(f1[i]) || std::isnan(f2[i])) {
-                    printf("[%s] NaN at index %zu (%s=%f %s=%f) ", ggml_op_desc(t1), i, bn1, f1[i], bn2, f2[i]);
-                    ud->ok = false;
-                    return true;
-                }
-                // check for infs: both must be inf of the same sign, or both must be finite
-                if (isinf_or_max(f1[i]) || isinf_or_max(f2[i])) {
-                    if (isinf_or_max(f1[i]) && isinf_or_max(f2[i])) {
-                        if (std::signbit(f1[i]) != std::signbit(f2[i])) {
-                            printf("[%s] inf sign mismatch: %s=%f %s=%f ", ggml_op_desc(t1), bn1, f1[i], bn2, f2[i]);
-                            ud->ok = false;
-                            return true;
-                        }
-                    } else {
-                        printf("[%s] inf mismatch: %s=%f %s=%f ", ggml_op_desc(t1), bn1, f1[i], bn2, f2[i]);
-                        ud->ok = false;
-                        return true;
-                    }
-                }
-            }
-
-            double err = ud->tc->err(f1.data(), f2.data(), f1.size());
-            if (err > ud->tc->max_err(ud->backend1)) {
-                printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
-                //for (int i = 0; i < (int) f1.size(); i++) {
-                //    printf("%5d %9.6f %9.6f, diff = %9.6f\n", i, f1[i], f2[i], f1[i] - f2[i]);
-                //}
-                //printf("\n");
-                //exit(1);
-                ud->ok = false;
-            }
-            return true;
-
-            GGML_UNUSED(index);
-        };
-
         std::vector<ggml_tensor *> fused_nodes_to_verify = fusion_test_nodes();
         if (fused_nodes_to_verify.size() == 0 && run_whole_graph()) {
             fused_nodes_to_verify.push_back(out);
         }
-        const bool cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
+        const bool cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, &test_case::compare_callback, &ud,
                                                                run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
                                                                fused_nodes_to_verify.size());
 
@@ -2079,6 +2380,295 @@ struct test_case {
 
 
 // The following is an example showing the bare minimum for creating a test for a GGML op.
+
+// --repack mode: allocate the src0 weights of the MUL_MAT / MUL_MAT_ID nodes in the CPU extra buffer types,
+// like llama-model-loader does for model weights, and compare the repacked kernels against the reference path
+// (plain buffers + use_ref) over the same data.
+test_status_t test_case::eval_repack(ggml_backend_t backend,
+                                    ggml_backend_t backend_ref,
+                                    ggml_context * ctx,
+                                    ggml_context * ctx_weights,
+                                    ggml_tensor * out,
+                                    printer * output_printer,
+                                    bool & handled) {
+    handled = false;
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        // the extra buffer types are a CPU backend feature: only "-b CPU" can test them
+        return test_status_t::OK;
+    }
+    const std::vector<ggml_backend_buffer_type_t> bufts = test_repack_extra_bufts(dev);
+    if (bufts.empty()) {
+        return test_status_t::OK;
+    }
+
+    // the graph built for the regular comparison is the reference graph: plain buffers + reference kernels
+    ggml_build_forward_expand(gf, out);
+    const int n_core = ggml_graph_n_nodes(gf);  // the case's nodes; the sentinels are appended below
+
+    std::vector<test_repack_decision> plan(n_core);
+    int n_matmul = 0;
+    int n_plan   = 0;
+    for (int i = 0; i < n_core; i++) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        n_matmul++;
+        plan[i] = test_repack_check(dev, bufts, ctx, gf, i);
+        n_plan += plan[i].buft != nullptr;
+    }
+
+    // records what was repacked and why not, per case
+    const auto record_reasons = [&]() {
+        std::lock_guard<std::mutex> guard(g_test_repack_stats.mutex);
+        for (int i = 0; i < n_core; i++) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+                continue;
+            }
+            const bool has_path = node->src[0] != nullptr && test_repack_type_has_path(dev, bufts, node->src[0]->type);
+            if (has_path) {
+                g_test_repack_stats.types_with_repack_path.insert(ggml_type_name(node->src[0]->type));
+            }
+            if (!plan[i].reason.empty()) {
+                // distinguish "this type has no repack path at all" from "this op/shape is not supported"
+                const bool no_path = plan[i].reason == TEST_REPACK_NO_BUFT && !has_path;
+                g_test_repack_stats.n_skipped_by_reason[no_path ? "no repack path for this type" : plan[i].reason]++;
+            }
+        }
+    };
+
+    if (n_matmul == 0) {
+        return test_status_t::OK;  // not a MUL_MAT / MUL_MAT_ID case
+    }
+
+    static const bool verbose = getenv("GGML_TEST_REPACK_VERBOSE") != nullptr;
+    if (verbose) {
+        printf("\nrepack: %s(%s)", current_op_name.c_str(), vars().c_str());
+        for (int i = 0; i < n_core; i++) {
+            if (plan[i].path == nullptr && plan[i].reason.empty()) {
+                continue;
+            }
+            printf("\nrepack:   node %d %s: %s", i, ggml_op_name(ggml_graph_node(gf, i)->op),
+                   plan[i].buft != nullptr ? ggml_backend_buft_name(plan[i].buft) : plan[i].reason.c_str());
+        }
+        fflush(stdout);
+    }
+
+    if (n_plan == 0) {
+        // nothing to repack: the regular comparison runs, the reason is reported in the summary
+        {
+            std::lock_guard<std::mutex> guard(g_test_repack_stats.mutex);
+            g_test_repack_stats.n_cases_plain++;
+        }
+        record_reasons();
+        return test_status_t::OK;
+    }
+    handled = true;
+
+    // post-graph sentinel, as the regular comparison adds it
+    add_sentinel(ctx);
+    if (ctx_weights) {
+        add_sentinel(ctx_weights);
+    }
+    const size_t n_sent_ref = sentinels.size();
+
+    // the reference graph nodes: the case, then its sentinels (as the regular comparison does)
+    for (size_t i = 0; i < n_sent_ref; i++) {
+        ggml_graph_add_node(gf, sentinels[i]);
+    }
+    const int n_nodes = ggml_graph_n_nodes(gf);  // case nodes + sentinels
+    plan.resize(n_nodes);                        // the sentinel entries stay empty
+
+    // build the repack graph: the same case, built a second time
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
+        /* .mem_base = */ NULL,
+        /* .no_alloc = */ true,
+    };
+    ggml_context_ptr ctx_rep(ggml_init(params));
+    ggml_context_ptr ctx_weights_rep(use_weight_context() ? ggml_init(params) : nullptr);
+    if (ctx_rep == nullptr || (use_weight_context() && ctx_weights_rep == nullptr)) {
+        printf("repack: failed to create the second graph context ");
+        return test_status_t::FAIL;
+    }
+    add_sentinel(ctx_rep.get());
+    if (ctx_weights_rep) {
+        add_sentinel(ctx_weights_rep.get());
+    }
+    ggml_tensor * out_rep = build_graph(ctx_rep.get(), ctx_weights_rep.get());
+    add_sentinel(ctx_rep.get());
+    if (ctx_weights_rep) {
+        add_sentinel(ctx_weights_rep.get());
+    }
+    const size_t n_sent_rep = sentinels.size();
+
+    if (n_sent_rep - n_sent_ref != n_sent_ref) {
+        printf("repack: the second graph has a different number of sentinels ");
+        return test_status_t::FAIL;
+    }
+
+    ggml_cgraph * gf_rep = ggml_new_graph(ctx_rep.get());
+    ggml_build_forward_expand(gf_rep, out_rep);
+    for (size_t i = n_sent_ref; i < n_sent_rep; i++) {
+        ggml_graph_add_node(gf_rep, sentinels[i]);
+    }
+
+    if (ggml_graph_n_nodes(gf_rep) != n_nodes) {
+        printf("repack: the second graph has a different number of nodes (%d vs %d) ", ggml_graph_n_nodes(gf_rep), n_nodes);
+        return test_status_t::FAIL;
+    }
+    for (int i = 0; i < n_nodes; i++) {
+        ggml_tensor * t_ref = ggml_graph_node(gf, i);
+        ggml_tensor * t_rep = ggml_graph_node(gf_rep, i);
+        if (t_ref->op != t_rep->op || !test_same_layout(t_ref, t_rep)) {
+            printf("repack: node %d has a different layout in the second graph ", i);
+            return test_status_t::FAIL;
+        }
+    }
+
+    // allocate the weights in their extra buffer types, one buffer per tensor so that a tensor the buffer type
+    // refuses can fall back to the plain buffer
+    std::vector<ggml_backend_buffer_ptr> bufs_repack;
+    std::unordered_map<ggml_tensor *, int> repacked;
+    std::unordered_map<std::string, std::string> buft_of_type;  // ggml type name -> extra buffer type name
+    int n_repacked = 0;
+    for (int i = 0; i < n_nodes; i++) {
+        if (plan[i].buft == nullptr) {
+            continue;
+        }
+        ggml_tensor * node_rep = ggml_graph_node(gf_rep, i);
+        ggml_tensor * w        = node_rep->src[0];
+        if (repacked.find(w) != repacked.end()) {
+            continue;  // the same weight is the src0 of more than one node
+        }
+
+        ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(plan[i].buft, ggml_backend_buft_get_alloc_size(plan[i].buft, w)));
+        const ggml_status alloc_status = buf == nullptr ? GGML_STATUS_ALLOC_FAILED :
+                                         ggml_backend_tensor_alloc(buf.get(), w, ggml_backend_buffer_get_base(buf.get()));
+        if (alloc_status != GGML_STATUS_SUCCESS) {
+            w->buffer = nullptr;
+            w->data   = nullptr;
+            w->extra  = nullptr;
+            plan[i].buft   = nullptr;
+            plan[i].reason = "failed to allocate the extra buffer";
+            continue;
+        }
+        if (w->extra == nullptr || !ggml_backend_dev_supports_op(dev, node_rep)) {
+            // no repack path after all (e.g. a row count the kernel cannot handle): keep the plain buffer
+            w->buffer = nullptr;
+            w->data   = nullptr;
+            w->extra  = nullptr;
+            buf.reset();
+            plan[i].buft   = nullptr;
+            plan[i].reason = "the extra buffer type refused the tensor";
+            continue;
+        }
+        repacked[w] = i;
+        n_repacked++;
+        buft_of_type[ggml_type_name(w->type)] = ggml_backend_buft_name(plan[i].buft);
+        bufs_repack.push_back(std::move(buf));
+    }
+
+    // the reference graph: everything in the plain CPU buffer, computed with the reference kernels (use_ref)
+    ggml_backend_buffer_ptr buf_w_ref;
+    ggml_backend_buffer_ptr buf_ref;
+    ggml_backend_buffer_ptr buf_w_rep;
+    ggml_backend_buffer_ptr buf_rep;
+
+    if (ctx_weights && !test_repack_all_allocated(ctx_weights)) {
+        buf_w_ref.reset(ggml_backend_alloc_ctx_tensors(ctx_weights, backend_ref));
+        if (buf_w_ref == nullptr) {
+            printf("repack: failed to allocate the reference weight tensors ");
+            return test_status_t::FAIL;
+        }
+        ggml_backend_buffer_set_usage(buf_w_ref.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    if (!test_repack_all_allocated(ctx)) {
+        buf_ref.reset(ggml_backend_alloc_ctx_tensors(ctx, backend_ref));
+        if (buf_ref == nullptr) {
+            printf("repack: failed to allocate the reference tensors ");
+            return test_status_t::FAIL;
+        }
+    }
+
+    // the repack graph: the remaining tensors in the plain CPU buffer
+    if (ctx_weights_rep && !test_repack_all_allocated(ctx_weights_rep.get())) {
+        buf_w_rep.reset(ggml_backend_alloc_ctx_tensors(ctx_weights_rep.get(), backend));
+        if (buf_w_rep == nullptr) {
+            printf("repack: failed to allocate the repack weight tensors ");
+            return test_status_t::FAIL;
+        }
+        ggml_backend_buffer_set_usage(buf_w_rep.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    if (!test_repack_all_allocated(ctx_rep.get())) {
+        buf_rep.reset(ggml_backend_alloc_ctx_tensors(ctx_rep.get(), backend));
+        if (buf_rep == nullptr) {
+            printf("repack: failed to allocate the repack tensors ");
+            return test_status_t::FAIL;
+        }
+    }
+
+    // randomize the reference tensors, then copy the same data over: set_tensor on a tensor in an extra buffer
+    // type is what performs the repack (exactly as when a model is loaded)
+    initialize_tensors(ctx);
+    if (ctx_weights) {
+        initialize_tensors(ctx_weights);
+    }
+    if (!test_repack_copy_ctx(ctx_rep.get(), ctx) ||
+        (ctx_weights && !test_repack_copy_ctx(ctx_weights_rep.get(), ctx_weights))) {
+        return test_status_t::FAIL;
+    }
+
+    const ggml_status status_ref = ggml_backend_graph_compute(backend_ref, gf);
+    const ggml_status status_rep = ggml_backend_graph_compute(backend, gf_rep);
+    if (status_ref != GGML_STATUS_SUCCESS || status_rep != GGML_STATUS_SUCCESS) {
+        printf("repack: graph compute failed (reference: %s, repacked: %s) ", ggml_status_to_string(status_ref),
+               ggml_status_to_string(status_rep));
+        return test_status_t::FAIL;
+    }
+
+    callback_userdata ud {
+        true,
+        this,
+        backend,
+        backend_ref,
+    };
+    for (int i = 0; i < n_nodes && ud.ok; i++) {
+        ggml_tensor * t_ref = ggml_graph_node(gf, i);
+        ggml_tensor * t_rep = ggml_graph_node(gf_rep, i);
+        if (ggml_is_view_op(t_ref->op)) {
+            continue;
+        }
+        compare_callback(i, t_rep, t_ref, &ud);
+    }
+
+    // stats: cases per src0 type are what the summary reports
+    {
+        std::lock_guard<std::mutex> guard(g_test_repack_stats.mutex);
+        g_test_repack_stats.n_cases_repacked++;
+        g_test_repack_stats.n_tensors += n_repacked;
+        std::set<std::string> case_types;
+        for (const auto & it : repacked) {
+            const std::string type = ggml_type_name(it.first->type);
+            g_test_repack_stats.buft_by_type[type] = buft_of_type.at(type);
+            case_types.insert(type);
+        }
+        for (const std::string & type : case_types) {
+            g_test_repack_stats.n_cases_by_type[type]++;
+        }
+    }
+    record_reasons();
+
+    const bool       passed = ud.ok;
+    const test_result result(ggml_backend_name(backend), current_op_name, vars(), "test", true, passed,
+                             passed ? "" : "repack compare failed");
+    print_test_result_locked(output_printer, result);
+
+    return passed ? test_status_t::OK : test_status_t::FAIL;
+}
 
 // GGML_OP_EXAMPLE
 struct test_example : public test_case {
@@ -18062,9 +18652,12 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
             ran_any = false;
         }
 
+        // --repack: report how many cases actually ran with repacked weights (a silently non-repacked run is visible)
+        const bool repack_ok = !g_test_repack || print_repack_summary();
+
         const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter, params_filter, test_file_path);
 
-        return n_ok == tests_run && slice_ok && ran_any;
+        return n_ok == tests_run && slice_ok && ran_any && repack_ok;
     }
 
     if (mode == MODE_GRAD) {
@@ -18210,12 +18803,15 @@ static void usage(char ** argv) {
     printf("  --show-coverage             show test coverage\n");
     printf("  --test-file <path>          read test operators from a test file generated by test-export-graph-ops\n");
     printf("  -j <n>                      run tests using <n> parallel worker threads (default: 1, test mode only)\n\n");
+    printf("  --repack                    test the CPU backend's repacked kernels: allocate the src0 weights of\n");
+    printf("                              MUL_MAT/MUL_MAT_ID cases in the CPU extra buffer types (env: GGML_TEST_REPACK=1)\n\n");
     printf("Examples:\n");
     printf("  %s -j 8\n", argv[0]);
     printf("  %s -o ADD,MUL_MAT\n", argv[0]);
     printf("  %s -o ADD -p 'type=f16.*perm1=0'\n", argv[0]);
     printf("  %s -b MTL0 -o 'DSV4.*'\n", argv[0]);
     printf("  %s -b CUDA0 -o 'ADD(type=f16,ne=[1,1,1,1],nr=[32,1,1,1],nf=1,perm1=0,src_overlap=0)'\n", argv[0]);
+    printf("  %s -b CPU --repack -o MUL_MAT -p 'type_a=mxfp4'\n", argv[0]);
     printf("  %s perf -o 'MUL_MAT.*'\n", argv[0]);
 }
 
@@ -18227,6 +18823,12 @@ int main(int argc, char ** argv) {
     const char * params_filter = nullptr;
     const char * test_file_path = nullptr;
     int parallel_workers = test_parallel_workers(1);
+
+    // --repack mode: also enabled with GGML_TEST_REPACK=1 (see the repack section in section 1)
+    {
+        const char * env = getenv("GGML_TEST_REPACK");
+        g_test_repack = env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0;
+    }
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "test") == 0) {
@@ -18281,6 +18883,8 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--repack") == 0) {
+            g_test_repack = true;
         } else if (strcmp(argv[i], "-j") == 0) {
             if (i + 1 < argc) {
                 parallel_workers = atoi(argv[++i]);
@@ -18300,6 +18904,18 @@ int main(int argc, char ** argv) {
 
     // load and enumerate backends
     ggml_backend_load_all();
+
+    if (g_test_repack) {
+        if (mode != MODE_TEST) {
+            printf("repack: --repack only applies to the test mode, ignoring it\n");
+            g_test_repack = false;
+        } else {
+            printf("repack: --repack: MUL_MAT/MUL_MAT_ID weights go into the CPU extra buffer types\n");
+            if (backend_filter == nullptr) {
+                printf("repack: --repack needs the CPU backend under test, add -b CPU\n");
+            }
+        }
+    }
 
     if (backend_filter != NULL) {
         bool found = false;

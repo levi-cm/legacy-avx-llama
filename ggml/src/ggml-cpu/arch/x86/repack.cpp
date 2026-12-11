@@ -6572,6 +6572,148 @@ void ggml_gemv_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, s
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// MXFP4 R4 SNB prompt-processing GEMM (task 030). Same weight layout and activation buffer as the GEMV above; design,
+// port ledger, tile shapes and uiCA numbers: docs/research/kernel-mxfp4-pp.md.
+//
+// Per 4-row group the weights of one block (64 bytes = 4 rows x 32 k) are decoded once (4 loads, 8 pand, 4 psrlw,
+// 8 pshufb) and reused by all columns of the tile, so the nibble unpack is paid once per NC*32 weights instead of once
+// per 4*32 as in the 4-column GEMV chunking, and the weight stream is walked once per column chunk instead of
+// ncols/4 times. Two columns share one 256-bit float accumulator (lanes 0-3 = column 2cp, 4-7 = column 2cp+1), which
+// halves the vmulps/isum->float cost: 11 p0 uops per 128 weights x column (8 pmaddubsw + 2 pmaddwd + 1 float op)
+// versus 12 for the GEMV, and 11.5 once the unpack is amortised over 8 columns. SNB's int16 saturation forces the two
+// pmaddwd: 4 chained pmaddubsw are 4*2*24*127 = 24384, 8 would overflow int16.
+// ---------------------------------------------------------------------------------------------------------------
+
+// one decoded weight block: l* = low nibbles (k-quads 0..3), h* = high nibbles (k-quads 4..7), LUT + 12 -> 0..24
+struct mxfp4_r4_snb_w8 {
+    __m128i l0, l1, l2, l3, h0, h1, h2, h3;
+};
+
+static inline mxfp4_r4_snb_w8 mxfp4_r4_snb_decode(const uint8_t * GGML_RESTRICT q, const __m128i lut, const __m128i m4) {
+    const __m128i a0 = _mm_loadu_si128((const __m128i *) (q + 0));
+    const __m128i a1 = _mm_loadu_si128((const __m128i *) (q + 16));
+    const __m128i a2 = _mm_loadu_si128((const __m128i *) (q + 32));
+    const __m128i a3 = _mm_loadu_si128((const __m128i *) (q + 48));
+    mxfp4_r4_snb_w8 w;
+    w.l0 = _mm_shuffle_epi8(lut, _mm_and_si128(a0, m4));
+    w.l1 = _mm_shuffle_epi8(lut, _mm_and_si128(a1, m4));
+    w.l2 = _mm_shuffle_epi8(lut, _mm_and_si128(a2, m4));
+    w.l3 = _mm_shuffle_epi8(lut, _mm_and_si128(a3, m4));
+    w.h0 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(a0, 4), m4));
+    w.h1 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(a1, 4), m4));
+    w.h2 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(a2, 4), m4));
+    w.h3 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(a3, 4), m4));
+    return w;
+}
+
+// 4 chained pmaddubsw + one pmaddwd -> int32 x 4 (one lane per row), for one half of a block (16 of the 32 k-values)
+template <int H>
+static inline __m128i mxfp4_r4_snb_half(const mxfp4_r4_snb_w8 & w, const uint8_t * GGML_RESTRICT y, const __m128i ones) {
+    const __m128i * yq = (const __m128i *) (y + 64 * H);
+    const __m128i s01 = _mm_add_epi16(_mm_maddubs_epi16(H == 0 ? w.l0 : w.h0, _mm_load_si128(yq + 0)),
+                                      _mm_maddubs_epi16(H == 0 ? w.l1 : w.h1, _mm_load_si128(yq + 1)));
+    const __m128i s23 = _mm_add_epi16(_mm_maddubs_epi16(H == 0 ? w.l2 : w.h2, _mm_load_si128(yq + 2)),
+                                      _mm_maddubs_epi16(H == 0 ? w.l3 : w.h3, _mm_load_si128(yq + 3)));
+    return _mm_madd_epi16(_mm_add_epi16(s01, s23), ones);
+}
+
+static inline __m128i mxfp4_r4_snb_block(const mxfp4_r4_snb_w8 & w, const uint8_t * GGML_RESTRICT y,
+                                         const __m128i ones) {
+    return _mm_add_epi32(mxfp4_r4_snb_half<0>(w, y, ones), mxfp4_r4_snb_half<1>(w, y, ones));
+}
+
+// E8M0 of one block x 4 rows -> fp32 bits e' << 23 = 2^(e-128) (byte tricks, no p0 uops)
+static inline __m128 mxfp4_r4_snb_dx(const uint8_t * GGML_RESTRICT es) {
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i e8   = _mm_cvtsi32_si128(*(const int32_t *) es);
+    const __m128i e16  = _mm_avg_epu16(_mm_unpacklo_epi8(zero, e8), zero);
+    return _mm_castsi128_ps(_mm_unpacklo_epi16(zero, e16));
+}
+
+// 4 rows x 2*NCP columns, two columns per ymm accumulator: lanes 0-3 = column 2cp, lanes 4-7 = column 2cp+1.
+// Pairing columns (rather than two row groups) keeps the register set at 8 weight + NCP accumulator + 2 int32
+// temporaries, so 8 columns per weight pass fit in the 16 xmm/ymm registers and the nibble unpack is amortised over
+// 8 instead of 4 columns: 11.5 p0 uops per 128 weights x column instead of 12 for the 4-column GEMV.
+template <int NCP>
+static void gemm_mxfp4_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x, size_t gstride,
+                              const void * const * vy, float * const * s) {
+    const int nb = n / QK_MXFP4;
+
+    const __m128i lut  = _mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);  // kvalues_mxfp4 + 12
+    const __m128i m4   = _mm_set1_epi8(0x0f);
+    const __m128i ones = _mm_set1_epi16(1);
+
+    for (int g = 0; g < ngroups; ++g) {
+        const uint8_t * qs = x + (size_t) g * gstride;
+        const uint8_t * es = qs + (size_t) nb * 64;
+
+        const uint8_t * yp[2 * NCP];  // activation pairs, GGML_MXFP4_R4_SNB_ACT_PAIR bytes each
+        __m256 acc[NCP];
+        MXFP4_R4_SNB_UNROLL
+        for (int cp = 0; cp < NCP; ++cp) {
+            yp[2 * cp + 0] = (const uint8_t *) vy[2 * cp + 0];
+            yp[2 * cp + 1] = (const uint8_t *) vy[2 * cp + 1];
+            acc[cp]        = _mm256_setzero_ps();
+        }
+
+        for (int b = 0; b < nb; b += 2) {
+            MXFP4_R4_SNB_UNROLL
+            for (int h = 0; h < 2; ++h) {
+                if (b + h >= nb) {
+                    break;
+                }
+#if GGML_MXFP4_R4_SNB_PREFETCH > 0
+                _mm_prefetch((const char *) (qs + 64 * (b + h)) + GGML_MXFP4_R4_SNB_PREFETCH, _MM_HINT_T0);
+#endif
+                const mxfp4_r4_snb_w8 w = mxfp4_r4_snb_decode(qs + 64 * (b + h), lut, m4);
+                const __m128 dxr = mxfp4_r4_snb_dx(es + 4 * (b + h));
+                const __m256 dx  = _mm256_insertf128_ps(_mm256_castps128_ps256(dxr), dxr, 1);
+                MXFP4_R4_SNB_UNROLL
+                for (int cp = 0; cp < NCP; ++cp) {
+                    // per block of a pair: yq at +0/+128, yd at +256/+272, ys at +288/+304
+                    const uint8_t * ya = yp[2 * cp + 0] + 128 * h;
+                    const uint8_t * yb = yp[2 * cp + 1] + 128 * h;
+                    const __m128i ia = _mm_sub_epi32(mxfp4_r4_snb_block(w, ya, ones),
+                                                     _mm_load_si128((const __m128i *) (yp[2 * cp + 0] + 288 + 16 * h)));
+                    const __m128i ib = _mm_sub_epi32(mxfp4_r4_snb_block(w, yb, ones),
+                                                     _mm_load_si128((const __m128i *) (yp[2 * cp + 1] + 288 + 16 * h)));
+                    const __m256 fi = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(ia), ib, 1));
+                    const __m256 dy = _mm256_insertf128_ps(
+                        _mm256_castps128_ps256(_mm_load_ps((const float *) (yp[2 * cp + 0] + 256 + 16 * h))),
+                        _mm_load_ps((const float *) (yp[2 * cp + 1] + 256 + 16 * h)), 1);
+                    acc[cp] = _mm256_add_ps(acc[cp], _mm256_mul_ps(fi, _mm256_mul_ps(dx, dy)));
+                }
+            }
+            MXFP4_R4_SNB_UNROLL
+            for (int c = 0; c < 2 * NCP; ++c) {
+                yp[c] += GGML_MXFP4_R4_SNB_ACT_PAIR;
+                MXFP4_R4_SNB_OPAQUE(yp[c]);
+            }
+        }
+
+        MXFP4_R4_SNB_UNROLL
+        for (int cp = 0; cp < NCP; ++cp) {
+            _mm_storeu_ps(s[2 * cp + 0] + 4 * g, _mm256_castps256_ps128(acc[cp]));
+            _mm_storeu_ps(s[2 * cp + 1] + 4 * g, _mm256_extractf128_ps(acc[cp], 1));
+        }
+    }
+}
+
+// 2..8 columns, even only (the caller runs the GEMV for an odd trailing column)
+void ggml_gemm_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s) {
+    assert(n % QK_MXFP4 == 0);
+    assert(ncols >= 2 && ncols % 2 == 0);
+    const uint8_t * x = (const uint8_t *) vx;
+    switch (ncols) {
+        case 2: gemm_mxfp4_r4_snb<1>(n, ngroups, x, gstride, vy, s); break;
+        case 4: gemm_mxfp4_r4_snb<2>(n, ngroups, x, gstride, vy, s); break;
+        case 6: gemm_mxfp4_r4_snb<3>(n, ngroups, x, gstride, vy, s); break;
+        case 8: gemm_mxfp4_r4_snb<4>(n, ngroups, x, gstride, vy, s); break;
+        default: GGML_ABORT("ggml_gemm_mxfp4_r4_snb: ncols must be even and 2..8");
+    }
+}
+
 #endif // __AVX__ && !__AVX2__
 
 // ---------------------------------------------------------------------------------------------------------------
