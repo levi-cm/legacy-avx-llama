@@ -190,6 +190,13 @@ class snb_q8_0_extra_buffer_type : public ggml::cpu::extra_buffer_type {
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
 
+        // --numa replicate (#18) / expert row-sharding (#29): dense Q8_0 weights must go to CPU_NUMA_REPL so every
+        // node reads a local copy. This buffer type is registered before the NUMA ones, so it has to step aside or
+        // the replicate mode silently loses ~45 % of DSV4.1's bytes to cross-socket reads. NUMA-aware repacked
+        // layouts are task 040.
+        if (ggml_cpu_numa_repl_n > 0) {
+            return false;
+        }
         if (!snb_q8_0_in_our_buffer(src0)) {
             return false;
         }
