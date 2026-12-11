@@ -239,6 +239,8 @@ overlap). Task 009 (hierarchical barrier) is the companion to this one.
    the env policy; consume planner v2 (024) holder lists for experts ×2 + least-loaded dispatch.
 3. Explicit interleave (or node-row) placement for x1 tensors instead of relying on
    `numactl --interleave=all`; KV-cache placement (positions per node, SWA ring replicated).
+   **Done in task 055** (`docs/research/kv-placement.md`): KV caches replicated per node (`CPU_NUMA_KV`), the
+   Engram table row-sharded by node (`CPU_NUMA_ROWS`).
 4. Replicas of repacked layouts once task 008 adds SNB repack types.
 5. Per-node budget check before allocating replicas (fail early with a plan, not an OOM).
 6. Thread→node mapping assumes `ith % n`; threadpools with explicit CPU masks (`--cpu-mask`) bypass
