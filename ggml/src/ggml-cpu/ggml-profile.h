@@ -44,8 +44,8 @@ int64_t ggml_cpu_prof_stamp(void);
 // `node` is the node whose op actually executed (the fused one when ops were fused).
 void ggml_cpu_prof_node(int ith, int slot, const struct ggml_tensor * node, int64_t t0);
 
-// Called by thread 0 after the graph's last barrier: folds the recorded times into the aggregates.
-void ggml_cpu_prof_graph_finish(int ith);
+// Called by thread 0 after the workers finish: folds the recorded times into the aggregates.
+void ggml_cpu_prof_graph_finish(void);
 
 // Writes <path>.json and <path>.md (path without the extension; ".json" is stripped).
 // Returns 0 on success, 1 if nothing was written.
