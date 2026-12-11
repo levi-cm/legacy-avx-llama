@@ -284,28 +284,25 @@ static bool check_batch_invariance(test_ctx & tc, int64_t k, int64_t n, int64_t 
     if (ok) {
         const std::vector<uint8_t> wq = random_q4_K(k, n);
         ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
-        const std::vector<float> v = random_f32(k);
-        std::vector<float> xmv(k * m);
-        for (int64_t c = 0; c < m; ++c) {
-            memcpy(xmv.data() + c * k, v.data(), k * sizeof(float));  // identical columns
-        }
-        ggml_backend_tensor_set(x1, v.data(),    0, v.size() * sizeof(float));
+        const std::vector<float> xmv = random_f32(k * m);
         ggml_backend_tensor_set(xm, xmv.data(),  0, xmv.size() * sizeof(float));
 
-        auto compute = [&](ggml_tensor * op) {
-            ggml_cgraph * gf = ggml_new_graph(ctx);
-            ggml_build_forward_expand(gf, op);
-            GGML_ASSERT(ggml_backend_graph_compute(tc.backend, gf) == GGML_STATUS_SUCCESS);
-            std::vector<float> out(ggml_nelements(op));
-            ggml_backend_tensor_get(op, out.data(), 0, out.size() * sizeof(float));
-            return out;
-        };
-        const std::vector<float> o1 = compute(op1);
-        const std::vector<float> om = compute(opm);
+        ggml_cgraph * gm = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gm, opm);
+        GGML_ASSERT(ggml_backend_graph_compute(tc.backend, gm) == GGML_STATUS_SUCCESS);
+        std::vector<float> om(n * m);
+        ggml_backend_tensor_get(opm, om.data(), 0, om.size() * sizeof(float));
+
+        ggml_cgraph * g1 = ggml_new_graph(ctx);
+        ggml_build_forward_expand(g1, op1);
+        std::vector<float> o1(n);
         int64_t n_diff = 0;
         for (int64_t c = 0; c < m; ++c) {
+            ggml_backend_tensor_set(x1, xmv.data() + c * k, 0, k * sizeof(float));
+            GGML_ASSERT(ggml_backend_graph_compute(tc.backend, g1) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(op1, o1.data(), 0, n * sizeof(float));
             for (int64_t r = 0; r < n; ++r) {
-                if (om[c * n + r] != o1[r]) {
+                if (memcmp(&om[c * n + r], &o1[r], sizeof(float)) != 0) {
                     n_diff++;
                 }
             }
@@ -424,7 +421,10 @@ int main(int argc, char ** argv) {
         tally(run_case(tc, true, 512, 36, t, 1, 3, 3, 3, false, true));
     }
 
-    // spec-decoding batch invariance: m = 1..17 must match m = 1 bit for bit (the > 4 column chunking too)
+    // Cover every speculative batch width, including four-column chunks with distinct inputs and all tails.
+    for (int64_t m = 1; m <= 16; ++m) {
+        tally(check_batch_invariance(tc, 768, 36, m));
+    }
     tally(check_batch_invariance(tc, 1536, 576, 2));
     tally(check_batch_invariance(tc, 1536, 576, 9));
     tally(check_batch_invariance(tc, 1024, 128, 16));
