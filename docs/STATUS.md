@@ -5,6 +5,12 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **060 merged (#49)**: Q4_K R4 and Q4_0 / IQ4_NL / IQ4_XS R4 opt in to #42's NUMA layout interface (node replicas for
+  dense, row-shards for experts, own kernels incl. #39's PP GEMM); logits byte-identical NUMA off vs on (6 comparisons), SDE + QEMU.
+  This is #48's top TG lever for GLM-5.3 (+55 % modelled). Q6_K → task 069. Gated with #35 (combo PASS, SDE 576/576).
+- 2026-12-11 · **037 merged (#35)**: GLM-DSA long-context decode — FA now walks the sparse mask's finite columns (per-thread column
+  list from `ggml_flash_attn_ext_set_n_kv_max`'s hint, ascending order → bit-identical) instead of all KV cells: 654 M → 20 M loop
+  iterations/token at 128K (32×), attention+indexer bytes 1.82 GB → 0.54 GB/token. Bit-identical logits over 4K + 16K decode steps.
 - 2026-12-11 · **059 merged (#47)**: `GGML_OP_DSV4_HC_MIX` — one CPU node per DSV4.1 mHC mixes chain (F32 RMSNorm → `hc_fn` GEMV →
   pre/post affine + exact sigmoid/scale + Sinkhorn), packed `[24, n_tokens]` output with strided views; small batches keep the original
   dot order (48 half-accumulator jobs/token, bit-exact ≤ 16 tokens), large batches token-local (≤ 2e-5 vs the GEMM-based unfused path).
@@ -329,7 +335,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 034 q6_K-tg-kernel | pi | #31 | **merged** |
 | 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
 | 036 multi-stream-serving | pi | #30 | **merged** |
-| 037 glm-dsa-long-context | pi | #35 | gating (combo with #49) |
+| 037 glm-dsa-long-context | pi | #35 | **merged** |
 | 038 op-profile-for-kit | pi | #36 | **merged** |
 | 039 long-prefill (Opus) | claude | #34 | **merged** |
 | 040 numa-aware-repack (Opus) | claude | #42 | **merged** |
@@ -338,7 +344,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 043 q8_0-pp-gemm | – | – | starting |
 | 045 iq4-q4_0-pp-gemm | pi | #39 | **merged** |
 | 046 fa-prefill-residual | – | – | starting |
-| 048 indexer-prefill-gemm | – | – | starting |
+| 048 indexer-prefill-gemm | pi | #50 | gating (combo with 072) |
 | 049 prefix-cache | pi | #38 | **merged** |
 | 050 dsv41-drift (Opus) | claude | #43 | **merged** (not a bug) |
 | 051 expert-prefetch (Opus) | claude | #40 | **merged** (docs/model; no code) |
@@ -346,7 +352,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 056 numa-review (Opus) | – | – | starting |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
-| 060 r4-numa-opt-in (Sol) | codex | #49 | gating (combo with #35) |
+| 060 r4-numa-opt-in (Sol) | codex | #49 | **merged** |
 | 061 tbo-subset-trim (Codex) | codex | #44 | **merged** |
 | 062 mla-kshift (Codex) | codex | #46 | **merged** (review edit) |
 | 063 router-topk-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
@@ -355,10 +361,10 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 066 rmsnorm-quant-fusion (Codex) | codex | – | **stopped** (< 1 %, #48) |
 | 067 numa-plan-at-load (Sol) | codex | – | running |
 | 068 q4k-pp-gemm (Sol) | codex | – | starting |
-| 069 q6k-numa-opt-in (Sol) | – | – | spec; after #49 |
+| 069 q6k-numa-opt-in (Sol) | codex | – | starting |
 | 070 indexer-tg-tiling (Sol) | codex | – | starting |
-| 071 numa-spec-invariance (Sol) | – | – | spec; after #49 |
-| 072 engram-mxfp8-e2e (Sol) | codex | – | running (retry: 1st run idled) |
+| 071 numa-spec-invariance (Sol) | codex | – | starting |
+| 072 engram-mxfp8-e2e (Sol) | codex → orchestrator | – | gating (Sol run stopped by OpenAI cyber filter after its tests passed) |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
