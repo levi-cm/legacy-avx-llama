@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://github.com/levi-cm/legacy-avx-llama/tools/snb-tune/profile.schema.json",
-  "title": "llama-snb-tune profile (schema v1)",
-  "description": "Machine profile written by llama-snb-tune. Loaded by the engine; future tasks may only add fields. See tools/snb-tune/PROFILE.md.",
+  "title": "llama-snb-tune profile (schema v2)",
+  "description": "Machine profile written by llama-snb-tune. Loaded by the engine (--tune-profile / LLAMA_TUNE_PROFILE); future tasks may only add fields. Schema v1 files (no `tuning` section) stay valid. See tools/snb-tune/PROFILE.md.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -20,7 +20,7 @@
     "warnings"
   ],
   "properties": {
-    "schema": { "enum": [1] },
+    "schema": { "enum": [1, 2] },
     "tool_version": { "type": "string" },
     "timestamp": { "type": "string" },
     "mode": { "enum": ["quick", "dev"] },
@@ -42,13 +42,15 @@
     "latency_ns": { "$ref": "#/definitions/matrix" },
     "latency_meta": { "$ref": "#/definitions/latency_meta" },
     "barrier_ns": { "$ref": "#/definitions/barrier_ns" },
+    "tuning": { "$ref": "#/definitions/tuning" },
     "selftest": {
       "type": "object",
       "additionalProperties": false,
       "required": ["read_reduce", "barrier_rounds"],
       "properties": {
         "read_reduce": { "enum": ["ok", "fail"] },
-        "barrier_rounds": { "enum": ["ok", "fail"] }
+        "barrier_rounds": { "enum": ["ok", "fail"] },
+        "tg_kernel": { "enum": ["ok", "fail"] }
       }
     },
     "timing": {
@@ -359,6 +361,100 @@
             }
           }
         }
+      }
+    },
+    "tuning": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Schema v2 (task 033): the choices the engine applies, with the measurements they were made from.",
+      "required": [
+        "timestamp",
+        "threads_per_node",
+        "ht_tg",
+        "ht_pp",
+        "numa_mode",
+        "barrier",
+        "prefetch_bytes",
+        "tg",
+        "prefetch",
+        "why"
+      ],
+      "properties": {
+        "timestamp": { "type": "string" },
+        "threads_per_node": { "type": "integer", "minimum": 0 },
+        "ht_tg": { "enum": [-1, 0, 1] },
+        "ht_pp": { "enum": [-1, 0, 1] },
+        "pp_threads_per_node": { "type": "integer", "minimum": 0 },
+        "numa_mode": { "type": ["string", "null"], "enum": [null, "distribute", "replicate", "isolate", "numactl"] },
+        "barrier": { "type": ["string", "null"], "enum": [null, "flat", "hier"] },
+        "prefetch_bytes": { "type": "integer", "minimum": -1 },
+        "tg": { "$ref": "#/definitions/tuning_tg" },
+        "barrier_at": { "$ref": "#/definitions/tuning_barrier" },
+        "prefetch": { "$ref": "#/definitions/tuning_prefetch" },
+        "why": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "tuning_tg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["weights_bytes", "k", "columns", "thread_counts", "kernel_selftest_ok", "points"],
+      "properties": {
+        "weights_bytes": { "type": "integer", "minimum": 0 },
+        "k": { "type": "integer", "minimum": 0 },
+        "columns": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 1 } },
+        "thread_counts": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 1 } },
+        "kernel_selftest_ok": { "type": "boolean" },
+        "points": { "type": "array", "items": { "$ref": "#/definitions/tuning_tg_point" } },
+        "all_nodes": { "$ref": "#/definitions/tuning_tg_point" }
+      }
+    },
+    "tuning_tg_point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["threads", "columns", "ht", "weights_per_s", "gbs"],
+      "properties": {
+        "node": { "type": "integer", "minimum": 0 },
+        "threads": { "type": "integer", "minimum": 1 },
+        "threads_per_node": { "type": "integer", "minimum": 1 },
+        "cores": { "type": "integer", "minimum": 1 },
+        "ht": { "type": "boolean" },
+        "columns": { "type": "integer", "minimum": 1 },
+        "reps": { "type": "integer", "minimum": 0 },
+        "weights_per_s": { "type": "number", "minimum": 0 },
+        "gbs": { "type": "number", "minimum": 0 },
+        "seconds": { "type": "number", "minimum": 0 },
+        "weights": { "type": "integer", "minimum": 0 },
+        "bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "tuning_barrier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["threads", "flat_ns", "hier_ns"],
+      "properties": {
+        "threads": { "type": "integer", "minimum": 2 },
+        "flat_ns": { "type": "number", "minimum": 0 },
+        "hier_ns": { "type": "number", "minimum": 0 }
+      }
+    },
+    "tuning_prefetch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["swept", "best_bytes", "points"],
+      "properties": {
+        "swept": { "type": "boolean" },
+        "best_bytes": { "type": "integer", "minimum": -1 },
+        "points": { "type": "array", "items": { "$ref": "#/definitions/tuning_prefetch_point" } }
+      }
+    },
+    "tuning_prefetch_point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bytes", "weights_per_s", "gbs"],
+      "properties": {
+        "bytes": { "type": "integer", "minimum": 0 },
+        "weights_per_s": { "type": "number", "minimum": 0 },
+        "gbs": { "type": "number", "minimum": 0 }
       }
     }
   }
