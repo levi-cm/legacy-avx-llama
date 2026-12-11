@@ -1,4 +1,4 @@
-# `llama-snb-tune` profile JSON — schema v1
+# `llama-snb-tune` profile JSON — schema v2
 
 `llama-snb-tune` measures the machine it runs on and writes one JSON file. The engine turns this
 into its NUMA placement plan and kernel-variant choices (later tasks); the field kit runs it as its
@@ -10,12 +10,17 @@ llama-snb-tune --quick --out profile.json          # field kit: <= 5 min on the 
 llama-snb-tune --dev --max-threads 2 --out p.json  # dev host: tiny buffers, < 30 s
 llama-snb-tune --deep                              # placeholder, prints "not implemented yet"
 llama-snb-tune --no-bench --sysfs-root DIR --out p.json   # topology/knobs only (tests)
+llama-snb-tune --dev --no-tg --out p.json          # skip the TG kernel/thread sweep (no `tuning`)
 ```
 
 Compatibility rule: **schema v1 fields are never removed or renamed.** Later tasks only add fields
 (or add optional object members). Unknown extra fields must be ignored by readers. The machine
 readable form of this document is `profile.schema.json`; the test in `tests/test_snb_tune.py`
 validates every profile it produces against it.
+
+**v2** (task 033) adds the `tuning` section — the choices the engine can apply — and
+`selftest.tg_kernel`. Both are optional, so v1 files keep loading (an engine that sees a v1 profile
+still gets the NUMA strategy from the bandwidth matrix, and its own thread defaults).
 
 All numbers in the file are *measurements from the machine that ran the tool*. Numbers from
 PCAlina/Athlon are dev-host sanity checks and must never be used as target performance
@@ -38,6 +43,7 @@ PCAlina/Athlon are dev-host sanity checks and must never be used as target perfo
 | `latency_ns` | matrix (optional) | node-to-node load latency |
 | `latency_meta` | object (optional) | latency probe details and THP status |
 | `barrier_ns` | object (optional) | barrier cost, flat / hierarchical / per-node |
+| `tuning` | object (optional, v2) | the choices the engine applies: threads/HT, NUMA mode, barrier, prefetch |
 | `selftest` | object | `read_reduce`, `barrier_rounds`: `"ok"` \| `"fail"` |
 | `timing` | object | wall time of the run and its budget |
 | `warnings` | array of string | everything the tool wants a human to read |
@@ -145,6 +151,72 @@ barrier's cost, not an average over threads. Barriers use 128 B padded control w
 (`docs/research/target-hardware.md` §1: adjacent line prefetch pulls 128 B pairs) and `PAUSE`
 spinning — no futex, matching the token-loop requirement.
 
+## `tuning` (schema v2, task 033)
+
+The measured answers to the questions the engine has to decide on the target. Written only when the
+TG sweep ran (so absent with `--no-bench` and with `--no-tg`, and absent from v1 files).
+
+| field | meaning |
+|---|---|
+| `timestamp` | when the tuning measurements ran |
+| `threads_per_node` | best threads **per NUMA node** for TG, out of the swept set (`tg.thread_counts`) |
+| `ht_tg` | `1`/`0`/`-1`: does TG want both hyperthreads of a core |
+| `ht_pp` | `1`/`0`/`-1`: does the 4-column (PP proxy) measurement want them |
+| `pp_threads_per_node` | the thread count the 4-column comparison was won at, per node (0/absent = derive from `ht_pp` and `threads_per_node`) |
+| `numa_mode` | `replicate` when remote/local read bandwidth < 0.5, else `distribute`; `null` on one node |
+| `barrier` | `hier` when the hierarchical barrier beats flat by > 2 % at the chosen thread count, else `flat`; `null` on one node |
+| `prefetch_bytes` | best MXFP4 GEMV prefetch distance of the sweep; `0` = off, `-1` = not swept |
+| `tg` | the per-node TG sweep: `weights_bytes`, `k` (=4096), `columns` (`1` = TG, `4` = PP proxy), `thread_counts`, `kernel_selftest_ok`, `points[]` (`node`, `threads`, `cores`, `ht`, `columns`, `reps`, `weights_per_s`, `gbs`, `seconds`, `weights`, `bytes`) and one `all_nodes` point at the chosen setting |
+| `barrier_at` | the flat/hier comparison the choice used: `{threads, flat_ns, hier_ns}` |
+| `prefetch` | `{swept, best_bytes, points[]}` with `bytes`, `weights_per_s`, `gbs` per distance |
+| `why` | one sentence per decision, with the numbers it came from (the engine logs these) |
+
+Rules the numbers follow:
+
+- A thread count is only raised above the previous best when it is **> 2 % faster** (headroom, D20);
+  preferring fewer threads costs nothing and leaves the box responsive.
+- `ht_pp` is decided on the 4-column point (the kernel's widest batched shape), not on a GEMM.
+- `numa_mode` uses the measured bandwidth ratio; the tool cannot run the engine, so "replicate" is
+  an inference from the matrix, not an A/B run of `--numa replicate`.
+- Everything is a *model of the engine kernel*: the same 68-byte R4 block layout, the same 4.25 bpw
+  DRAM stream and the same instruction mix per weight (see below). Numbers are for ranking choices
+  on this box, not for claiming absolute speed.
+
+## How the engine applies a profile (task 033)
+
+```
+llama-cli     --tune-profile profile.json ...     # or LLAMA_TUNE_PROFILE / LLAMA_ARG_TUNE_PROFILE
+llama-server  --tune-profile profile.json ...
+llama-bench   -tp profile.json ...                 # same flag and environment
+              --no-tune-profile                   # never apply one, not even the default location
+```
+
+- **Default location** (used when the flag is absent): `kit/profile.json`, found by walking up from
+  the binary's directory to the repository root (the directory with `CMakeLists.txt`, at most 6
+  levels), then `kit/profile.json` in the working directory. `build-kit/bin/llama-cli`,
+  `.dev/build-snb/bin/llama-cli` and a run from the repo root all find it. The kit writes it there
+  after its tune stage, so `kit/serve.sh` needs no extra flag.
+- **Explicit flags always win.** `-t`, `-tb`, `--numa`, `-C`/`-Cr`/`--cpu-strict` and the
+  `GGML_BARRIER` / `GGML_MXFP4_SNB_PREFETCH` environment variables are never overridden; the profile
+  only fills what is unset, and the engine logs each decision:
+  `common_apply_tune_profile: machine profile ... -> -t 32, -tb 64, numa replicate, GGML_BARRIER=hier`
+  (plus one line per decision at `-lv 3`).
+- **What is applied**: `-t` = `threads_per_node × nodes`, `-tb` = `pp_threads_per_node × nodes` (a
+  profile without that field falls back to doubling `threads_per_node` when `ht_pp` is set), the NUMA
+  strategy, `GGML_BARRIER` (multi-node only), and `GGML_MXFP4_SNB_PREFETCH` (runtime override of the
+  kernel's compile-time distance; `0` = off).
+- **Pinning**: with more than one node the engine pins thread *i* to node *i % nodes* through the
+  NUMA strategy (the same mapping `--numa replicate` uses for its per-node weight copies). A user
+  cpumask (`-C`/`-Cr`) or `--cpu-strict` wins: the profile's NUMA strategy is then **not** applied at
+  all (it would replace the user's mask with a whole node), unless the user also passed `--numa`.
+- **One node** (dev host, Windows): nothing NUMA-specific is applied and the flat barrier stays; the
+  thread counts and the prefetch distance still apply.
+- **Clamping**: a thread count above this host's logical CPUs is clamped, with a log line, so a
+  profile from another machine cannot ask for more threads than exist here.
+- **llama-bench** has one thread count for TG and PP, so `-tp` fills `-t`, `--numa` and the two
+  environment settings (and `--numa replicate` was added there for the same reason).
+- A profile that fails to parse is a warning, never a fatal error: the run continues with defaults.
+
 ## How the measurements work (short)
 
 - **Bandwidth**: 8 independent `vaddps ymm` accumulators over `vmovaps ymm` loads (SNB: one 256-bit
@@ -154,8 +226,16 @@ spinning — no futex, matching the token-loop requirement.
   makes `permutation_ok` false rather than producing a plausible wrong number.
 - **Barrier**: sense-reversing with padded `count`/`sense` words; 2-level variant has per-node
   counters plus a 4-way root. Bookkeeping is checked in `selftest`.
-- **Selftest**: the AVX read-reduce is compared against a scalar reference and both barrier types
-  are checked for early release; a failing selftest exits non-zero (3).
+- **TG kernel**: synthetic weights in the repacked MXFP4 **R4** layout of the engine kernel
+  (task 008): 68 B per 32 weights x 4 rows (64 B packed nibbles + 4 B E8M0 scales, 4.25 bpw), inner
+  loop = `pshufb` LUT decode + `pmaddubsw` against pre-broadcast q8 quads + one `pmaddwd` per 32
+  weights, two blocks per `ymm` float step. Each thread streams its own slice of the per-node
+  buffer; a point is at least `reps` passes and at least 0.5 s (0.2 s in `--dev`) long.
+- **TG self-test**: the kernel is compared against a scalar decoder of the same layout (even and odd
+  block counts, 1 and 4 columns) before any timing; a mismatch skips the whole sweep and exits 3.
+- **Selftest**: the AVX read-reduce is compared against a scalar reference, both barrier types are
+  checked for early release, and the TG kernel against its scalar reference; a failing selftest
+  exits non-zero (3).
 
 ## Budget (`--quick`, target box: 4 × E5-4650, 80 MiB L3 total, DDR3-1333)
 
@@ -170,15 +250,36 @@ read ≈ 30 GB/s per socket, remote 1-hop ≈ 4.4 GB/s at 8 threads, 1-core remo
 | latency | 4×4 cells, 512K hops × 2 passes at ~90-200 ns | 16 × 2 × 512K × 150 ns ≈ 2.5 s |
 | barrier | 3 groups × 2 sizes × 2000 rounds at 1-10 µs | ≈ 0.3 s |
 | buffers | first touch 4 × 320 MiB at ~10-30 GB/s | ≈ 0.2 s |
-| **total** | | **≈ 15 s**, hard cap `--max-seconds 240` |
+| TG sweep (v2) | 4 nodes × 5 thread counts × 2 column settings × 64 MiB at ~30 GB/s | 40 × 2.2 s ≈ 90 s |
+| TG all nodes + prefetch | (4 × 64 MiB at 4 × 30 GB/s) + 5 × 2.2 s | ≈ 14 s |
+| **total** | | **≈ 2 min**, hard cap `--max-seconds 240` |
+
+The TG points are additionally capped per point (`measure_max_seconds = 3 s`) and as a phase
+(`--max-seconds` minus what the earlier phases used), so a slow or busy box finishes the quick pass
+in ≈ 2.6 min worst case and marks the profile partial instead of overrunning. TG weights are
+`max(2 × node L3, 64 MiB)` per node (capped at 256 MiB): 64 MiB is > 3× the 20 MB L3 of an E5-4650,
+so the stream is DRAM-bound, which is what the thread/HT decision needs.
 
 The tool also stops each measurement early when `--max-seconds` expires and marks the profile
 partial, so a slow/busy box still produces a valid file.
 
-## Known limits (v1)
+## Known limits (v2)
 
 - Windows is a single-node dev fallback: no `mbind`, no THP information, `distance_known: false`.
 - `--deep` (30-60 min, kernel-variant autotuning) is a placeholder for Wave B.
 - Cache topology is read from `cpu0` only (sysfs repeats it per CPU).
 - Bandwidth is read/reduce and NT-store; no STREAM triad/copy (the engine streams weights one way).
-- Barrier numbers are a microbenchmark, not the engine's threadpool barrier (Wave B task).
+- Barrier numbers are the microbenchmark of task 006/009, not the engine's own `ggml_barrier` with a
+  real graph; the comparison is the same flat-vs-two-level algorithm, so the ranking holds, the
+  absolute number does not.
+- The TG kernel is a *model* of the engine's MXFP4 R4 kernel (same layout, stream and instruction
+  mix), not the engine object it measures; it is not linked against ggml on purpose (the tool stays
+  standalone for the field kit).
+- Only MXFP4 exists in this tree; the Q8_0 / Q4_K repack kernels of lanes 020/025 are not measured
+  yet (they fall back to their plain `vec_dot` in the engine, which is what the tool does not model).
+- The PP proxy is a 4-column GEMV, not a GEMM: `ht_pp` is a direction, not a promise.
+- `numa_mode` is inferred from the bandwidth matrix; nobody runs the engine A/B on the box.
+- The prefetch sweep runs on node 0 with one column; a distance that wins there is assumed to win
+  everywhere (the kernel is the same code on every node).
+- The engine's default location for a profile is `kit/profile.json` (next to the binary or in the
+  working directory), which is what the kit writes; there is no system-wide location.

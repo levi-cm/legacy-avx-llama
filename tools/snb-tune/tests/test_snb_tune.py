@@ -14,7 +14,9 @@ Checks:
      1-node shape correctly, with schema-valid JSON
   3. --deep is a placeholder: exit 0, "not implemented yet"
   4. a --dev --max-threads 2 run produces a schema-valid profile with all
-     bandwidth / latency / barrier sections and a passing selftest
+     bandwidth / latency / barrier / TG-tuning sections and a passing selftest
+  5. --no-tg leaves the `tuning` section out (schema v2 stays optional there)
+  6. the committed profile fixtures (schema v1 and v2) are valid under the schema
 
 The JSON Schema validator here is intentionally small: it implements the subset
 of draft-07 used by profile.schema.json (type, enum, properties, required,
@@ -210,8 +212,44 @@ def expect_dev_profile(profile: dict, what: str) -> None:
         problems.append(f"mode = {profile['mode']!r}, expected 'dev'")
     if profile["config"]["max_threads"] != 2:
         problems.append(f"config.max_threads = {profile['config']['max_threads']}, expected 2")
-    if profile["selftest"] != {"read_reduce": "ok", "barrier_rounds": "ok"}:
-        problems.append(f"selftest = {profile['selftest']}")
+    selftest = profile["selftest"]
+    for key in ("read_reduce", "barrier_rounds", "tg_kernel"):
+        if selftest.get(key) != "ok":
+            problems.append(f"selftest.{key} = {selftest.get(key)!r}")
+
+    tuning = profile.get("tuning")
+    if not isinstance(tuning, dict):
+        problems.append("tuning section missing")
+    else:
+        if profile["schema"] != 2:
+            problems.append(f"schema = {profile['schema']!r}, expected 2 for a profile with tuning")
+        if not (tuning["threads_per_node"] >= 1):
+            problems.append(f"tuning.threads_per_node = {tuning['threads_per_node']!r}")
+        if tuning["ht_tg"] not in (-1, 0, 1) or tuning["ht_pp"] not in (-1, 0, 1):
+            problems.append(f"tuning ht flags = {tuning['ht_tg']!r}/{tuning['ht_pp']!r}")
+        if not tuning["why"]:
+            problems.append("tuning.why is empty")
+        tg = tuning["tg"]
+        if not tg["kernel_selftest_ok"]:
+            problems.append("tuning.tg.kernel_selftest_ok is false")
+        if not tg["points"]:
+            problems.append("tuning.tg.points is empty")
+        for point in tg["points"]:
+            if point["threads"] > 2:
+                problems.append(f"tuning.tg: {point['threads']} threads with --max-threads 2")
+            if not (point["gbs"] > 0.0):
+                problems.append(f"tuning.tg: gbs is zero (threads {point['threads']})")
+            if point["bytes"] == 0:
+                problems.append("tuning.tg: zero bytes streamed")
+        if tg.get("all_nodes") and not (tg["all_nodes"]["gbs"] > 0.0):
+            problems.append("tuning.tg.all_nodes: gbs is zero")
+        pf = tuning["prefetch"]
+        if not pf["swept"]:
+            problems.append("tuning.prefetch: not swept")
+        elif pf["best_bytes"] not in [p["bytes"] for p in pf["points"]]:
+            problems.append(f"tuning.prefetch.best_bytes = {pf['best_bytes']!r} is not a swept point")
+        if tuning["threads_per_node"] and not isinstance(tuning.get("barrier_at"), dict):
+            problems.append("tuning.barrier_at missing although barrier points were measured")
 
     topo = profile["topology"]
     nn = len(topo["nodes"])
@@ -371,7 +409,50 @@ def main() -> int:
         print("PASS --deep placeholder (exit 0, 'not implemented yet')")
         passed += 1
 
-        # 4. full dev profile
+        # 4. --no-tg: no tuning section, still schema-valid
+        out = workdir / "profile-no-tg.json"
+        profile = run_profile(
+            tool, ["--dev", "--max-threads", "2", "--max-seconds", "20", "--no-tg"], out,
+            max(args.timeout, 120.0)
+        )
+        check_schema(profile, schema, "dev-no-tg")
+        if "tuning" in profile:
+            raise AssertionError("--no-tg still wrote a tuning section")
+        if profile["selftest"].get("tg_kernel") is not None:
+            raise AssertionError("--no-tg still ran the TG kernel selftest")
+        print(f"PASS --no-tg profile (schema {profile['schema']}, no tuning section)")
+        passed += 1
+
+        # 4b. a whole-run budget that the earlier phases already used up skips the TG sweep instead
+        # of overrunning it (and says so)
+        out = workdir / "profile-no-budget.json"
+        profile = run_profile(
+            tool, ["--dev", "--max-threads", "2", "--max-seconds", "1"], out,
+            max(args.timeout, 120.0)
+        )
+        check_schema(profile, schema, "dev-no-budget")
+        if "tuning" in profile:
+            raise AssertionError("an exhausted --max-seconds still ran the TG sweep")
+        if not any("TG sweep skipped" in w for w in profile["warnings"]):
+            raise AssertionError(f"no 'TG sweep skipped' warning: {profile['warnings']}")
+        print("PASS exhausted --max-seconds skips the TG sweep (warning, no tuning section)")
+        passed += 1
+
+        # 5. committed profile fixtures are valid under the current schema (v1 and v2)
+        prof_dir = fixtures / "profiles"
+        if prof_dir.is_dir():
+            seen = []
+            for path in sorted(prof_dir.glob("*.json")):
+                prof = json.loads(path.read_text(encoding="utf-8"))
+                check_schema(prof, schema, f"fixture {path.name}")
+                have_tuning = "tuning" in prof
+                if (prof["schema"] == 2) != have_tuning and prof["schema"] == 2:
+                    raise AssertionError(f"{path.name}: schema 2 without a tuning section")
+                seen.append(f"{path.name} (v{prof['schema']}{', tuning' if have_tuning else ''})")
+            print("PASS profile fixtures: " + ", ".join(seen))
+            passed += 1
+
+        # 6. full dev profile
         if not args.skip_dev:
             out = workdir / "profile-dev.json"
             profile = run_profile(
