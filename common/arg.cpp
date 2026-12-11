@@ -920,6 +920,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    // task 033: fill the gaps from the machine profile before the cpu params are resolved, so the
+    // profile's thread counts take part in the cpumask/role-model postprocessing below
+    common_apply_tune_profile(params);
+
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
 
@@ -1524,6 +1528,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-t", "--threads"}, "N",
         string_format("number of CPU threads to use during generation (default: %d); on the target the field kit's machine profile sets this, so leave it unset there", params.cpuparams.n_threads),
         [](common_params & params, int value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_THREADS; // task 033: explicit wins over the profile
             params.cpuparams.n_threads = value;
             if (params.cpuparams.n_threads <= 0) {
                 params.cpuparams.n_threads = std::thread::hardware_concurrency();
@@ -1534,6 +1539,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-tb", "--threads-batch"}, "N",
         "number of threads to use during batch and prompt processing (default: same as --threads); the field kit's machine profile sets this on the target",
         [](common_params & params, int value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_THREADS_BATCH;
             params.cpuparams_batch.n_threads = value;
             if (params.cpuparams_batch.n_threads <= 0) {
                 params.cpuparams_batch.n_threads = std::thread::hardware_concurrency();
@@ -1544,6 +1550,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-C", "--cpu-mask"}, "M",
         "CPU affinity mask: arbitrarily long hex. Complements cpu-range (default: \"\")",
         [](common_params & params, const std::string & mask) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.cpuparams.mask_valid = true;
             if (!parse_cpu_mask(mask, params.cpuparams.cpumask)) {
                 throw std::invalid_argument("invalid cpumask");
@@ -1554,6 +1561,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-Cr", "--cpu-range"}, "lo-hi",
         "range of CPUs for affinity. Complements --cpu-mask",
         [](common_params & params, const std::string & range) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPUMASK;
             params.cpuparams.mask_valid = true;
             if (!parse_cpu_range(range, params.cpuparams.cpumask)) {
                 throw std::invalid_argument("invalid range");
@@ -1564,6 +1572,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cpu-strict"}, "<0|1>",
         string_format("use strict CPU placement (default: %u)\n", (unsigned) params.cpuparams.strict_cpu),
         [](common_params & params, const std::string & value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_CPU_STRICT;
             params.cpuparams.strict_cpu = std::stoul(value);
         }
     ));
@@ -2733,6 +2742,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "if run without this previously, it is recommended to drop the system page cache before using this\n"
         "see https://github.com/ggml-org/llama.cpp/issues/1437",
         [](common_params & params, const std::string & value) {
+            params.tune_user_flags |= COMMON_TUNE_FLAG_NUMA; // an explicit --numa always wins
             /**/ if (value == "distribute" || value == "") { params.numa = GGML_NUMA_STRATEGY_DISTRIBUTE; }
             else if (value == "isolate") { params.numa = GGML_NUMA_STRATEGY_ISOLATE; }
             else if (value == "numactl") { params.numa = GGML_NUMA_STRATEGY_NUMACTL; }
@@ -2740,6 +2750,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_NUMA"));
+    add_opt(common_arg(
+        {"-tp", "--tune-profile"}, "FILE",
+        "machine profile written by llama-snb-tune (tools/snb-tune/PROFILE.md). Fills -t/-tb, the\n"
+        "NUMA strategy, the threadpool barrier and the MXFP4 GEMV prefetch distance for the settings\n"
+        "you did not pass explicitly, and logs what it applied. Also looked up at kit/profile.json\n"
+        "(next to the binary or in the working directory) when this flag is absent",
+        [](common_params & params, const std::string & value) {
+            params.tune_profile = value;
+        }
+    ).set_env("LLAMA_ARG_TUNE_PROFILE"));
+    add_opt(common_arg(
+        {"--no-tune-profile"},
+        "do not apply a machine profile, not even the one at the kit's default location",
+        [](common_params & params) {
+            params.no_tune_profile = true;
+        }
+    ).set_env("LLAMA_ARG_NO_TUNE_PROFILE"));
     add_opt(common_arg(
         {"-dev", "--device"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading (none = don't offload)\n"
