@@ -132,7 +132,8 @@ static ggml_backend_buffer_type_t by_name(const env & E, const char * name) {
 
 enum probe_op { P_MUL_MAT, P_GET_ROWS, P_MUL_MAT_ID };
 
-static std::string probe(const env & E, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, probe_op op) {
+static std::string probe(const env & E, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, probe_op op,
+                         const std::vector<ggml_backend_buffer_type_t> * only = nullptr) {
     ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * w = ne2 > 1 ? ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2) : ggml_new_tensor_2d(ctx, type, ne0, ne1);
@@ -149,8 +150,10 @@ static std::string probe(const env & E, ggml_type type, int64_t ne0, int64_t ne1
                                 ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 6, 512));
             break;
     }
-    std::vector<ggml_backend_buffer_type_t> list = E.extra;
-    list.push_back(ggml_backend_cpu_buffer_type());
+    std::vector<ggml_backend_buffer_type_t> list = only ? *only : E.extra;
+    if (!only) {
+        list.push_back(ggml_backend_cpu_buffer_type());
+    }
     std::string got = "none";
     for (auto * b : list) {
         w->buffer = ggml_backend_buft_alloc_buffer(b, 0);
@@ -172,6 +175,28 @@ static void check_probe(const env & E, const char * what, ggml_type type, int64_
     const bool ok = got == expect;
     CHECK(ok, "probe %s: got %s, expected %s", what, got.c_str(), expect);
     printf("  probe %-44s -> %-22s %s\n", what, got.c_str(), ok ? "ok" : "FAIL");
+}
+
+// where a dense MUL_MAT weight of `type` must go: CPU_NUMA_REPL_PACKED if its layout is NUMA-aware (a tensor allocated in
+// CPU_NUMA_REPL_PACKED keeps a repacked layout), else x1 in CPU_REPACK if that layout runs the op (pre-040 behaviour for
+// layouts that did not opt in yet, e.g. #25 Q4_K / #33 Q4_0 R4), else plain CPU_NUMA_REPL. GGML_NUMA_REPACK=0: PACKED.
+static std::string expect_dense(const env & E, ggml_type type, int64_t ne0, int64_t ne1) {
+    if (!E.numa_repack) {
+        return "CPU_NUMA_REPL_PACKED";
+    }
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context * c = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_2d(c, type, ne0, ne1);
+    ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors_from_buft(c, E.packed);
+    const char * lay = b ? ggml_backend_cpu_numa_tensor_layout(w) : nullptr;
+    const bool aware = lay != nullptr && strcmp(lay, "standard") != 0;
+    ggml_backend_buffer_free(b);
+    ggml_free(c);
+    if (aware) {
+        return "CPU_NUMA_REPL_PACKED";
+    }
+    const std::vector<ggml_backend_buffer_type_t> only = { E.repack };
+    return probe(E, type, ne0, ne1, 1, P_MUL_MAT, &only) == "CPU_REPACK" ? "CPU_REPACK" : "CPU_NUMA_REPL";
 }
 
 // ---- 3. + 4. replicated repacked weights ----------------------------------------------------------------------------
@@ -537,8 +562,10 @@ int main(int argc, char ** argv) {
                 R ? "CPU_NUMA_REPL" : "CPU_NUMA_REPL_PACKED");
     check_probe(E, "MXFP4 experts MUL_MAT_ID 256x512x8", GGML_TYPE_MXFP4, 256, 512, 8, P_MUL_MAT_ID, "CPU_NUMA_SHARD");
     check_probe(E, "Q8_0 experts MUL_MAT_ID 256x512x8", GGML_TYPE_Q8_0, 256, 512, 8, P_MUL_MAT_ID, "CPU_NUMA_SHARD");
-    check_probe(E, "Q4_K dense MUL_MAT 1024x512", GGML_TYPE_Q4_K, 1024, 512, 1, P_MUL_MAT,
-                R ? "CPU_NUMA_REPL" : "CPU_NUMA_REPL_PACKED");
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_Q6_K }) {
+        const std::string what = std::string(ggml_type_name(t)) + " dense MUL_MAT 1024x512";
+        check_probe(E, what.c_str(), t, 1024, 512, 1, P_MUL_MAT, expect_dense(E, t, 1024, 512).c_str());
+    }
 
     // 3. + 4.
     const dense_case cases[] = {
