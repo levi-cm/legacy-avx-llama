@@ -63,6 +63,11 @@ if out=$(bash "$KIT/run.sh" --help 2>&1); then
     fi
     if grep -q 'Stages: 1 probe' <<<"$out"; then ok "--help lists the stages"; else
         bad "--help does not list the stages"; fi
+    if grep -q -- '--exec-prefix' <<<"$out" && grep -q -- '--tiny-model' <<<"$out"; then
+        ok "--help lists --exec-prefix and --tiny-model"
+    else
+        bad "--help is missing the test-mode options"
+    fi
 else
     bad "--help exited non-zero"
 fi
@@ -99,6 +104,91 @@ else
 fi
 if grep -q 'DRY' "$TMP/dryrun.log"; then ok "dry run marks stages DRY"; else
     bad "dry run does not mark stages"; fi
+if grep -q 'qemu-x86_64' "$TMP/dryrun.log"; then
+    bad "dry run without --exec-prefix used an emulator"
+else
+    ok "dry run without --exec-prefix runs binaries directly"
+fi
+if grep -qF -- 'llama-snb-tune --quick' "$TMP/dryrun.log"; then
+    ok "dry run uses llama-snb-tune --quick (target budget)"
+else
+    bad "dry run does not use llama-snb-tune --quick"
+fi
+
+echo "== dry run with --exec-prefix (test mode) =="
+: >"$TMP/tiny.gguf"
+PFX='qemu-x86_64 -cpu SandyBridge'
+if bash "$KIT/run.sh" --dry-run --skip-apt --out "$TMP/report-prefix" \
+        --exec-prefix "$PFX" --tiny-model "$TMP/tiny.gguf" --model "$TMP/tiny.gguf" \
+        >"$TMP/dryrun-prefix.log" 2>&1; then
+    ok "prefixed dry run exited 0"
+else
+    bad "prefixed dry run exited non-zero"
+fi
+if [ -e "$TMP/report-prefix" ]; then bad "prefixed dry run wrote $TMP/report-prefix"; else
+    ok "prefixed dry run wrote nothing"; fi
+if grep -qF "test mode: built binaries run through: $PFX" "$TMP/dryrun-prefix.log"; then
+    ok "prefixed dry run announces test mode"
+else
+    bad "prefixed dry run does not announce test mode"
+fi
+if grep -qE "^\[dry-run\] $PFX .*/test-quantize-fns$" "$TMP/dryrun-prefix.log"; then
+    ok "test-quantize-fns runs through the prefix"
+else
+    bad "test-quantize-fns does not run through the prefix"
+fi
+if grep -qE "^\[dry-run\] $PFX .*llama-snb-tune --dev --max-threads 2" "$TMP/dryrun-prefix.log"; then
+    ok "prefixed dry run uses llama-snb-tune --dev"
+else
+    bad "prefixed dry run does not use llama-snb-tune --dev"
+fi
+if grep -qF -- 'tbo.sh --native-subset --bin' "$TMP/dryrun-prefix.log"; then
+    ok "tbo.sh runs the subset through a wrapper"
+else
+    bad "tbo.sh does not run the subset through a wrapper"
+fi
+if grep -qE "^\[dry-run\] (timeout -k 30 [0-9]+ )?$PFX .*llama-cli -m $TMP/tiny.gguf" "$TMP/dryrun-prefix.log"; then
+    ok "tiny llama-cli smoke uses --tiny-model through the prefix"
+else
+    bad "tiny llama-cli smoke does not use --tiny-model through the prefix"
+fi
+if grep -qE "llama-cli -m $TMP/tiny.gguf .* -st -p " "$TMP/dryrun-prefix.log" \
+        && ! grep -q -- '-no-cnv' "$TMP/dryrun-prefix.log"; then
+    ok "tiny llama-cli smoke uses -st (this tree's llama-cli has no -no-cnv)"
+else
+    bad "tiny llama-cli smoke uses an unsupported conversation flag"
+fi
+if grep -qE "^\[dry-run\] timeout -k 30 900 numactl --interleave=all $PFX .*llama-bench" \
+        "$TMP/dryrun-prefix.log"; then
+    ok "numactl wraps the prefixed llama-bench (timeout -> numactl -> prefix -> binary)"
+else
+    bad "numactl/prefix order is wrong for the real-model bench"
+fi
+if grep -qE "^\[dry-run\] env GGML_CPU_PROFILE=1 .* $PFX .*/llama-cli .*--numa (distribute|replicate)" \
+        "$TMP/dryrun-prefix.log" \
+        && grep -qE "op-profile/(tiny|real)-distribute-flat" "$TMP/dryrun-prefix.log"; then
+    ok "per-op profile runs go through the prefix (env -> prefix -> llama-cli)"
+else
+    bad "per-op profile runs do not go through the prefix"
+fi
+if grep -qE "^\[dry-run\] timeout -k 30 300 $PFX .*/llama-cli .*--numa replicate" \
+        "$TMP/dryrun-prefix.log"; then
+    ok "NUMA self-check runs through the prefix (task 056)"
+else
+    bad "NUMA self-check does not run through the prefix"
+fi
+if grep -qE '^LLAMA_API_KEY=[0-9a-f]{16,}' "$TMP/dryrun-prefix.log"; then
+    bad "prefixed dry run printed an API key"
+else
+    ok "prefixed dry run printed no API key"
+fi
+if KIT_EXEC_PREFIX="$PFX" bash "$KIT/run.sh" --dry-run --skip-apt --out "$TMP/report-env" \
+        >"$TMP/dryrun-env.log" 2>&1 && grep -qF "test mode: built binaries run through: $PFX" \
+        "$TMP/dryrun-env.log"; then
+    ok "KIT_EXEC_PREFIX env var is honoured"
+else
+    bad "KIT_EXEC_PREFIX env var is not honoured"
+fi
 
 echo "== invalid usage =="
 if bash "$KIT/run.sh" --bogus-option >/dev/null 2>&1; then
@@ -110,6 +200,11 @@ if bash "$KIT/run.sh" --model /nonexistent/model.gguf >/dev/null 2>&1; then
     bad "missing --model file was accepted"
 else
     ok "missing --model file rejected"
+fi
+if bash "$KIT/run.sh" --tiny-model /nonexistent/tiny.gguf >/dev/null 2>&1; then
+    bad "missing --tiny-model file was accepted"
+else
+    ok "missing --tiny-model file rejected"
 fi
 
 echo "== serve.sh without config =="

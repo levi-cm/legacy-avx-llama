@@ -256,6 +256,22 @@ class NoAvxBox(unittest.TestCase):
                     "warnings", "checks"):
             self.assertIn(key, self.p)
 
+    def test_emulated_run_is_not_a_blocker(self):
+        # kit/run.sh --exec-prefix on this box (test mode): no AVX is expected and must not
+        # make the kit exit non-zero, but it is still reported.
+        p = probe.build(os.path.join(FIXTURES, "athlon-no-avx"), emulated=True)
+        self.assertTrue(p["emulated"])
+        self.assertEqual(p["checks"]["blockers"], 0)
+        isa = [w for w in p["warnings"] if w["id"] == "isa_no_avx"]
+        self.assertEqual(len(isa), 1)
+        self.assertEqual(isa[0]["severity"], "info")
+        self.assertIn("exec prefix", isa[0]["what"])
+        self.assertNotIn("SIGILL", isa[0]["what"])
+        # and without the flag the same fixture is still a blocker (native run)
+        native = probe.build(os.path.join(FIXTURES, "athlon-no-avx"))
+        self.assertEqual(native["checks"]["blockers"], 1)
+        self.assertFalse(native["emulated"])
+
 
 class OutputFiles(unittest.TestCase):
     def test_json_md_status_round_trip(self):

@@ -320,6 +320,13 @@ def profile_section(out):
     return lines
 
 
+def kit_value(out, key):
+    for line in read_text(os.path.join(out, "kit-run.txt")).splitlines():
+        if line.startswith(key + "="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
 NUMA_CHECK_RE = re.compile(r"NUMA-CHECK (OK|WARN|FAIL) ([a-z ]+?):\s*(.*)")
 
 
@@ -365,6 +372,8 @@ def numa_check_section(out):
         lines.append("")
         lines.append("(%d more, see the logs)" % (len(entries) - 40))
     return lines
+
+
 
 
 def human_bytes(n):
@@ -430,12 +439,16 @@ def op_profile_section(out):
     return lines
 
 
-def kit_started(out):
     for line in read_text(os.path.join(out, "kit-run.txt")).splitlines():
-        if line.startswith("started_epoch="):
-            value = line.split("=", 1)[1].strip()
-            if value.isdigit():
-                return int(value)
+        if line.startswith(key + "="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def kit_started(out):
+    value = kit_value(out, "started_epoch")
+    if value.isdigit():
+        return int(value)
     return None
 
 
@@ -511,6 +524,12 @@ def build_report(args):
     L.append("Build flags: `-DCMAKE_BUILD_TYPE=Release`, `-march=sandybridge "
              "-mtune=sandybridge`, `GGML_NATIVE=OFF`, `GGML_AVX=ON`, `GGML_SSE42=ON`, "
              "`GGML_AVX2/FMA/F16C/BMI2/AVX512=OFF`.")
+    exec_prefix = kit_value(out, "exec_prefix")
+    if exec_prefix:
+        L.append("")
+        L.append("> **TEST MODE**: this run executed the built binaries through `%s`. The "
+                 "numbers below come from that emulated run, not from this machine's CPU; do "
+                 "not use them as target budgets." % exec_prefix)
     L.append("")
 
     L += ["## 5. Autotune profile", ""]
