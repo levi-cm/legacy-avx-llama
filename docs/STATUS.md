@@ -144,6 +144,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 028 tiny-ops-round2 | – | – | starting |
 | 029 kit-e2e-qemu | – | – | starting |
 | 030 mxfp4-pp-gemm | – | – | starting |
+| 031 spec-decoding-snb (Opus) | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
