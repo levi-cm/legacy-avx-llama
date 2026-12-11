@@ -25,6 +25,9 @@
 #
 # Only definitions and constants live here; sourcing has no side effects. Bash 3.2-compatible on
 # purpose (the box may have an old shell); arrays are used the way kit/serve.sh already does.
+#
+# shellcheck disable=SC2034  # the SERVING_* globals are this file's interface: run.sh/serve.sh read
+# them after sourcing it, which shellcheck cannot see.
 
 SERVING_LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
