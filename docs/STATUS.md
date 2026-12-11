@@ -5,6 +5,12 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **065 merged (#45)**, analysis: one compute-margin table for every SNB kernel (GCC 14 `-march=sandybridge`, uiCA +
+  llvm-mca on the Athlon; MSVC half not run — PCAlina saturated). **n = 1 TG passes 1.5× everywhere** (MXFP4 2.94, Q8_0 3.92, Q4_K 3.17,
+  Q4_0 2.70, IQ4_NL 1.81; IQ4_XS 1.59 provisional, full super-block not scored). **n = 4 is compute-limited on the target** (unique-weight
+  margin 0.55–1.21) → spec-decoding verification (#27) and multi-stream (#30) batches cost more than one token's bytes; 064 steered to
+  model it. **Q8_0 PP fails 6b** (4.62 vs tinyBLAS 4.83 MAC/c, 0.96×) → task 043. FA V-MAD decode is p4-store bound, indexer compute
+  bound by 32-head reuse (048/041). Q6_K not scored (034 unmerged at its base).
 - 2026-12-11 · **050 merged (#43)**: the DSV4.1 SNB-vs-ref KLD of 0.075 (vs 0.0048 floor) is **not a bug**: #5's q8_0 KV default (kld.sh
   inherits it; #37's floor was f16 KV) + #32's dense Q8_0 reduction order. f16 KV + repack off reproduces 0.004773 / 95.238 % top-1
   exactly. Against an F32-truth run SNB and ref are equally far on all 10 model/quant pairs (ratio 0.93–1.02). Divergence starts at
@@ -286,7 +292,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 031 spec-decoding-snb (Opus) | claude | #27 | **merged** |
 | 032 expert-row-shard (Opus) | claude | #29 | **merged** |
 | 033 autotune-apply | pi | #26 | **merged** |
-| 034 q6_K-tg-kernel | – | – | starting |
+| 034 q6_K-tg-kernel | pi | #31 | gating (combo with #42, #44) + KLD |
 | 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
 | 036 multi-stream-serving | pi | #30 | **merged** |
 | 037 glm-dsa-long-context | – | – | starting |
@@ -307,11 +313,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
 | 059 mhc-mix-fusion (Codex) | codex | – | starting |
 | 060 r4-shard-opt-in | – | – | spec; starts after 040 |
-| 061 tbo-subset-trim (Codex) | codex | – | starting |
+| 061 tbo-subset-trim (Codex) | codex | #44 | gating (combo with #42, #31) |
 | 062 mla-kshift (Codex) | codex | – | starting |
 | 063 router-topk-fusion (Codex) | codex | – | starting |
 | 064 perf-budget-audit (Codex) | codex | – | starting |
-| 065 kernel-margin-audit (Codex) | codex | – | starting |
+| 065 kernel-margin-audit (Codex) | codex | #45 | **merged** |
 | 066 rmsnorm-quant-fusion (Codex) | codex | – | starting |
 | 067 numa-plan-at-load | – | – | spec; starts after #42 |
 
@@ -329,6 +335,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- #45 (065): MSVC half of the margin audit (current head, dumpbin) when PCAlina has room; full IQ4_XS super-block score; n = 4 kernels
+  are p0-bound (no byte increases allowed: 6a) — only worth work if 064 ranks spec/multi-stream high.
 - #43 (050): q8_0 KV (D8 default) vs f32 KV on the tiny MoE/DSA models is large (glm-dsa 0.735, qwen3moe 0.148, deepseek41 0.124,
   llama 3e-4) — random-weight routing/indexer flips, so it says little about real models; check D8 on a real small MoE (< 1B) if one
   exists in the allowed size range.

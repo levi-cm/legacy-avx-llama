@@ -126,7 +126,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | merged #27 |
 | 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | merged #29 |
 | 033 | autotune-apply | M1 | (006, 015, 009) | merged #26 |
-| 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
+| 034 | q6_K-tg-kernel | B | (025 pattern, 019) | PR #31 (gating) |
 | 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | merged #33 |
 | 036 | multi-stream-serving | B | (008, 013) | merged #30 |
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
@@ -147,11 +147,11 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 058 | upstream-scan | B | — Opus | merged #41 |
 | 059 | mhc-mix-fusion | M2 | (050, 013/020) — Codex | open |
 | 060 | r4-numa-opt-in | M2 | (040 #42, 025, 033, 045) | spec, after #42 |
-| 061 | tbo-subset-trim | infra | (011, 023) — Codex | open |
+| 061 | tbo-subset-trim | infra | (011, 023) — Codex | PR #44 (gating) |
 | 062 | mla-kshift | B | (049) — Codex | open |
 | 063 | router-topk-fusion | M2 | (017, 022, 028) — Codex | open |
 | 064 | perf-budget-audit | analysis | (002, 021, all merged) — Codex | open |
-| 065 | kernel-margin-audit | analysis | (008…045) — Codex | open |
+| 065 | kernel-margin-audit | analysis | (008…045) — Codex | merged #45 |
 | 066 | rmsnorm-quant-fusion | M2 | (018, 019) — Codex | open |
 | 067 | numa-plan-at-load | M2 | (010, 024, 040 #42) — Codex | spec, after #42 |
 
