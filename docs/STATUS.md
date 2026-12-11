@@ -13,6 +13,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **024 merged (#22)**: NUMA planner v2 — expert replicas r (holders `{(e+shift+j) mod N}`: byte/traffic
+  balance by construction, replica pairs on 1-hop QPI edges), r chosen largest-layer-first under the budget with per-layer
+  degrade, `--expert-replicas 1` = v1 exactly; plan schema 2 (holders/owner/per-layer E[max]). E[max] matches costmodel v2 to
+  6 decimals. Target @128K, r=2 least-loaded: DSV4.1 204.6 GB/node (84.7 %), GLM 224.4 GB/node (97.8 % — tight; degrades at
+  256K+). This is the fallback; the M2 path is row-sharded experts (×1 RAM, task 032) → planner needs an `expert-rows` policy.
 - 2026-12-11 · **028 merged (#20)**: ROPE/ROPE_BACK f32 bit-exact AVX1 (split cos/sin cache, cache only for the `n_rot`
   pairs read — an MLA [576,64] row did 288 rope_yarn calls for 32), SUM_ROWS/NORM vectorized (ggml_float accumulators,
   order-only change), TOP_K_MASK + DSV4_HC_COMB (Sinkhorn) bit-exact, ARGSORT per-thread work buffer (plan size added).
@@ -157,7 +162,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 021 costmodel-v2 | pi | #10 | **merged** |
 | 022 fused-moe-gate-up (Opus) | claude | #17 | **merged** |
 | 023 backend-ops-repack-mode | – | – | starting |
-| 024 numa-planner-v2 | – | – | starting |
+| 024 numa-planner-v2 | pi | #22 | **merged** |
 | 025 q4_K-tg-kernel | – | – | starting |
 | 026 fa-q8_0-decode | – | – | starting |
 | 027 scan-object-attribution | – | – | starting |
@@ -184,6 +189,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- Planner: add `expert-rows` placement (node i holds rows R_i of every expert, ×1 RAM) for task 032's executor; call the
+  planner at model load (#18 follow-up).
 - NUMA (#18): call the 010 planner at load instead of env policy; explicit placement of single-copy weights + KV; replicas of
   repacked layouts; per-node RAM budget check; thread→node mapping with `--cpu-mask`; costmodel v2 barrier footnote assumes
   015 removes the ~4 000 barriers/token — under design B it doesn't (009's hierarchical barrier is what counts).
