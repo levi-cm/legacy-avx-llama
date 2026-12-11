@@ -150,7 +150,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 055 | kv-placement | M2 | (018, 029, 041) — Opus | open |
 | 056 | numa-review | M2 | (018, 019, 026, 029) — Opus | open |
 | 058 | upstream-scan | B | — Opus | merged #41 |
-| 059 | mhc-mix-fusion | M2 | (050, 013/020) — Codex | PR #47 (gating) |
+| 059 | mhc-mix-fusion | M2 | (050, 013/020) — Codex | merged #47 |
 | 060 | r4-numa-opt-in | M2 | (040 #42, 025, 033, 045) — Codex | PR #49 (gating) |
 | 061 | tbo-subset-trim | infra | (011, 023) — Codex | merged #44 |
 | 062 | mla-kshift | B | (049) — Codex | merged #46 |

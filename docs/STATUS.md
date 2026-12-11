@@ -5,6 +5,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **059 merged (#47)**: `GGML_OP_DSV4_HC_MIX` — one CPU node per DSV4.1 mHC mixes chain (F32 RMSNorm → `hc_fn` GEMV →
+  pre/post affine + exact sigmoid/scale + Sinkhorn), packed `[24, n_tokens]` output with strided views; small batches keep the original
+  dot order (48 half-accumulator jobs/token, bit-exact ≤ 16 tokens), large batches token-local (≤ 2e-5 vs the GEMM-based unfused path).
+  640 fewer modelled TG barriers/token (≈ 1 % DS TG per #48). `LLAMA_DSV4_HC_MIX=0` / probe fallback; non-F32 `hc_fn` bypasses.
+  Truth check: fused vs unfused equally far from F32 (1.000× / 1.010×). Gate on #47 + main PASS (`dsv4_hc_mix` tbo group 9 cases).
 - 2026-12-11 · **063 and 066 stopped** (orchestrator, 1 % rule): #48 puts router top-k fusion at 0.34 % / 0.16 % TG and RMSNorm→pack
   fusion at 0.04 % / 0.02 % (DSV4.1 / GLM-5.3). Lanes cancelled; their orphaned SDE/perplexity runs killed, run slots freed.
 - 2026-12-11 · **064 merged (#48)**: `docs/research/perf-budget-m1.md` + `costmodel.py --m1-budget`, reconciled with the merged code
@@ -340,7 +345,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 055 kv-placement (Opus) | – | – | starting |
 | 056 numa-review (Opus) | – | – | starting |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
-| 059 mhc-mix-fusion (Codex) | codex | #47 | gating (orchestrator) |
+| 059 mhc-mix-fusion (Codex) | codex | #47 | **merged** |
 | 060 r4-numa-opt-in (Sol) | codex | #49 | gating (combo with #35) |
 | 061 tbo-subset-trim (Codex) | codex | #44 | **merged** |
 | 062 mla-kshift (Codex) | codex | #46 | **merged** (review edit) |
@@ -353,7 +358,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 069 q6k-numa-opt-in (Sol) | – | – | spec; after #49 |
 | 070 indexer-tg-tiling (Sol) | codex | – | starting |
 | 071 numa-spec-invariance (Sol) | – | – | spec; after #49 |
-| 072 engram-mxfp8-e2e (Sol) | codex | – | starting |
+| 072 engram-mxfp8-e2e (Sol) | codex | – | running (retry: 1st run idled) |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
