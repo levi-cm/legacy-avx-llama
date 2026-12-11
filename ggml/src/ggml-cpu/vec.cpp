@@ -1,5 +1,6 @@
 #include "vec.h"
 
+#include <algorithm>
 #include <cassert>
 
 // precomputed gelu table for f16 (128 KB)
@@ -136,6 +137,23 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
     *s = sumf;
 }
 
+#if defined(__AVX__) && !defined(__AVX2__)
+// bf16 -> fp32 for 8 values using 128-bit integer ops only.
+//
+// bf16 -> fp32 is just "bits << 16", so punpck{l,h}wd against zero gives the same fp32 bits
+// as pmovzxwd + pslld 16. On Sandy Bridge pslld is a p0 uop (two uops: p0 + p15) and so is
+// pmovzxwd on p15, while punpck{l,h}wd is a single p15 uop: the widening then costs no p0
+// slot, and on SNB p0 is the only port that can issue the 256-bit vmulps of the loop.
+static inline __m256 __avx_bf16x8_to_f32(const ggml_bf16_t * p) {
+    const __m128i v  = _mm_loadu_si128((const __m128i *) p);
+    const __m128i z  = _mm_setzero_si128();
+    const __m128  lo = _mm_castsi128_ps(_mm_unpacklo_epi16(z, v));
+    const __m128  hi = _mm_castsi128_ps(_mm_unpackhi_epi16(z, v));
+
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+}
+#endif
+
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);
@@ -173,7 +191,7 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
 #if defined(__AVX2__)
 #define LOAD(p) _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p))), 16))
 #else
-#define LOAD(p) _mm256_castsi256_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(_mm_slli_epi32(_mm_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p))), 16)), (_mm_slli_epi32(_mm_cvtepu16_epi32(_mm_bsrli_si128(_mm_loadu_si128((const __m128i *)(p)), 8)), 16)), 1))
+#define LOAD(p) __avx_bf16x8_to_f32(p)
 #endif
     __m256 c1 = _mm256_setzero_ps();
     __m256 c2 = _mm256_setzero_ps();
@@ -435,6 +453,33 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     const size_t vl_red = __riscv_vsetvl_e32m4(n > 0 ? n : 1);
     const vfloat32m1_t vzero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
     sumf = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vsum, vzero, vl_red));
+#elif defined(GGML_SNB_FP16) && defined(__AVX__) && !defined(__F16C__)
+    // Sandy Bridge: convert 8 values at a time in-register instead of one table lookup per
+    // element, keeping the same 64-element chunks and the same ggml_vec_dot_f32 call, so the
+    // summation order (and therefore every result bit) is unchanged.
+    float tx[64];
+    for (; i + 64 <= n; i += 64) {
+        for (int j = 0; j < 64; j += 8) {
+            _mm256_storeu_ps(tx + j, ggml_snb_f16_to_f32_x8(x + i + j));
+        }
+        float v;
+        ggml_vec_dot_f32(64, &v, 0, tx, 0, y + i, 0, 1);
+        sumf += v;
+    }
+    if (i < n) {
+        const int nr = n - i;
+        int j = 0;
+        for (; j + 8 <= nr; j += 8) {
+            _mm256_storeu_ps(tx + j, ggml_snb_f16_to_f32_x8(x + i + j));
+        }
+        for (; j < nr; ++j) {
+            tx[j] = GGML_CPU_FP16_TO_FP32(x[i + j]);
+        }
+        float v;
+        ggml_vec_dot_f32(nr, &v, 0, tx, 0, y + i, 0, 1);
+        sumf += v;
+        i = n;
+    }
 #elif defined(GGML_SIMD)
     // convert chunks of x to F32 and reuse the F32 SIMD dot
     // TODO: convert F16 to F32 in-register and fuse the dot (needs a new SIMD macro); also avoid the per-chunk call overhead for tiny k
@@ -507,6 +552,14 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
 #endif
     for (; i < n; ++i) {
         y[i] = ggml_silu_f32(x[i]);
+    }
+}
+
+void ggml_vec_swiglu_clamp_f32(const int n, float * y, const float * x, const float * g, const float limit) {
+    for (int i = 0; i < n; ++i) {
+        const float gate = std::min(x[i], limit);
+        const float up   = std::clamp(g[i], -limit, limit);
+        y[i]             = gate / (1.f + expf(-gate)) * up;
     }
 }
 

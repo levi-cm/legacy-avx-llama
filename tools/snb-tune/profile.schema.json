@@ -1,0 +1,365 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/levi-cm/legacy-avx-llama/tools/snb-tune/profile.schema.json",
+  "title": "llama-snb-tune profile (schema v1)",
+  "description": "Machine profile written by llama-snb-tune. Loaded by the engine; future tasks may only add fields. See tools/snb-tune/PROFILE.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "tool_version",
+    "timestamp",
+    "mode",
+    "config",
+    "host",
+    "topology",
+    "kernel_knobs",
+    "placement",
+    "selftest",
+    "timing",
+    "warnings"
+  ],
+  "properties": {
+    "schema": { "enum": [1] },
+    "tool_version": { "type": "string" },
+    "timestamp": { "type": "string" },
+    "mode": { "enum": ["quick", "dev"] },
+    "config": { "$ref": "#/definitions/config" },
+    "host": { "$ref": "#/definitions/host" },
+    "topology": { "$ref": "#/definitions/topology" },
+    "kernel_knobs": { "$ref": "#/definitions/kernel_knobs" },
+    "placement": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["mbind", "madvise_hugepage", "thp_granted"],
+      "properties": {
+        "mbind": { "enum": ["ok", "partial", "failed", "unavailable"] },
+        "madvise_hugepage": { "type": "boolean" },
+        "thp_granted": { "type": ["boolean", "null"] }
+      }
+    },
+    "bw_gbs": { "$ref": "#/definitions/bw_gbs" },
+    "latency_ns": { "$ref": "#/definitions/matrix" },
+    "latency_meta": { "$ref": "#/definitions/latency_meta" },
+    "barrier_ns": { "$ref": "#/definitions/barrier_ns" },
+    "selftest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["read_reduce", "barrier_rounds"],
+      "properties": {
+        "read_reduce": { "enum": ["ok", "fail"] },
+        "barrier_rounds": { "enum": ["ok", "fail"] }
+      }
+    },
+    "timing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total_seconds", "budget_seconds"],
+      "properties": {
+        "total_seconds": { "type": "number", "minimum": 0 },
+        "budget_seconds": { "type": "number", "minimum": 0 }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "definitions": {
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_threads",
+        "max_seconds",
+        "buffer_bytes",
+        "latency_region_bytes",
+        "latency_stride_bytes",
+        "barrier_rounds",
+        "bw_reps_local",
+        "bw_reps_matrix",
+        "seed",
+        "sysfs_root",
+        "benchmarks"
+      ],
+      "properties": {
+        "max_threads": { "type": "integer", "minimum": 1 },
+        "max_seconds": { "type": "number", "minimum": 0 },
+        "buffer_bytes": { "type": "integer", "minimum": 0 },
+        "latency_region_bytes": { "type": "integer", "minimum": 0 },
+        "latency_stride_bytes": { "type": "integer", "minimum": 8 },
+        "barrier_rounds": { "type": "integer", "minimum": 1 },
+        "bw_reps_local": { "type": "integer", "minimum": 1 },
+        "bw_reps_matrix": { "type": "integer", "minimum": 1 },
+        "seed": { "type": "integer", "minimum": 0 },
+        "sysfs_root": { "type": ["string", "null"] },
+        "benchmarks": { "type": "boolean" }
+      }
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hostname",
+        "os",
+        "kernel",
+        "cpu_model",
+        "arch",
+        "logical_cpus",
+        "flags_source",
+        "flags_ok",
+        "flags"
+      ],
+      "properties": {
+        "hostname": { "type": "string" },
+        "os": { "enum": ["linux", "windows"] },
+        "kernel": { "type": "string" },
+        "cpu_model": { "type": "string" },
+        "arch": { "enum": ["x86_64"] },
+        "logical_cpus": { "type": "integer", "minimum": 1 },
+        "flags_source": { "enum": ["proc-cpuinfo", "cpuid"] },
+        "flags_ok": { "type": "boolean" },
+        "flags": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "avx",
+            "avx2",
+            "fma",
+            "f16c",
+            "avx512f",
+            "bmi1",
+            "bmi2",
+            "lzcnt",
+            "ssse3",
+            "sse4_2",
+            "popcnt"
+          ],
+          "properties": {
+            "avx": { "type": "boolean" },
+            "avx2": { "type": "boolean" },
+            "fma": { "type": "boolean" },
+            "f16c": { "type": "boolean" },
+            "avx512f": { "type": "boolean" },
+            "bmi1": { "type": "boolean" },
+            "bmi2": { "type": "boolean" },
+            "lzcnt": { "type": "boolean" },
+            "ssse3": { "type": "boolean" },
+            "sse4_2": { "type": "boolean" },
+            "popcnt": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "topology": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "packages",
+        "cores",
+        "threads_per_core",
+        "distance_known",
+        "l3_bytes_total",
+        "nodes",
+        "distance",
+        "caches"
+      ],
+      "properties": {
+        "source": { "enum": ["sysfs", "windows-api"] },
+        "packages": { "type": "integer", "minimum": 1 },
+        "cores": { "type": "integer", "minimum": 1 },
+        "threads_per_core": { "type": "integer", "minimum": 1 },
+        "distance_known": { "type": "boolean" },
+        "l3_bytes_total": { "type": "integer", "minimum": 0 },
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/node" }
+        },
+        "distance": { "$ref": "#/definitions/matrix_int" },
+        "caches": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/cache" }
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "cpus", "mem_bytes"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 0 },
+        "cpus": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "mem_bytes": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "type", "size_bytes", "line_bytes", "ways", "shared_cpus"],
+      "properties": {
+        "level": { "type": "integer", "minimum": 1 },
+        "type": { "enum": ["data", "instruction", "unified", "unknown"] },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "line_bytes": { "type": "integer", "minimum": 0 },
+        "ways": { "type": "integer", "minimum": 0 },
+        "shared_cpus": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "kernel_knobs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "numa_balancing",
+        "thp_enabled",
+        "thp_defrag",
+        "cpufreq_governor",
+        "intel_idle_max_cstate",
+        "zone_reclaim_mode"
+      ],
+      "properties": {
+        "numa_balancing": { "type": ["string", "null"] },
+        "thp_enabled": { "type": ["string", "null"] },
+        "thp_defrag": { "type": ["string", "null"] },
+        "cpufreq_governor": { "type": ["string", "null"] },
+        "intel_idle_max_cstate": { "type": ["string", "null"] },
+        "zone_reclaim_mode": { "type": ["string", "null"] }
+      }
+    },
+    "matrix_int": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "array",
+        "minItems": 1,
+        "items": { "type": "integer" }
+      }
+    },
+    "matrix": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "array",
+        "minItems": 1,
+        "items": { "type": "number", "minimum": 0 }
+      }
+    },
+    "bw_gbs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["local", "matrix", "matrix_1t", "matrix_nt_store", "matrix_threads"],
+      "properties": {
+        "local": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/node_bw" }
+        },
+        "matrix": { "$ref": "#/definitions/matrix" },
+        "matrix_1t": { "$ref": "#/definitions/matrix" },
+        "matrix_nt_store": { "$ref": "#/definitions/matrix" },
+        "matrix_threads": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "node_bw": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node", "results"],
+      "properties": {
+        "node": { "type": "integer", "minimum": 0 },
+        "results": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "threads",
+              "read",
+              "nt_store",
+              "read_seconds",
+              "store_seconds",
+              "read_bytes",
+              "store_bytes"
+            ],
+            "properties": {
+              "threads": { "type": "integer", "minimum": 1 },
+              "read": { "type": "number", "minimum": 0 },
+              "nt_store": { "type": "number", "minimum": 0 },
+              "read_seconds": { "type": "number", "minimum": 0 },
+              "store_seconds": { "type": "number", "minimum": 0 },
+              "read_bytes": { "type": "integer", "minimum": 0 },
+              "store_bytes": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "latency_meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["region_bytes", "stride_bytes", "hops", "permutation_ok", "thp_granted"],
+      "properties": {
+        "region_bytes": { "type": "integer", "minimum": 0 },
+        "stride_bytes": { "type": "integer", "minimum": 8 },
+        "hops": { "type": "integer", "minimum": 1 },
+        "permutation_ok": { "type": "boolean" },
+        "thp_granted": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "enum": [-1, 0, 1] }
+          }
+        }
+      }
+    },
+    "barrier_ns": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["flat", "hier", "pernode"],
+      "properties": {
+        "flat": { "$ref": "#/definitions/barrier_group" },
+        "hier": { "$ref": "#/definitions/barrier_group" },
+        "pernode": { "$ref": "#/definitions/barrier_group" }
+      }
+    },
+    "barrier_group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rounds", "points"],
+      "properties": {
+        "rounds": { "type": "integer", "minimum": 1 },
+        "points": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["threads", "nodes", "threads_per_core", "rounds", "ns_per_round"],
+            "properties": {
+              "node": { "type": "integer", "minimum": -1 },
+              "threads": { "type": "integer", "minimum": 2 },
+              "nodes": { "type": "integer", "minimum": 1 },
+              "threads_per_core": { "type": "integer", "minimum": 1 },
+              "rounds": { "type": "integer", "minimum": 0 },
+              "ns_per_round": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

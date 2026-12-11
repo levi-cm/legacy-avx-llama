@@ -3,3 +3,8 @@
 *.py text eol=lf
 # the fixed KLD corpus must be byte-identical on every host (token ids depend on it)
 scripts/tiny-models/kld-text.txt text eol=lf
+
+
+# snb-tune sysfs fixtures are byte-exact fixtures (tests compare them to the
+# generator); never apply CRLF conversion to them
+tools/snb-tune/tests/fixtures/** -text

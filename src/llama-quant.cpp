@@ -288,6 +288,9 @@ static void llama_tensor_dequantize_impl(ggml_type type,
 static bool tensor_allows_quantization(const llama_model_quantize_params * params, llm_arch arch, const ggml_tensor * tensor) {
     if (params->only_copy) { return false; }
 
+    // MXFP8 pass-through: re-encoding an already MXFP8 table would add loss for nothing
+    if (tensor->type == GGML_TYPE_MXFP8) { return false; }
+
     // quantize only 2D+ tensors (matrices, experts, conv kernels)
     if (ggml_n_dims(tensor) < 2) { return false; }
 

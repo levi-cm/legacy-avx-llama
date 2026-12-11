@@ -34,3 +34,19 @@ bool ggml_cpu_extra_work_size(int n_threads, const struct ggml_tensor * op, size
     }
     return false;
 }
+
+bool ggml_cpu_extra_compute_forward_mmid_glu(const struct ggml_compute_params * params, const struct ggml_tensor * gate,
+                                             const struct ggml_tensor * up, struct ggml_tensor * glu) {
+    for (auto extra : ggml_backend_cpu_get_extra_buffer_types()) {
+        if (extra && extra->context) {
+            auto buf_extra = (ggml::cpu::extra_buffer_type *) extra->context;
+            auto traits_g  = buf_extra->get_tensor_traits(gate);
+            // both weights must be handled by the same traits (same layout and kernel)
+            if (traits_g && traits_g == buf_extra->get_tensor_traits(up) &&
+                traits_g->compute_forward_mmid_glu(params, gate, up, glu)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}

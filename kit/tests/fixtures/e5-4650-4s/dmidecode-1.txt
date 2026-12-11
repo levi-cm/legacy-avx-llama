@@ -1,0 +1,10 @@
+Handle 0x0001, DMI type 1, 27 bytes
+	System Information
+		Manufacturer: Cisco Systems Inc
+		Product Name: UCS C420 M3
+		Version: 1
+		Serial Number: FCH1945V0AB
+		UUID: 6c3f1a2b-4d5e-6f70-8192-a3b4c5d6e7f8
+		Wake-up Type: Power Switch
+		SKU Number: Not Specified
+		Family: UCS C-Series

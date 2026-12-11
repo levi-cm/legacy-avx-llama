@@ -230,6 +230,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+
+# speculative decoding: verification batch (n = 1 + n_draft) bit-identical to n = 1 decode (task 031); needs -m MODEL
+llama_build(test-spec-batch-invariance.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
@@ -380,6 +383,9 @@ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
+# AVX1 element-wise / reduction kernels vs scalar references (task 017)
+llama_build_and_test(test-snb-tiny-ops.cpp LABEL "main behavior backend" LINK ggml)
+
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
@@ -400,17 +406,77 @@ endif()
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-barrier-hier.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-barrier-hier PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
+    llama_build_and_test(test-numa-repl.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-numa-shard.cpp LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-mxfp4-repack.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-iq4-q4_0-repack.cpp LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-mxfp4-moe-glu.cpp LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-mxfp8.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-quantize-q8k-snb.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-src1-pack-reuse.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-bf16-snb.cpp     LABEL "main behavior backend"  LINK ggml)
+endif()
+
+# SNB fp16<->fp32 software conversion (AVX1, no F16C): exhaustive bit-exactness test.
+# Compiles ggml/src/ggml-cpu/simd-fp16-snb.h directly, so it needs AVX (and SSE4.1) enabled
+# for this target even when the rest of the build is scalar/SSE.
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64|x86_64h|i[3-6]86)")
+    llama_build_and_test(test-fp16-snb.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-fp16-snb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu)
+    if (MSVC)
+        target_compile_options(test-fp16-snb PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-fp16-snb PRIVATE -mavx)
+    endif()
+
+    # SNB Q8_0 TG path (task 020): Q8_0_R4 repack + batch-1..4 GEMV + PP fallback. Compiles
+    # ggml/src/ggml-cpu/arch/x86/snb-q8_0-gemv.h directly, so it has the same AVX-only shape.
+    llama_build_and_test(test-q8-0-tg-snb.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-q8-0-tg-snb PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu/arch/x86)
+    if (MSVC)
+        target_compile_options(test-q8-0-tg-snb PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-q8-0-tg-snb PRIVATE -mavx -msse4.2)
+    endif()
+
+    # task 039: FA prefill kernel on shared q8_0 K/V rows (header-only, AVX1)
+    llama_build_and_test(test-fa-prefill-snb.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-fa-prefill-snb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src
+                                                           ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu)
+    if (MSVC)
+        target_compile_options(test-fa-prefill-snb PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-fa-prefill-snb PRIVATE -mavx -msse4.1)
+    endif()
+endif()
+
+# Q8_0 flash-attention decode kernels (heads as columns, task 026): scalar-reference test of the
+# inner kernels in ggml/src/ggml-cpu/fa-q8_0-hc.h. Needs AVX (and SSE4.1) for this target even when
+# the rest of the build is scalar/SSE; without AVX the kernels are compiled out and the test skips.
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64|x86_64h|i[3-6]86)")
+    llama_build_and_test(test-fa-q8_0-hc.cpp LABEL "main behavior" LINK ggml)
+    target_include_directories(test-fa-q8_0-hc PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu)
+    if (MSVC)
+        target_compile_options(test-fa-q8_0-hc PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-fa-q8_0-hc PRIVATE -mavx)
+    endif()
 endif()
 
 # libmtmd
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
-
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
 
 llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
@@ -448,6 +514,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
+
+# NUMA placement planner (task 010): pure logic, synthetic tensor lists, no model files
+llama_build_and_test(test-numa-plan.cpp LABEL "main behavior" LINK llama-numa-plan-core)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
