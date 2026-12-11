@@ -6746,9 +6746,11 @@ void ggml_gemm_mxfp4_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, s
 #if defined(__GNUC__)
 #define Q4_R4_SNB_OPAQUE(p) __asm__("" : "+r"(p))
 #define Q4_R4_SNB_UNROLL    _Pragma("GCC unroll 4")
+#define Q4_R4_SNB_UNROLL_FULL _Pragma("GCC unroll 8")   // inner loops with 2*NCP <= 8 iterations
 #else
 #define Q4_R4_SNB_OPAQUE(p) ((void) 0)
 #define Q4_R4_SNB_UNROLL
+#define Q4_R4_SNB_UNROLL_FULL
 #endif
 
 // fp16 -> fp32, 4 values (8 bytes), bit-identical to GGML_CPU_FP16_TO_FP32 == ggml_compute_fp16_to_fp32
@@ -7055,6 +7057,302 @@ void ggml_gemv_iq4_xs_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, 
         case 3: gemv_iq4_xs_r4_snb<3>(n, ngroups, x, gstride, vy, s); break;
         case 4: gemv_iq4_xs_r4_snb<4>(n, ngroups, x, gstride, vy, s); break;
         default: GGML_ABORT("ggml_gemv_iq4_xs_r4_snb: ncols must be 1..4");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Q4_0 / IQ4_NL / IQ4_XS R4 SNB prompt-processing GEMM (task 045). Same weight layouts, activation buffers and scalar
+// references as the GEMV above; design, port ledger, tile shapes and uiCA numbers:
+// docs/research/kernel-iq4-q4_0-pp.md.
+//
+// Per 4-row block the weights are decoded once (Q4_0: 4 loads + 4 psrlw + 8 pand; IQ4: the same plus 8 pshufb into the
+// codebook) and reused by all 2*NCP columns of the tile, and two columns share one 256-bit float accumulator (lanes
+// 0-3 = column 2cp, lanes 4-7 = column 2cp+1), which halves the float epilogue to 1 vmulps per block x column. The
+// integer dot product per block x column:
+//
+//  * Q4_0: the nibbles (0..15) are the unsigned operand and the q8 quads (|q| <= 127) the signed one, so 8 pmaddubsw
+//    are chained in int16 (|sum| <= 8 quads * 2 * 15 * 127 = 30480 < 32767) and widened once: 9 p0 uops, against 10
+//    for the GEMV (whose activation pairs only feed 4 quads into one int16 chain, hence 2 pmaddwd).
+//  * IQ4_NL / IQ4_XS: the codebook spans -127..113, so the sign trick is needed (psignb on both operands) and every
+//    pmaddubsw has to be widened immediately (|2 products| <= 2 * 127 * 127 = 32258 < 32767, 2 pairs would saturate):
+//    16 p0 uops per block x column. IQ4_XS folds the int16 6-bit sub-block scale into the pmaddwd (as the GEMV does)
+//    and keeps the int32 sum over the 8 sub-blocks of a super-block, so its float step runs once per 256 weights.
+//
+// Dispatch (traits): only for ncols > GGML_CPU_BATCH_INVARIANT_N, so the 5..16 column batches of speculative decoding
+// keep the per-column GEMV path and its accumulation order (#27).
+// ---------------------------------------------------------------------------------------------------------------
+
+// one decoded 4-row weight block in activation-quad order: v[q] multiplies the q8 quad yq[q]. q < 4 are the low
+// nibbles of the block's four 16-byte groups (k = 4q..4q+3), q >= 4 the high nibbles (k = 16+4(q-4)..)
+struct q4_r4_snb_w8 {
+    __m128i v[8];
+};
+
+// Q4_0: the nibbles are the values, no LUT
+static inline q4_r4_snb_w8 q4_r4_snb_decode_lin(const uint8_t * GGML_RESTRICT q, const __m128i m4) {
+    const __m128i a0 = _mm_loadu_si128((const __m128i *) (q +  0));
+    const __m128i a1 = _mm_loadu_si128((const __m128i *) (q + 16));
+    const __m128i a2 = _mm_loadu_si128((const __m128i *) (q + 32));
+    const __m128i a3 = _mm_loadu_si128((const __m128i *) (q + 48));
+    q4_r4_snb_w8 w;
+    w.v[0] = _mm_and_si128(a0, m4);
+    w.v[1] = _mm_and_si128(a1, m4);
+    w.v[2] = _mm_and_si128(a2, m4);
+    w.v[3] = _mm_and_si128(a3, m4);
+    w.v[4] = _mm_and_si128(_mm_srli_epi16(a0, 4), m4);
+    w.v[5] = _mm_and_si128(_mm_srli_epi16(a1, 4), m4);
+    w.v[6] = _mm_and_si128(_mm_srli_epi16(a2, 4), m4);
+    w.v[7] = _mm_and_si128(_mm_srli_epi16(a3, 4), m4);
+    return w;
+}
+
+// IQ4_NL / IQ4_XS: pshufb into the signed codebook
+static inline q4_r4_snb_w8 iq4_r4_snb_decode_lut(const uint8_t * GGML_RESTRICT q, const __m128i lut, const __m128i m4) {
+    const __m128i a0 = _mm_loadu_si128((const __m128i *) (q +  0));
+    const __m128i a1 = _mm_loadu_si128((const __m128i *) (q + 16));
+    const __m128i a2 = _mm_loadu_si128((const __m128i *) (q + 32));
+    const __m128i a3 = _mm_loadu_si128((const __m128i *) (q + 48));
+    q4_r4_snb_w8 w;
+    w.v[0] = _mm_shuffle_epi8(lut, _mm_and_si128(a0, m4));
+    w.v[1] = _mm_shuffle_epi8(lut, _mm_and_si128(a1, m4));
+    w.v[2] = _mm_shuffle_epi8(lut, _mm_and_si128(a2, m4));
+    w.v[3] = _mm_shuffle_epi8(lut, _mm_and_si128(a3, m4));
+    w.v[4] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(a0, 4), m4));
+    w.v[5] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(a1, 4), m4));
+    w.v[6] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(a2, 4), m4));
+    w.v[7] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(a3, 4), m4));
+    return w;
+}
+
+// Q4_0, one 4-row block x one column: 8 pmaddubsw chained in int16, one pmaddwd. The (q - 8) offset is removed by the
+// caller with its precomputed 8 * sum(y). int16 headroom: |partial sum| <= 8 quads * 2 * 15 * 127 = 30480 < 32767.
+static inline __m128i q4_r4_snb_dot_lin(const q4_r4_snb_w8 & w, const uint8_t * GGML_RESTRICT y, const __m128i ones) {
+    const __m128i * yq = (const __m128i *) y;
+    __m128i s = _mm_maddubs_epi16(w.v[0], _mm_load_si128(yq + 0));
+    s = _mm_add_epi16(s, _mm_maddubs_epi16(w.v[1], _mm_load_si128(yq + 1)));
+    s = _mm_add_epi16(s, _mm_maddubs_epi16(w.v[2], _mm_load_si128(yq + 2)));
+    s = _mm_add_epi16(s, _mm_maddubs_epi16(w.v[3], _mm_load_si128(yq + 3)));
+    s = _mm_add_epi16(s, _mm_maddubs_epi16(w.v[4], _mm_load_si128(yq + 4)));
+    s = _mm_add_epi16(s, _mm_maddubs_epi16(w.v[5], _mm_load_si128(yq + 5)));
+    s = _mm_add_epi16(s, _mm_maddubs_epi16(w.v[6], _mm_load_si128(yq + 6)));
+    s = _mm_add_epi16(s, _mm_maddubs_epi16(w.v[7], _mm_load_si128(yq + 7)));
+    return _mm_madd_epi16(s, ones);
+}
+
+// IQ4_NL / IQ4_XS, one 4-row block x one column: |v| is the unsigned operand and y * sign(v) the signed one, each
+// pmaddubsw widened at once with `scale` = ones (IQ4_NL) or the int16 sub-block scale (IQ4_XS)
+static inline __m128i iq4_r4_snb_dot_lut(const q4_r4_snb_w8 & w, const uint8_t * GGML_RESTRICT y, const __m128i scale) {
+    const __m128i * yq = (const __m128i *) y;
+    __m128i acc = _mm_madd_epi16(
+        _mm_maddubs_epi16(_mm_sign_epi8(w.v[0], w.v[0]), _mm_sign_epi8(_mm_load_si128(yq + 0), w.v[0])), scale);
+    Q4_R4_SNB_UNROLL
+    for (int q = 1; q < 8; ++q) {
+        const __m128i s = _mm_madd_epi16(
+            _mm_maddubs_epi16(_mm_sign_epi8(w.v[q], w.v[q]), _mm_sign_epi8(_mm_load_si128(yq + q), w.v[q])), scale);
+        acc = _mm_add_epi32(acc, s);
+    }
+    return acc;
+}
+
+// per-format glue for the shared 32-weight-block driver
+struct q4_r4_snb_gemm_lin {  // Q4_0
+    static constexpr bool LUT = false;
+    static inline q4_r4_snb_w8 decode(const uint8_t * q, const __m128i lut, const __m128i m4) {
+        return q4_r4_snb_decode_lin(q, m4);
+    }
+    static inline __m128i dot(const q4_r4_snb_w8 & w, const uint8_t * y, const __m128i scale) {
+        return q4_r4_snb_dot_lin(w, y, scale);
+    }
+};
+
+struct q4_r4_snb_gemm_lut {  // IQ4_NL
+    static constexpr bool LUT = true;
+    static inline q4_r4_snb_w8 decode(const uint8_t * q, const __m128i lut, const __m128i m4) {
+        return iq4_r4_snb_decode_lut(q, lut, m4);
+    }
+    static inline __m128i dot(const q4_r4_snb_w8 & w, const uint8_t * y, const __m128i scale) {
+        return iq4_r4_snb_dot_lut(w, y, scale);
+    }
+};
+
+// one weight block (h = 0 or 1 of the current activation pair) x NCP column pairs, two columns per float accumulator
+// acc[cp] lane set: lanes 0-3 = column 2cp, lanes 4-7 = column 2cp+1. `yoff` is the byte offset of the block pair in
+// the per-column activation buffers (GGML_Q4_R4_SNB_ACT_PAIR per pair), so no per-column pointer array is needed.
+template <typename FMT, int NCP>
+static inline void q4_r4_snb_gemm_block(const uint8_t * GGML_RESTRICT q, const uint8_t * GGML_RESTRICT e, int h,
+                                        const void * const * GGML_RESTRICT vy, size_t yoff, __m256 * acc,
+                                        const __m128i lut, const __m128i m4, const __m128i ones) {
+    const q4_r4_snb_w8 w   = FMT::decode(q, lut, m4);
+    const __m128       dxr = q4_r4_snb_f16x4(e);
+    const __m256       dx  = _mm256_insertf128_ps(_mm256_castps128_ps256(dxr), dxr, 1);
+    Q4_R4_SNB_UNROLL
+    for (int cp = 0; cp < NCP; ++cp) {
+        const uint8_t * pa = (const uint8_t *) vy[2 * cp + 0] + yoff;
+        const uint8_t * pb = (const uint8_t *) vy[2 * cp + 1] + yoff;
+        __m128i ia = FMT::dot(w, pa + 128 * h, ones);
+        __m128i ib = FMT::dot(w, pb + 128 * h, ones);
+        if (!FMT::LUT) {
+            // Q4_0: remove the 8 * sum(y) of the (q - 8) offset
+            ia = _mm_sub_epi32(ia, _mm_load_si128((const __m128i *) (pa + 288 + 16 * h)));
+            ib = _mm_sub_epi32(ib, _mm_load_si128((const __m128i *) (pb + 288 + 16 * h)));
+        }
+        const __m256 fi = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(ia), ib, 1));
+        const __m256 dy = _mm256_insertf128_ps(
+            _mm256_castps128_ps256(_mm_load_ps((const float *) (pa + 256 + 16 * h))),
+            _mm_load_ps((const float *) (pb + 256 + 16 * h)), 1);
+        acc[cp] = _mm256_add_ps(acc[cp], _mm256_mul_ps(fi, _mm256_mul_ps(dx, dy)));
+    }
+}
+
+// Q4_0 / IQ4_NL: 32-weight blocks, so one float step (and one fp16 scale decode) per block x column pair
+template <typename FMT, int NCP>
+static void gemm_q4_r4_snb_32(int n, int ngroups, const uint8_t * GGML_RESTRICT x, size_t gstride,
+                              const void * const * vy, float * const * s) {
+    const int nb = n / QK4_0;
+
+    const __m128i lut  = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
+    const __m128i m4   = _mm_set1_epi8(0x0f);
+    const __m128i ones = _mm_set1_epi16(1);
+
+    for (int g = 0; g < ngroups; ++g) {
+        const uint8_t * d16    = x + (size_t) g * gstride;
+        const uint8_t * qs     = d16 + (size_t) nb * 8;
+        const uint8_t * qs_end = qs + (size_t) (nb & ~1) * 64;
+
+        __m256 acc[NCP];
+        Q4_R4_SNB_UNROLL
+        for (int cp = 0; cp < NCP; ++cp) {
+            acc[cp] = _mm256_setzero_ps();
+        }
+
+        const uint8_t * q = qs;
+        const uint8_t * e = d16;
+        size_t          yoff = 0;
+        while (q < qs_end) {
+#if GGML_Q4_R4_SNB_PREFETCH > 0
+            _mm_prefetch((const char *) q + GGML_Q4_R4_SNB_PREFETCH, _MM_HINT_T0);
+            _mm_prefetch((const char *) q + GGML_Q4_R4_SNB_PREFETCH + 64, _MM_HINT_T0);
+            _mm_prefetch((const char *) e + GGML_Q4_R4_SNB_PREFETCH / 8, _MM_HINT_T0);
+#endif
+            q4_r4_snb_gemm_block<FMT, NCP>(q,      e,     0, vy, yoff, acc, lut, m4, ones);
+            q4_r4_snb_gemm_block<FMT, NCP>(q + 64, e + 8, 1, vy, yoff, acc, lut, m4, ones);
+
+            q += 128;
+            e += 16;
+            yoff += GGML_Q4_R4_SNB_ACT_PAIR;
+            Q4_R4_SNB_OPAQUE(q);
+            Q4_R4_SNB_OPAQUE(e);
+            Q4_R4_SNB_OPAQUE(yoff);
+        }
+        if (nb & 1) {
+            // odd block count: the last block is the first half of the last activation pair
+            q4_r4_snb_gemm_block<FMT, NCP>(q, e, 0, vy, yoff, acc, lut, m4, ones);
+        }
+        Q4_R4_SNB_UNROLL
+        for (int cp = 0; cp < NCP; ++cp) {
+            _mm_storeu_ps(s[2 * cp + 0] + 4 * g, _mm256_castps256_ps128(acc[cp]));
+            _mm_storeu_ps(s[2 * cp + 1] + 4 * g, _mm256_extractf128_ps(acc[cp], 1));
+        }
+    }
+}
+
+// IQ4_XS: 256-weight super-blocks. The int32 sum runs over the 8 sub-blocks (exact integer addition, as in the GEMV)
+// and one float step per super-block x column pair applies d(weight row) * d(q8_K).
+template <int NCP>
+static void gemm_iq4_xs_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x, size_t gstride,
+                               const void * const * vy, float * const * s) {
+    const int nblk = n / QK_K;
+
+    const __m128i lut = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
+    const __m128i m4  = _mm_set1_epi8(0x0f);
+
+    for (int g = 0; g < ngroups; ++g) {
+        const uint8_t * grp = x + (size_t) g * gstride;
+
+        __m256 acc[NCP];
+        Q4_R4_SNB_UNROLL
+        for (int cp = 0; cp < NCP; ++cp) {
+            acc[cp] = _mm256_setzero_ps();
+        }
+
+        for (int b = 0; b < nblk; ++b) {
+            const uint8_t * blk = grp + (size_t) b * (8 + 24 + 8 * 64);
+#if GGML_Q4_R4_SNB_PREFETCH > 0
+            _mm_prefetch((const char *) blk + GGML_Q4_R4_SNB_PREFETCH, _MM_HINT_T0);
+            _mm_prefetch((const char *) blk + GGML_Q4_R4_SNB_PREFETCH + 64, _MM_HINT_T0);
+#endif
+            __m128i acc32[2 * NCP];
+            Q4_R4_SNB_UNROLL
+            for (int c = 0; c < 2 * NCP; ++c) {
+                acc32[c] = _mm_setzero_si128();
+            }
+            for (int i = 0; i < 8; ++i) {
+                const __m128i      lsv = iq4_xs_r4_snb_ls(blk + 8 + i * 3);
+                const q4_r4_snb_w8 w   = iq4_r4_snb_decode_lut(blk + 32 + i * 64, lut, m4);
+                Q4_R4_SNB_UNROLL_FULL
+                for (int c = 0; c < 2 * NCP; ++c) {
+                    const uint8_t * y = (const uint8_t *) vy[c] + (size_t) b * GGML_IQ4_XS_R4_SNB_ACT_BLOCK + (size_t) i * 128;
+                    acc32[c] = _mm_add_epi32(acc32[c], iq4_r4_snb_dot_lut(w, y, lsv));
+                }
+            }
+            const __m128 dxr = q4_r4_snb_f16x4(blk);
+            const __m256 dx  = _mm256_insertf128_ps(_mm256_castps128_ps256(dxr), dxr, 1);
+            Q4_R4_SNB_UNROLL
+            for (int cp = 0; cp < NCP; ++cp) {
+                const uint8_t * pa = (const uint8_t *) vy[2 * cp + 0] + (size_t) b * GGML_IQ4_XS_R4_SNB_ACT_BLOCK;
+                const uint8_t * pb = (const uint8_t *) vy[2 * cp + 1] + (size_t) b * GGML_IQ4_XS_R4_SNB_ACT_BLOCK;
+                const __m256 fi = _mm256_cvtepi32_ps(
+                    _mm256_insertf128_si256(_mm256_castsi128_si256(acc32[2 * cp + 0]), acc32[2 * cp + 1], 1));
+                const __m256 dy = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps((const float *) (pa + 1024))),
+                                                       _mm_load_ps((const float *) (pb + 1024)), 1);
+                acc[cp] = _mm256_add_ps(acc[cp], _mm256_mul_ps(fi, _mm256_mul_ps(dx, dy)));
+            }
+        }
+        Q4_R4_SNB_UNROLL
+        for (int cp = 0; cp < NCP; ++cp) {
+            _mm_storeu_ps(s[2 * cp + 0] + 4 * g, _mm256_castps256_ps128(acc[cp]));
+            _mm_storeu_ps(s[2 * cp + 1] + 4 * g, _mm256_extractf128_ps(acc[cp], 1));
+        }
+    }
+}
+
+// 2..8 columns, even only (the caller runs the GEMV for an odd trailing column)
+void ggml_gemm_q4_0_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s) {
+    assert(n % QK4_0 == 0);
+    assert(ncols >= 2 && ncols % 2 == 0);
+    const uint8_t * x = (const uint8_t *) vx;
+    switch (ncols) {
+        case 2: gemm_q4_r4_snb_32<q4_r4_snb_gemm_lin, 1>(n, ngroups, x, gstride, vy, s); break;
+        case 4: gemm_q4_r4_snb_32<q4_r4_snb_gemm_lin, 2>(n, ngroups, x, gstride, vy, s); break;
+        case 6: gemm_q4_r4_snb_32<q4_r4_snb_gemm_lin, 3>(n, ngroups, x, gstride, vy, s); break;
+        case 8: gemm_q4_r4_snb_32<q4_r4_snb_gemm_lin, 4>(n, ngroups, x, gstride, vy, s); break;
+        default: GGML_ABORT("ggml_gemm_q4_0_r4_snb: ncols must be even and 2..8");
+    }
+}
+
+void ggml_gemm_iq4_nl_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s) {
+    assert(n % QK4_NL == 0);
+    assert(ncols >= 2 && ncols % 2 == 0);
+    const uint8_t * x = (const uint8_t *) vx;
+    switch (ncols) {
+        case 2: gemm_q4_r4_snb_32<q4_r4_snb_gemm_lut, 1>(n, ngroups, x, gstride, vy, s); break;
+        case 4: gemm_q4_r4_snb_32<q4_r4_snb_gemm_lut, 2>(n, ngroups, x, gstride, vy, s); break;
+        case 6: gemm_q4_r4_snb_32<q4_r4_snb_gemm_lut, 3>(n, ngroups, x, gstride, vy, s); break;
+        case 8: gemm_q4_r4_snb_32<q4_r4_snb_gemm_lut, 4>(n, ngroups, x, gstride, vy, s); break;
+        default: GGML_ABORT("ggml_gemm_iq4_nl_r4_snb: ncols must be even and 2..8");
+    }
+}
+
+void ggml_gemm_iq4_xs_r4_snb(int n, int ngroups, const void * GGML_RESTRICT vx, size_t gstride, int ncols, const void * const * vy, float * const * s) {
+    assert(n % QK_K == 0);
+    assert(ncols >= 2 && ncols % 2 == 0);
+    const uint8_t * x = (const uint8_t *) vx;
+    switch (ncols) {
+        case 2: gemm_iq4_xs_r4_snb<1>(n, ngroups, x, gstride, vy, s); break;
+        case 4: gemm_iq4_xs_r4_snb<2>(n, ngroups, x, gstride, vy, s); break;
+        case 6: gemm_iq4_xs_r4_snb<3>(n, ngroups, x, gstride, vy, s); break;
+        case 8: gemm_iq4_xs_r4_snb<4>(n, ngroups, x, gstride, vy, s); break;
+        default: GGML_ABORT("ggml_gemm_iq4_xs_r4_snb: ncols must be even and 2..8");
     }
 }
 
