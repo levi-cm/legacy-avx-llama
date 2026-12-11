@@ -5,6 +5,23 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **062 merged (#46)**: `--cache-reuse` cannot be exact by re-rotating K: a moved chunk keeps the causal history of the
+  dropped tokens (state dump: layer 0 equal, layer 1 latent already off; tiny-llama/qwen3moe drift 3–5 nats too). Fixed a real
+  shift bug (delta RoPE re-applied the YaRN magnitude `attn_factor`; `src/llama-kv-cache-shift.h`), `test-mla-kshift` (24 cases, SDE).
+  MLA/low-rank-KV, DSA indexer and DSV4 caches refuse the shift. **Orchestrator review edit:** dropped the lane's extra Llama/Qwen3MoE
+  refusal — non-target archs keep mainline's opt-in approximate `--cache-reuse`; only the target families are fail-closed.
+  Gate on #46 + edit + main PASS.
+- 2026-12-11 · **061 merged (#44)**: gate SDE subset uses compact `snb_gate=1` test-backend-ops cases per repack format (every
+  dispatch width, tails, batched src1, row tiling, MUL_MAT_ID broadcast/per-slot/dup ids) instead of all upstream shapes:
+  884 s → 343 s (lane), six planted faults caught; `tbo.sh --sde-full-repack` runs the old all-shapes set. Orchestrator added
+  n = 21/23 cases (#39's GEMM 4-/6-column tiles). Gated in one combo run main + #42 + #44 + #31 (SDE 576/576 PASS).
+- 2026-12-11 · **040 merged (#42)**: NUMA-aware repacked layouts. Layout interface in `traits.h` (`layout_traits`, `repack`,
+  `layout_supports_op`, `numa_repl_ok`); `CPU_NUMA_REPL_PACKED` (one repacked copy per node, offered before the repack buffers);
+  `CPU_NUMA_SHARD` uses the same lookup. MXFP4 R4 (dense + sharded/replicated experts + fused MoE) and Q8_0 R4 opt in; #32's guard
+  removed. `test-numa-repack` (placement, per-node bytes, bit-identical, poison) native/SDE/QEMU 4 nodes; logits byte-identical NUMA
+  off vs on. Costmodel DSV4.1 d26: 9.24 t/s flat / 8.84 hier (vs 8.02…5.56 "kernel wins" before). Switches `GGML_NUMA_REPACK=0`,
+  `GGML_NUMA_TRACE=1`. Gate on #42 + main PASS. Plus **loader fix 33b16bf**: F32 Engram/PLE tables accepted again (#7's check used
+  `to_float`, which F32 lacks); `tiny-deepseek41-f32.gguf` loads (llama-bench on the gated build).
 - 2026-12-11 · **065 merged (#45)**, analysis: one compute-margin table for every SNB kernel (GCC 14 `-march=sandybridge`, uiCA +
   llvm-mca on the Athlon; MSVC half not run — PCAlina saturated). **n = 1 TG passes 1.5× everywhere** (MXFP4 2.94, Q8_0 3.92, Q4_K 3.17,
   Q4_0 2.70, IQ4_NL 1.81; IQ4_XS 1.59 provisional, full super-block not scored). **n = 4 is compute-limited on the target** (unique-weight
@@ -292,13 +309,13 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 031 spec-decoding-snb (Opus) | claude | #27 | **merged** |
 | 032 expert-row-shard (Opus) | claude | #29 | **merged** |
 | 033 autotune-apply | pi | #26 | **merged** |
-| 034 q6_K-tg-kernel | pi | #31 | gating (combo with #42, #44) + KLD |
+| 034 q6_K-tg-kernel | pi | #31 | gate PASS; KLD numerics FAIL (0.005) → truth check |
 | 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
 | 036 multi-stream-serving | pi | #30 | **merged** |
 | 037 glm-dsa-long-context | – | – | starting |
 | 038 op-profile-for-kit | pi | #36 | **merged** |
 | 039 long-prefill (Opus) | claude | #34 | **merged** |
-| 040 numa-aware-repack (Opus) | claude | #42 | gating (orchestrator, with b1481db) |
+| 040 numa-aware-repack (Opus) | claude | #42 | **merged** |
 | 041 fa-decode-kv-split | – | – | starting |
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
@@ -311,15 +328,15 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 055 kv-placement (Opus) | – | – | starting |
 | 056 numa-review (Opus) | – | – | starting |
 | 058 upstream-scan (Opus) | claude | #41 | **merged** |
-| 059 mhc-mix-fusion (Codex) | codex | – | starting |
-| 060 r4-shard-opt-in | – | – | spec; starts after 040 |
-| 061 tbo-subset-trim (Codex) | codex | #44 | gating (combo with #42, #31) |
-| 062 mla-kshift (Codex) | codex | – | starting |
+| 059 mhc-mix-fusion (Codex) | codex | #47 | gating (orchestrator) |
+| 060 r4-numa-opt-in (Sol) | codex | – | running |
+| 061 tbo-subset-trim (Codex) | codex | #44 | **merged** |
+| 062 mla-kshift (Codex) | codex | #46 | **merged** (review edit) |
 | 063 router-topk-fusion (Codex) | codex | – | starting |
 | 064 perf-budget-audit (Codex) | codex | – | starting |
 | 065 kernel-margin-audit (Codex) | codex | #45 | **merged** |
 | 066 rmsnorm-quant-fusion (Codex) | codex | – | starting |
-| 067 numa-plan-at-load | – | – | spec; starts after #42 |
+| 067 numa-plan-at-load (Sol) | codex | – | running |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
