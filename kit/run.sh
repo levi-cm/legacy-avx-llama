@@ -715,6 +715,12 @@ stage_server() {
         "LLAMA_CTX=131072"   # D2: 128K-256K must stay fast; KV is small (DSV4.1 ~890 B/token)
         "LLAMA_THREADS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)"
         'LLAMA_EXTRA_ARGS="-ctk q8_0 -ctv q8_0"'
+        # Task 036 proposal (not applied here, needs an owner decision on slot count vs context):
+        #   LLAMA_CTX=393216  (3 slots x 131072, or 786432 for 256K per stream) with `-np 3` in
+        #   LLAMA_EXTRA_ARGS. One decode step then batches one token of every active slot into one
+        #   ubatch: 1.65x (DSV4.1 d26) / 1.38x (GLM-5.3 q4k) aggregate TG per the cost model, see
+        #   docs/research/multi-stream-serving.md. Today's line above leaves the server default
+        #   (-np 4, unified pool), i.e. concurrent requests share the single 128K context.
     )
 
     if is_dry; then

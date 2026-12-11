@@ -5,6 +5,11 @@
 
 struct common_speculative;
 
+// Longest draft whose verification batch (1 + draft tokens) stays on the batch-invariant CPU paths
+// (GGML_CPU_BATCH_INVARIANT_N = 16, ggml-cpu-impl.h), i.e. keeps greedy speculation token-identical to plain
+// decoding (task 031). common_speculative_draft() truncates longer drafts (the n-gram drafters propose up to 48).
+#define COMMON_SPECULATIVE_N_DRAFT_LOSSLESS_MAX 15
+
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
 
