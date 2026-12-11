@@ -33,7 +33,8 @@ if [ -z "$PY" ]; then
     bad "python3 not found: probe/report tests skipped"
 else
     for f in "$KIT/lib/probe.py" "$KIT/lib/report.py" "$KIT/lib/gguf_info.py" \
-             "$KIT/tests/test_probe.py" "$KIT/tests/test_report.py" \
+             "$KIT/lib/numa_maps.py" "$KIT/tests/test_probe.py" "$KIT/tests/test_report.py" \
+             "$KIT/tests/test_numa_maps.py" \
              "$KIT/tests/gguf_fixture.py" "$KIT/tests/test_gguf_info.py"; do
         rel=${f#"$ROOT"/}
         if "$PY" -m py_compile "$f"; then ok "py_compile $rel"; else bad "py_compile $rel"; fi
@@ -58,6 +59,13 @@ else
     else
         bad "gguf header tests (see $TMP/test_gguf.log)"
         tail -30 "$TMP/test_gguf.log"
+    fi
+    echo "== NUMA maps fixture tests =="
+    if "$PY" "$KIT/tests/test_numa_maps.py" >"$TMP/test_numa_maps.log" 2>&1; then
+        ok "$(grep -E '^Ran [0-9]+ tests' "$TMP/test_numa_maps.log" | tail -1) (NUMA maps)"
+    else
+        bad "NUMA maps tests (see $TMP/test_numa_maps.log)"
+        tail -30 "$TMP/test_numa_maps.log"
     fi
     rm -rf "$KIT/lib/__pycache__" "$KIT/tests/__pycache__"
 fi
@@ -100,7 +108,7 @@ if [ -e "$ROOT/build-kit/bin" ]; then
 else
     ok "dry run did not build (no build-kit/bin)"
 fi
-for needle in 'cmake -S' 'lscpu' 'snb_scan.py' 'test-quantize-fns' 'report.py' 'tar -czf' \
+for needle in 'cmake -S' 'lscpu' 'snb_scan.py' 'test-quantize-fns' 'report.py' 'numa_maps.py' 'tar -czf' \
               'GGML_CPU_PROFILE=1' '--numa replicate' 'op-profile/'; do
     if grep -qF -- "$needle" "$TMP/dryrun.log"; then ok "dry run prints '$needle'"; else
         bad "dry run does not print '$needle'"; fi
@@ -123,8 +131,18 @@ else
     bad "dry run does not use llama-snb-tune --quick"
 fi
 
-echo "== dry run with --exec-prefix (test mode) =="
 : >"$TMP/tiny.gguf"
+echo "== dry run of NUMA residency with serving slots (tasks 042 and 098) =="
+if KIT_SLOTS=2 KIT_CTX_PER_SLOT=8192 bash "$KIT/run.sh" --dry-run --only bench \
+        --no-profile --model "$TMP/tiny.gguf" --out "$TMP/report-numa" \
+        >"$TMP/dryrun-numa.log" 2>&1 &&
+        grep -qE 'numa_maps\.py .*llama-server .* -c 16384 -np 2 .*--numa replicate' "$TMP/dryrun-numa.log"; then
+    ok "real-model NUMA snapshot uses the configured total context and slots with profiling disabled"
+else
+    bad "real-model NUMA snapshot did not use the configured serving context and slots"
+fi
+
+echo "== dry run with --exec-prefix (test mode) =="
 PFX='qemu-x86_64 -cpu SandyBridge'
 if bash "$KIT/run.sh" --dry-run --skip-apt --out "$TMP/report-prefix" \
         --exec-prefix "$PFX" --tiny-model "$TMP/tiny.gguf" --model "$TMP/tiny.gguf" \
@@ -184,6 +202,11 @@ if grep -qE "^\[dry-run\] timeout -k 30 300 $PFX .*/llama-cli .*--numa replicate
     ok "NUMA self-check runs through the prefix (task 056)"
 else
     bad "NUMA self-check does not run through the prefix"
+fi
+if ! grep -qF 'numa_maps.py' "$TMP/dryrun-prefix.log"; then
+    ok "NUMA page snapshot is skipped under qemu-user"
+else
+    bad "NUMA page snapshot tried to read qemu-user's host mappings"
 fi
 if grep -qE '^LLAMA_API_KEY=[0-9a-f]{16,}' "$TMP/dryrun-prefix.log"; then
     bad "prefixed dry run printed an API key"
