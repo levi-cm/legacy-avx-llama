@@ -543,6 +543,22 @@ int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 // the internal ops of the CPU backend (see ggml_custom_4d)
 bool ggml_cpu_internal_op_supported(const char * id);
 
+// NUMA weight replicas (numa-repl.cpp, task 015). ggml_cpu_numa_repl_n is 0 unless
+// ggml_numa_init(GGML_NUMA_STRATEGY_REPLICATE) ran; then it is the number of replicas.
+extern int ggml_cpu_numa_repl_n;
+void         ggml_cpu_numa_repl_init(int n_real_nodes);
+bool         ggml_cpu_numa_repl_is_fake(void);
+const void * ggml_cpu_numa_repl_data(const struct ggml_tensor * t, int ith);
+
+// data pointer a compute thread should read a weight (src0) from: its node's replica when the
+// tensor lives in a CPU_NUMA_REPL buffer, else t->data. Replicas are byte-identical.
+static inline const void * ggml_cpu_src_data(const struct ggml_compute_params * params, const struct ggml_tensor * t) {
+    if (ggml_cpu_numa_repl_n == 0) {
+        return t->data;
+    }
+    return ggml_cpu_numa_repl_data(t, params->ith);
+}
+
 #ifdef __cplusplus
 }
 #endif
