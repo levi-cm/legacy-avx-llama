@@ -512,13 +512,22 @@ stage_scan() {
     if [ -z "$PY" ]; then st FAIL "python3 not found"; return 0; fi
     if [ ! -d "$BIN" ]; then st FAIL "no build-kit/bin (build stage failed?)"; return 0; fi
     if [ ${#files[@]} -eq 0 ]; then st FAIL "no binaries found in build-kit/bin"; return 0; fi
-    tmo 900 "$PY" "$scanner" "${files[@]}"
+    # --limit: print every hit, so the reviewed-exception check below sees all of them
+    tmo 900 "$PY" "$scanner" --limit 1000000 "${files[@]}"
     local rc=$?
-    local hits noscan scanned
+    local hits noscan scanned other
     hits=$(grep -c 'potentially unsupported instruction' "$STAGE_LOG" 2>/dev/null || true)
     noscan=$(grep -c 'cannot disassemble' "$STAGE_LOG" 2>/dev/null || true)
     scanned=$(grep -cE 'no known Sandy-Bridge-unsupported instruction found|potentially unsupported instruction' "$STAGE_LOG" 2>/dev/null || true)
-    if [ "${hits:-0}" -gt 0 ]; then
+    # The one reviewed exception (docs/research/build-baseline.md §7): libmtmd's vendored dr_flac uses `rep bsr`
+    # (F3 0F BD, disassembled as `lzcnt`) behind a CPUID check; on Sandy Bridge it runs as BSR and is never taken.
+    # Hits that are only that => WARN; any other hit (other binary or other mnemonic) => FAIL as before.
+    other=$(awk '/potentially unsupported instruction/ { lib = ($0 ~ /libmtmd/); next }
+                 /^    / { if (!lib || $0 !~ /lzcnt/) n++ }
+                 END { print n + 0 }' "$STAGE_LOG" 2>/dev/null || echo 1)
+    if [ "${hits:-0}" -gt 0 ] && [ "${other:-1}" -eq 0 ]; then
+        st WARN "only the reviewed dr_flac lzcnt (rep bsr, CPUID-guarded) in libmtmd; ${scanned:-?} binaries otherwise clean"
+    elif [ "${hits:-0}" -gt 0 ]; then
         st FAIL "${hits} of ${scanned:-?} binaries contain forbidden instructions (see log)"
     elif [ "${noscan:-0}" -gt 0 ] && [ "${scanned:-0}" -eq 0 ]; then
         st WARN "no disassembler (objdump/llvm-objdump): ${noscan} binaries not scanned"
