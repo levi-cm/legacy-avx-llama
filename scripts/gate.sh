@@ -535,7 +535,7 @@ elif [ "$QUICK" = 0 ]; then
     SERVING_PY=${LAVX_NUMPY_PY:-}
     if [ -z "$SERVING_PY" ]; then
         for cand in "$PY" C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/pyenv/Scripts/python.exe; do
-            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import numpy' >/dev/null 2>&1; then
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import numpy, yaml' >/dev/null 2>&1; then
                 SERVING_PY=$cand
                 break
             fi
