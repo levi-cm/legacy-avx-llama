@@ -13,6 +13,22 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **025 merged (#25)** (after 025b rework): Q4_K R4 repack **byte-neutral** (576 B per 4-row × 256 = 4 × block_q4_K;
+  fp16 d/dmin and packed 6-bit scales kept, unpacked in registers), uiCA 7.88 weights/cycle (3.4× margin); **PP at n = 512 10.65
+  MAC/cycle vs 6.42 for the plain tiled Q4_K GEMM** (protocol 6b met — task 044 not needed); batch invariance proven; duplicate-id row
+  map sizing; 128/128 under SDE; KLD at the noise floor. Gate: all SDE groups PASS, but `tbo.sh --sde-subset` hit its 600 s budget
+  (repack groups grew: IQ4 218 s, Q4_K 159 s) → the 4 skipped groups run by hand on the same build (GLU 6/6, ARGSORT/TOP_K 635/635, SCALE
+  15/15, CONT 91/91); gate budget raised to 1800 s.
+- 2026-12-11 · **038 merged (#36)**: opt-in per-node profiler (`ggml-profile.{h,cpp}`, `GGML_CPU_PROFILE`): time, thread-0 work,
+  straggler, barrier/idle gap, weight bytes actually read (MUL_MAT_ID: deduped active experts) → per (op,type,role) JSON + md with the
+  build config; kit stage 7 runs it for {distribute, replicate} × {flat, hier}; `tools/costmodel/calibrate.py` compares a real profile
+  with the model. Logits byte-identical off/on. Full gate + kit tests on #36 + main PASS.
+- 2026-12-11 · **003 merged (#37)** (finished by the orchestrator): `scripts/tiny-models/gen_tiny.py` (5 archs, random weights,
+  peaked logits; models in `.dev/models/tiny/`, used by every lane) + `scripts/kld.sh` (KLD/top-1 harness, numerics / bitexact /
+  cross-isa modes, optional SDE). The lane hung ~6 h in an interactive `git rebase --continue` (editor) → cancelled, vim killed,
+  orchestrator merged main, fixed **bitexact** (llama-perplexity's 16-bit log-prob storage gives −1e-6 / 3.5e-5 on identical runs →
+  bitexact = identical PPL + 100 % top-1 + KLD within that floor; ref-vs-ref PASS, older build FAIL). Noise-floor table (SNB vs SSE2
+  scalar build) in PR #37: random tiny models are chaotic — read A/B KLDs against it. **M1 KLD-gate dependency closed.**
 - 2026-12-11 · **039 merged (#34)** (Opus lane): long-prompt prefill model (`docs/research/prefill-snb.md`, `tools/costmodel.py
   --prefill`) — **attention dominates long prompts** on main (GLM-5.3: largest single cost at every length; per-row q8_0 FA path ≈ 580
   SNB cycles per head × visible key). New `fa-prefill-snb.h`: ≤ 32 heads sharing a K/V row processed together (one mask scan + one
@@ -202,7 +218,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 |---|---|---|---|
 | 001 gate-scripts | pi | #14 | **merged** |
 | 002 costmodel | pi | #2 | **merged** |
-| 003 tiny-models-kld | – | – | starting |
+| 003 tiny-models-kld | pi → orchestrator | #37 | **merged** |
 | 004 fp16-free-audit | pi | #6 | **merged** |
 | 005 engram-mxfp8 | pi | #7 | **merged** |
 | 006 topology-autotune-skeleton | pi | #1 | **merged** |
@@ -224,7 +240,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 022 fused-moe-gate-up (Opus) | claude | #17 | **merged** |
 | 023 backend-ops-repack-mode | pi | #24 | **merged** |
 | 024 numa-planner-v2 | pi | #22 | **merged** |
-| 025 q4_K-tg-kernel | – | – | starting |
+| 025 q4_K-tg-kernel | pi (+025b rework) | #25 | **merged** |
 | 026 fa-q8_0-decode | pi | #28 | **merged** |
 | 027 scan-object-attribution | – | – | starting |
 | 028 tiny-ops-round2 | pi | #20 | **merged** |
@@ -237,12 +253,16 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 035 iq4-q4_0-tg-kernels | pi | #33 | **merged** |
 | 036 multi-stream-serving | pi | #30 | **merged** |
 | 037 glm-dsa-long-context | – | – | starting |
-| 038 op-profile-for-kit | – | – | starting |
+| 038 op-profile-for-kit | pi | #36 | **merged** |
 | 039 long-prefill (Opus) | claude | #34 | **merged** |
 | 040 numa-aware-repack (Opus) | – | – | starting |
 | 041 fa-decode-kv-split | – | – | starting |
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
+| 045 iq4-q4_0-pp-gemm | – | – | starting |
+| 046 fa-prefill-residual | – | – | starting |
+| 048 indexer-prefill-gemm | – | – | starting |
+| 049 prefix-cache | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
@@ -258,6 +278,9 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- tbo.sh SDE subset: trim the per-format `--repack` groups to representative shapes (TG n=1/4, verify n=16, PP n=17/512, one MUL_MAT_ID
+  with dup) so the subset stays well under budget as formats are added.
+- Lanes must never run interactive git (`rebase --continue`, `commit` without `-m`/`--no-edit`): protocol note added after 003's hang.
 - #34 (039, prefill): Q4_K PP GEMM on #25's layout must land with/before #25 (task 044 after 025b); ubatch 2048 for GLM (+12–15 %);
   indexer as GEMM (+4–6 % @256K); prefix-cache reuse check on tiny DSV4.1/GLM; unexplained deepseek41 KLD residual 0.038 with Q-rounding
   emulation (new FA prefill vs main) — investigate. FA decode heads-as-columns KV-range split (#28 follow-up).
