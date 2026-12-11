@@ -30,9 +30,7 @@
 #include "snb-q8_0.h"
 #include "snb-q8_0-gemv.h"
 
-#include <cmath>
 #include <cstdlib>
-#include <vector>
 #include <cstring>
 
 #if defined(__AVX__) && !defined(__AVX2__)
@@ -41,11 +39,17 @@
 // "is this ours" test has to follow view_src -- otherwise the plain path would read the R4 layout as
 // block_q8_0 and produce silent garbage. This was a real bug: with tied embeddings the output
 // projection is ggml_mul_mat() on a view of the repacked token_embd tensor.
-static bool snb_q8_0_is_ours(const ggml_tensor * t) {
-    if (t == nullptr || t->buffer == nullptr || t->buffer->buft != ggml_backend_cpu_snb_q8_0_buffer_type()) {
-        return false;
-    }
-    if (t->type != GGML_TYPE_Q8_0) {
+static bool snb_q8_0_in_our_buffer(const ggml_tensor * t) {
+    return t != nullptr && t->buffer != nullptr && t->buffer->buft == ggml_backend_cpu_snb_q8_0_buffer_type() &&
+           t->type == GGML_TYPE_Q8_0;
+}
+
+// runtime test: was this tensor (or the tensor it is a view of) really repacked? `extra` is only set
+// by init_tensor, i.e. after allocation -- the load-time probe and test-backend-ops' --repack probe
+// hand us a zero-sized dummy buffer and no `extra`, so they must not require it (that mistake
+// silently disabled the whole path once).
+static bool snb_q8_0_is_repacked(const ggml_tensor * t) {
+    if (!snb_q8_0_in_our_buffer(t)) {
         return false;
     }
     const ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
@@ -107,7 +111,7 @@ class snb_q8_0_tensor_traits : public ggml::cpu::tensor_traits {
         if (op->op != GGML_OP_MUL_MAT || src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32) {
             // A repacked tensor can only be read by the kernels in this file: if some other op reaches
             // it, the plain path would read the R4 layout as block_q8_0 (silent garbage). Fail loudly.
-            if (snb_q8_0_is_ours(op->src[0])) {
+            if (snb_q8_0_is_repacked(op->src[0])) {
                 GGML_ABORT("[snb-q8-0] op %s on repacked tensor %s (src0 %s, src1 %s, dst %s) is not handled",
                            ggml_op_name(op->op), src0->name, ggml_type_name(src0->type),
                            ggml_type_name(src1->type), ggml_type_name(op->type));
@@ -186,7 +190,7 @@ class snb_q8_0_extra_buffer_type : public ggml::cpu::extra_buffer_type {
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
 
-        if (!snb_q8_0_is_ours(src0)) {
+        if (!snb_q8_0_in_our_buffer(src0)) {
             return false;
         }
         if (src0->view_src != nullptr && src0->view_offs != 0) {
@@ -227,7 +231,7 @@ class snb_q8_0_extra_buffer_type : public ggml::cpu::extra_buffer_type {
 
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
         // only for tensors this buffer type actually repacked (`extra` set in init_tensor)
-        if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_GET_ROWS) && snb_q8_0_is_ours(op->src[0])) {
+        if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_GET_ROWS) && snb_q8_0_is_repacked(op->src[0])) {
             return &snb_q8_0_traits();
         }
         return nullptr;
@@ -242,8 +246,20 @@ static bool snb_q8_0_tensor_enabled(const ggml_tensor * tensor) {
     }
     // debugging aid: GGML_CPU_SNB_Q8_0_SKIP=<substring> leaves matching tensors on the plain path
     static const char * skip = getenv("GGML_CPU_SNB_Q8_0_SKIP");
-    if (skip != nullptr && skip[0] != '\0' && tensor->name[0] != '\0' && strstr(tensor->name, skip) != nullptr) {
-        return false;
+    if (skip != nullptr && skip[0] != '\0') {
+        // plain substring search: strstr() from the MSVC CRT drags a tzcnt helper into the DLL, and
+        // tzcnt (rep bsf) is not an SNB instruction class we want to add for a debug switch
+        for (const char * h = tensor->name; h[0] != '\0'; ++h) {
+            const char * a = h;
+            const char * b = skip;
+            while (b[0] != '\0' && a[0] == b[0]) {
+                ++a;
+                ++b;
+            }
+            if (b[0] == '\0') {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -278,12 +294,11 @@ static void ggml_backend_cpu_snb_q8_0_buffer_set_tensor(ggml_backend_buffer_t bu
             const int64_t k     = tensor->ne[0];
             const int64_t nb    = k / SNB_Q8_0_QK;
             const size_t  srow  = (size_t) nb * 34;
-            int64_t       nbad  = 0;
-            std::vector<float> row((size_t) k);
-            std::vector<float> want((size_t) k);
+            int64_t nbad       = 0;
+            float * row        = new float[(size_t) k];
             const int64_t nchk = tensor->ne[1] < 4 ? tensor->ne[1] : 4;
             for (int64_t r = 0; r < nchk; ++r) {
-                snb_q8_0_dequant_row(k, (const uint8_t *) tensor->data, r, row.data());
+                snb_q8_0_dequant_row(k, (const uint8_t *) tensor->data, r, row);
                 const uint8_t * src = (const uint8_t *) data + (size_t) r * srow;
                 for (int64_t b = 0; b < nb; ++b) {
                     uint16_t h;

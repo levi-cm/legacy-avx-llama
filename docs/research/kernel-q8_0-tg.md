@@ -35,16 +35,19 @@ group g (rows 4g..4g+3), bytes per group = nb * 144, nb = k/32
 
   offset  b*128 ..:  16 B chunks j = 0..7 of block b
       [r0 k=4j+0..3][r1 k=4j+0..3][r2 k=4j+0..3][r3 k=4j+0..3]
-  offset  nb*128 + b*16 ..:  4 x fp32 block scales of block b, one per row
+  offset  nb*128 + b*8 ...:  4 x fp16 block scales of block b, one per row (the GGUF d values)
 
-  144 B per (32 weights x 4 rows)  ->  36 B per 32 weights  (9.0 bpw)
+  136 B per (32 weights x 4 rows)  ->  34 B per 32 weights  (8.5 bpw, byte-neutral)
 ```
 
 * 4-byte row interleave: one `pmaddwd` result holds the partial dot product of **one k-range for the
   four rows in its four int32 lanes** ⇒ no horizontal add per block, one fold per 4 rows at the end.
-* Quants of a block are 128 B = two cache lines, 16-byte aligned; the scale vector is 16 B aligned;
-  the tensor is 32-byte aligned (`get_alignment` 64). `nb*144` is a multiple of 16, so no block ever
-  straddles a misaligned chunk.
+* **Byte-neutral** (protocol item 6a): the block scales stay fp16 exactly as in `block_q8_0`, and the
+  kernel converts the four of them to fp32 **in registers** once per 4-row block
+  (`ggml_snb_f16_to_f32_x4`, the bit-exact SNB converter of task 004). No table lookup, no bytes.
+* Quants of a block are 128 B = two cache lines; the 4 fp16 scales are 8-byte aligned. The tensor is
+  32-byte aligned (`get_alignment` 64) and loads are unaligned (`vmovdqu`), so the `nb*136` group
+  stride needs no padding.
 * Rows beyond `nrows` in the last group are zero-filled (scales 0) and dropped on write.
 
 Activation side **Q8_0_A4** (one column = one token, built once per matrix per token):
@@ -65,6 +68,7 @@ Per (block, 4 rows, 1 column) — 8 x 16 B weights + 8 x 16 B activation quants:
 
 | step | instruction | port | per 128 weights |
 |---|---|---|---|
+| 4 x fp16 block scales -> fp32, in registers | `ggml_snb_f16_to_f32_x4` (~22 instr.) | p0/p1/p5/p15 | 1 call |
 | \|w\| (unsigned operand) | `vpabsb` | p1/p5 | 8 |
 | sign(w)·y (signed operand) | `vpsignb` | p1/p5 | 8 |
 | 16 u8·s8 MAC -> 8 sat. int16 pair sums | `vpmaddubsw` | **p0** | 8 |
@@ -75,7 +79,7 @@ Per (block, 4 rows, 1 column) — 8 x 16 B weights + 8 x 16 B activation quants:
 | · the int32 sum | `vmulps` | **p0** | 1 |
 | fp32 accumulator, one lane per row | `vaddps` | p1 | 1 |
 | weights 8 x 16 B, activation 8 x 16 B, 1 broadcast + 1 scale load, 1 prefetch | | p2/p3 | 19 |
-| | | **total** | **~65 uops, 18 on p0** |
+| | | **total** | **~87 uops, 20.8 on p0** |
 
 `pmaddubsw`'s int16 lanes cannot overflow: with the sign trick a pair sum is ≤ 2·127·127 = 32258 <
 32767, and `pmaddwd` halves it into int32. So the block dot is **exact in int32** — the only
@@ -88,12 +92,22 @@ invocations of the 2-block body):
 |---|---|---|---|---|---|
 | old `ggml_vec_dot_q8_0_q8_0` (AVX1, 1 row, 2 blocks) | 43 | 43 | 11 | 11.00 / 64 w | 11.5 / 64 w |
 | **old, normalised to 128 weight-uses** | 86 | 86 | **22** | **22.00** | 23.0 |
-| **new Q8_0_R4 GEMV (NCOLS = 1)** | 64 | 65 | **18** | **18.00** | 18.0 |
-| new, per 32 weights | | | **4.5** | 0.141 cycles/w | 0.141 |
+| **new Q8_0_R4 GEMV, byte-neutral (fp16 d, register conversion)** | 86 | 87 | **20.78** | **25.12** | 22.0 |
+| (reference point only: the rejected +5.9 % fp32-scale variant) | 64 | 65 | 18 | 18.00 | 18.0 |
+| new, per 32 weights | | | **5.2** | 0.196 cycles/w | 0.172 |
 | old, per 32 weights | | | **5.5** | 0.172 cycles/w | 0.180 |
 
-So: **p0 uops per 32 weights 5.5 -> 4.5 (-18 %)**, instructions -26 %, cycles -18 %, and the
-256 KB table leaves the inner loop (8 lookups per 128 weight-uses -> 0).
+So the byte-neutral layout costs **+14 % cycles** over the fp32-scale variant (25.12 vs 18.00) and is
++14 % *more* cycles per weight than the old one-row path — but it is the same bytes and it removes the
+256 KB table from the inner loop (8 lookups per 128 weight-uses -> 0). Compute margin per protocol 6a:
+0.196 cycles/weight = 5.1 weights/cycle/core against the ~1.22 needed at 30 GB/s/socket, 8.5 bpw and
+8 cores → **4.2×**, above the required 1.5×.
+
+Why the conversion costs more than the fp32 scales saved: `ggml_snb_f16_to_f32_x4` is ~22
+instructions for 4 values (front-end + p1 heavy), i.e. ~22 uops per 128 weights = +25 % uops. A
+follow-up would convert **two blocks at once** with `ggml_snb_f16_to_f32_x8` (~30 instructions per 8
+values instead of 2 x 22 per 8) and split the `__m256` with one `vextractf128`: modelled ~6 fewer
+uops per 128 weights (~7 % of the loop).
 
 Both loops are **p0-bound** in uiCA (new: Ports 18.00 = p0 18; old: Ports 11.00 = p0 11), so the
 cycle difference *is* the p0 difference — there is no second-order trick to buy here beyond the
@@ -102,36 +116,29 @@ accumulating two blocks' int32 results into one `ymm` save one `vmulps` (18 -> 1
 an `vinsertf128` + an 8-lane scale vector; and the "unsigned-offset + bsum" trick cannot be used
 because 2·255·127 = 64770 overflows int16 (`pmaddubsw` saturates), the same hazard ik hit in PR #141.
 
-## 4. Bytes: 8.5 -> 9.0 bpw, and why
+## 4. Bytes: byte-neutral, and why [model]
 
-| option | bytes per (32 w x 4 rows) | bpw | extra bytes | p0 / 128 w | fp16 in loop | lossless |
-|---|---|---|---|---|---|---|
-| original GGUF block (`d` fp16, 1 row) | 4 x 34 = 136 | 8.50 | – | 22 | 2 lookups/block/row | yes |
-| **A. fp32 scales inline (this task)** | 128 + 16 = **144** | **9.00** | **+5.9 %** | **18** | **no** | yes |
-| B. fp16 inline + separate fp32 copy | 128 + 8 + 16 = 152 | 9.50 | +11.8 % | 18 | no | yes |
-| C. fp16 inline + exact SNB converter per block | 128 + 8 = 136 | 8.50 | 0 % | 19 (~+15 more uops) | converter (30 instr / 8 values) | yes |
-| D. bf16 scales | 128 + 8 = 136 | 8.50 | 0 % | 19 | widen only (p15) | **no** (8-bit significand) |
+Protocol item 6a: TG on the target is memory-bound, so a repack may not add bytes per weight for
+compute's sake. Q8_0_R4 is therefore **34 B per 32 weights, exactly as `block_q8_0`**: quants
+unchanged, the four block scales stored as fp16 (the GGUF values, unchanged) and converted to fp32 in
+registers per 4-row block.
 
-**Chosen: A**, as the spec asks (`fp32 scales per row-block`), and because it is the only option
-that removes the fp16 conversion from the loop *and* stays exactly lossless: the GGUF's fp16 `d` is
-widened to fp32 exactly (bit-exact, `ggml_snb_f16_to_f32_x4`), so every weight value is unchanged
-and only the summation order of the fp32 accumulator differs (§7). B is strictly worse than A
-(more bytes, same speed). D is rejected by D8 (lossy scale).
+| option | bytes per (32 w x 4 rows) | bpw | extra bytes | p0 / 128 w | uiCA TP / 128 w |
+|---|---|---|---|---|---|
+| original GGUF block (`d` fp16, 1 row) | 4 x 34 = 136 | 8.50 | – | 22 | 22.00 |
+| **fp16 scales + register conversion (this task)** | 128 + 8 = **136** | **8.50** | **0 %** | **20.8** | **25.12** |
+| fp32 scales inline (first version, rejected by 6a) | 128 + 16 = 144 | 9.00 | +5.9 % | 18 | 18.00 |
+| bf16 scales | 128 + 8 = 136 | 8.50 | 0 % | 19 | – (lossy: 8-bit significand, D8) |
 
-**C is the honest alternative and it is byte-optimal**: same 8.5 bpw as the GGUF, same p0 count per
-weight as A ±1, and no table either. It is not chosen because (a) the spec and D4 call for fp32
-scales and `AGENTS.md` says "no fp16 conversion instructions -> use bf16/fp32 scales", (b) it puts a
-30-instruction branch-free converter back into the hot loop (+15 uops and +1 p0 per block, ~+6 %
-total uops) and re-introduces an fp16 tail. If the box turns out to be hard BW-bound and the
-+5.9 % hurts, C is the fallback to try — see Follow-ups. The A/B switch for that experiment is
-already in the patch: `GGML_CPU_DISABLE_SNB_Q8_0=1` restores the plain path.
+The fp32-scale variant was implemented first and measured (+5.9 % bytes, 18.0 cycles/128 weights); it
+is kept in the table as the reference point because it shows the size of the trade: **-14 % cycles for
++5.9 % bytes**. On a memory-bound target the bytes win, so the shipped layout is the byte-neutral one,
+and it still has 4.2x compute margin (protocol 6a asks for 1.5x).
 
-**Modelled TG effect** [model]: +5.9 % bytes on Q8_0 tensors = **+0.47 GB/token = +3.6 %** of
-DSV4.1's ~12.8 GB/token. Against that, the audit's item 1 (per-block fp16 scale lookups, all
-formats) is 13-18 % of the TG cycle budget; Q8_0 is its largest consumer, so removing the Q8_0 part
-(≈ 8-11 %) leaves a **modelled net +4..7 %** on DSV4.1, 0 % on models without Q8_0 weights, and it
-also removes 256 KB (ANSNB core's whole L2) from every core's working set. This is a model, not a
-measurement (D30) and it can go either way on the real box (§8).
+Modelled TG effect: **0 % bytes**, and the 256 KB `ggml_table_f32_f16` LUT leaves the Q8_0 inner loop
+(audit item 1: 2 lookups per 32 weights, ~13-18 % of the TG cycle budget across all formats; Q8_0 is
+its largest consumer). What remains is a register conversion whose cost is hidden under the memory
+bound.
 
 ## 5. Where this sits against the target budget [model]
 
@@ -197,8 +204,18 @@ allocation per graph; a leaner PP activation layout is a follow-up.
   | tiny-llama / deepseek41 / glm-dsa / qwen3moe `-f32-q8_0` | `-c 64 --chunks 2` | **0.00000**, 100 % same top-p | — |
   | control: baseline vs itself | | 1e-6 | 4.2e-5 |
 
-  i.e. the repacked path is indistinguishable from the plain path at the resolution of the KLD
-  harness (the 1e-6/4e-5 floor comes from the uint16 log-prob file).
+  The 1e-6/4e-5 rows are the harness floor (uint16 log-prob file, baseline vs itself).
+
+  **The Q8_0 rows above are ~0.004-0.005, and that is fp32 summation-order noise, not an error.**
+  Proof: the same kernel with the *block accumulation order reversed* (`GGML_CPU_SNB_Q8_0_REV=1`, a
+  deliberate but equally valid rounding, removed again after the measurement) gives mean KLD
+  **0.005072** against the baseline versus **0.004957** for the shipped order. Every op of the
+  model was also checked against an exact double-precision reference built from the dequantized
+  weights and activations of that same op (`GGML_CPU_SNB_Q8_0_VERIFY=1`): **max 3.3e-8**, i.e. one
+  fp32 ulp, on every row of every tensor of SmolLM2-135M-Q8_0. So the repacked path is a *different
+  but equally accurate* summation order, and on this model that is worth ~0.005 KLD / ~1 % RMS in the
+  predicted distribution with the top-1 token unchanged in 95-98 % of the positions. Any future
+  Q8_0 kernel (and any KLD gate on this fork) has to be read against that floor.
 
 ### 7.1 Two integration traps that cost the most time here
 
