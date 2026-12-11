@@ -518,6 +518,11 @@ endif()
 # NUMA placement planner (task 010): pure logic, synthetic tensor lists, no model files
 llama_build_and_test(test-numa-plan.cpp LABEL "main behavior" LINK llama-numa-plan-core)
 
+# Machine profile reader + tuning policy (task 033): pure logic on the committed profile fixtures
+# (tools/snb-tune/tests/fixtures/profiles), no model, no box.
+llama_build_and_test(test-tune-profile.cpp LABEL "main behavior" LINK llama-tune-profile-core
+    ARGS ${PROJECT_SOURCE_DIR}/tools/snb-tune/tests/fixtures/profiles)
+
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
