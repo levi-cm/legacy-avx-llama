@@ -3,6 +3,12 @@
 Task 055 · PLAN §2.1 (D2, D15, D20, D26) · follow-up of #18 (`--numa replicate`, design B) and #29 (experts
 row-sharded by node). Marks as in `target-hardware.md`: **[V]** read in the code / tool output, **[I]** estimate.
 
+> **Task 076 (landed with #53's load-time plan):** this policy is now part of the load plan (`docs/research/numa-plan.md`,
+> "Final placement policy"). Two details changed against the text below: the Engram table goes to `CPU_NUMA_ROWS`
+> because the load plan prefers it there (not because it exceeds `GGML_NUMA_REPL_MAX_MIB`; the cap is only an
+> explicit A/B override now), and `token_embd` / `output` are single-copy interleaved (#53), not ×4 replicas.
+> The lazy rule is #53's: under `--numa replicate` every weight is resident, `--lazy-mode on` → warning + resident.
+
 ## 0. TL;DR
 
 * Before this task, `--numa replicate` placed the weights (dense ×4 replicas, experts as node row ranges), but the
@@ -123,8 +129,10 @@ reader threads, `tools/costmodel/target.json`):
 
 Time is not the issue (98 KB/token is < 0.1 ms even remote, latency-bound random 256 B rows); **fitting** is — the
 #22 plan (`shard-rows`) is the only feasible one. Implementation: `CPU_NUMA_ROWS` buffer type, registered after
-`CPU_NUMA_REPL` in the probe order, takes `GET_ROWS` weights larger than `GGML_NUMA_REPL_MAX_MIB` (so a model
-whose table fits ×4 keeps replicas). Standard row layout (any op may read it), node k's rows `[r0_k, r1_k)` are
+`CPU_NUMA_REPL` in the probe order. Which tables it gets (task 076): the load plan (#53) prefers `shard-rows` for
+the Engram/PLE table (`llama_numa_load_preference`), so the loader skips the replica buffer types for it and
+`CPU_NUMA_ROWS` takes it; every other `GET_ROWS` table follows #53 (`token_embd` interleaved x1, the rest replicated).
+With an explicit `GGML_NUMA_REPL_MAX_MIB` (legacy A/B) it takes the `GET_ROWS` tables above the cap. Standard row layout (any op may read it), node k's rows `[r0_k, r1_k)` are
 one contiguous byte range with page-aligned boundaries (`ggml_cpu_numa_rows_part`: boundaries rounded to a whole
 number of pages of rows), `mbind`-ed to node k in `init_tensor` before the loader writes it. `GET_ROWS`
 (`ggml_get_rows_loop`, all four row kernels): with a row-sharded `src0` every thread walks the indices in the same
@@ -134,8 +142,9 @@ still produced by exactly one thread with the same conversion → byte-identical
 
 Lazy reading (`--lazy-mode auto`, the default, reads tensors > 4 GiB marked by the arch from the mmap on demand)
 would keep the table in the page cache wherever the faulting thread runs, outside any placement. Under
-`--numa replicate` the auto mode therefore keeps the table resident (D30: the target holds the whole model in
-RAM; loading must be NUMA-placed, not fast). `--lazy-mode on` still forces lazy reads.
+`--numa replicate` every weight is therefore resident (task 076 keeps #53's single rule: lazy loading is turned
+off, `--lazy-mode on` only logs a warning). A failed `mbind` of a node range on a real multi-node box fails the
+load (same rule as #53 for replicas and expert shards), so the plan's per-node charge always holds.
 
 ## 4. The remaining x1 tensors
 
@@ -152,8 +161,11 @@ worst case — not worth a routing hook in every element-wise op. Follow-up only
   `ggml_cpu_src_data`) — called out in the PR; the bit-identity check below would catch a miss only in the
   replica-0 sense (results stay correct, the reads just turn remote).
 * **040 (repack × NUMA buffers)**: independent (weights only); KV/rows buffers never hold repacked layouts.
-* **Placement planner (#12/#22)**: unchanged; it already reserves a full KV per node and plans the Engram table as
-  `shard-rows`, which is what the executor now does.
+* **Placement planner (#12/#22) and load plan (#53, task 076)**: the load plan reserves one full KV copy per node
+  (= what `CPU_NUMA_KV` allocates; at context creation the exact bytes of one copy are measured without allocating
+  and the per-node check is repeated before the caches are allocated: `KV actual=… : fits` or a refusal), charges
+  the Engram table its node row ranges (`ggml_backend_cpu_numa_rows_alloc_size`) and shows both in
+  `--numa-plan-dry-run` (`engram-rows=`, `kv=`).
 
 ## 6. Verification
 
