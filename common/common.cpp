@@ -412,6 +412,17 @@ std::string common_tune_default_profile_path() {
     return tune_find_default_profile();
 }
 
+std::string common_tune_env_profile_path() {
+    const char * names[] = { "LLAMA_TUNE_PROFILE", "LLAMA_ARG_TUNE_PROFILE" };
+    for (const char * name : names) {
+        const char * e = getenv(name);
+        if (e != nullptr && *e != '\0') {
+            return std::string(e);
+        }
+    }
+    return std::string();
+}
+
 void common_apply_tune_profile(common_params & params) {
     if (params.no_tune_profile) {
         if (!params.tune_profile.empty()) {
@@ -421,13 +432,19 @@ void common_apply_tune_profile(common_params & params) {
         return;
     }
 
-    std::string path = params.tune_profile;
+    std::string path = params.tune_profile;      // --tune-profile / LLAMA_ARG_TUNE_PROFILE
+    std::string source;
+    if (path.empty()) {
+        path = common_tune_env_profile_path();   // LLAMA_TUNE_PROFILE (the documented name)
+        source = path.empty() ? std::string() : " (from the environment)";
+    }
     if (path.empty()) {
         path = common_tune_default_profile_path();
         if (path.empty()) {
             return; // no profile anywhere: nothing to do, no log noise
         }
         params.tune_profile_auto = true;
+        source = " (found at the kit's default location)";
     }
 
     llama_tune_profile profile;
@@ -450,8 +467,7 @@ void common_apply_tune_profile(common_params & params) {
 
     const llama_tune_plan plan = llama_tune_plan_compute(profile, user);
 
-    LOG_INF("%s: machine profile %s%s\n", __func__, path.c_str(),
-            params.tune_profile_auto ? " (found at the kit's default location)" : "");
+    LOG_INF("%s: machine profile %s%s\n", __func__, path.c_str(), source.c_str());
     for (const std::string & line : plan.notes) {
         LOG_INF("tune-profile: %s\n", line.c_str());
     }
