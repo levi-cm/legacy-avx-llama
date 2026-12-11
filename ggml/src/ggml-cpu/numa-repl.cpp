@@ -193,10 +193,59 @@ static void numa_bound_remove(void * p, size_t len) {
                   g_bound.end());
 }
 
+// bytes node `sys_node` can still give without swapping: MemFree + file pages (clean page cache, e.g. the GGUF
+// mmap, is reclaimed for a bound allocation); -1 = unknown
+static double numa_node_avail_bytes(int sys_node) {
+    char path[96];
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", sys_node);
+    FILE * f = fopen(path, "r");
+    if (f == nullptr) {
+        return -1.0;
+    }
+    char   line[256];
+    double kb = 0;
+    bool   any = false;
+    while (fgets(line, sizeof(line), f)) {
+        int    id = 0;
+        char   key[64];
+        double v = 0;
+        if (sscanf(line, "Node %d %63[^:]: %lf", &id, key, &v) == 3 &&
+            (strcmp(key, "MemFree") == 0 || strcmp(key, "Active(file)") == 0 || strcmp(key, "Inactive(file)") == 0)) {
+            kb += v;
+            any = true;
+        }
+    }
+    fclose(f);
+    return any ? kb * 1024.0 : -1.0;
+}
+
 // bind [p, p + sz) (page-aligned start) to engine node `node` (sysfs node ggml_cpu_numa_node_id(node));
 // `used` bytes from p hold data (self-check range). false + warning (first few) if the kernel refuses.
 static bool numa_mbind_range(void * p, size_t sz, int node, size_t used, char kind) {
     const int sys_node = ggml_cpu_numa_node_id(node);
+    {
+        // task 056: MPOL_BIND never spills to another node: when the node runs out, the kernel OOM-kills the
+        // process (no error from mbind, no message from us). Warn once per node before that can happen.
+        // The sum bound to the node is compared with what the node had at its first binding (regions are bound
+        // before the loader writes them, so the current free memory would not count the earlier ones).
+        static bool   warned[128] = {};
+        static double avail0[128] = {};
+        static double sum[128]    = {};
+        if (sys_node >= 0 && sys_node < 128) {
+            if (avail0[sys_node] == 0) {
+                const double a = numa_node_avail_bytes(sys_node);
+                avail0[sys_node] = a > 0 ? a : -1.0;
+            }
+            sum[sys_node] += (double) used;
+            if (avail0[sys_node] > 0 && sum[sys_node] > avail0[sys_node] && !warned[sys_node]) {
+                warned[sys_node] = true;
+                fprintf(stderr, "NUMA-CHECK WARN memory: %.2f GiB bound to node %d, which had %.2f GiB free + page "
+                        "cache: MPOL_BIND does not spill to other nodes - the kernel OOM-kills the process when the "
+                        "node is full (fewer replicas: GGML_NUMA_REPL_MAX_MIB, or free memory on that node)\n",
+                        sum[sys_node] / 1073741824.0, sys_node, avail0[sys_node] / 1073741824.0);
+            }
+        }
+    }
 #    if defined(SYS_mbind)
     unsigned long mask[2] = { 0, 0 };
     GGML_ASSERT(sys_node >= 0 && sys_node < (int) (8 * sizeof(mask)));
