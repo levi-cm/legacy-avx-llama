@@ -109,7 +109,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 036 | multi-stream-serving | B | (008, 013) | merged #30 |
 | 037 | glm-dsa-long-context | B | (016, 026) | open |
 | 038 | op-profile-for-kit | B/M5 | (011, 029, 033) | open |
-| 039 | long-prefill | M3 | — Opus lane | open |
+| 039 | long-prefill | M3 | — Opus lane | merged #34 |
 | 040 | numa-aware-repack | M2 | (018, 029, 008, 032) — Opus lane | open |
 | 041 | fa-decode-kv-split | M3 | (026) | open |
 | 042 | kit-serving-defaults | M1 kit | (027, 030, 011) | open |

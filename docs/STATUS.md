@@ -13,6 +13,14 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **039 merged (#34)** (Opus lane): long-prompt prefill model (`docs/research/prefill-snb.md`, `tools/costmodel.py
+  --prefill`) — **attention dominates long prompts** on main (GLM-5.3: largest single cost at every length; per-row q8_0 FA path ≈ 580
+  SNB cycles per head × visible key). New `fa-prefill-snb.h`: ≤ 32 heads sharing a K/V row processed together (one mask scan + one
+  dequant per row, two small fp32 GEMMs, heads in lanes), only for ≥ 17 query rows (verify batches keep decode arithmetic),
+  `GGML_FA_PREFILL_SNB=0` opt-out. Modelled per prompt token: DSV4.1 8K 19.4 → 15.6 ms, 256K 24.6 → 18.1 ms (128K: 47.8 → 36.6 min);
+  GLM 8K 131 → 88 ms, 256K 182 → 112 ms (128K: 5.8 → 3.7 h). **Orchestrator decision:** fp32 Q (not q8_0-rounded) accepted as default —
+  error vs exact attention 3e-7 vs main's 3e-3; reference path = exact. Next levers → protocol 6b + tasks 043 (Q8_0 PP GEMM), 044
+  (Q4_K PP GEMM with #25), ubatch 2048 for GLM (kit, task 042). Full gate on #34 + main PASS (twice, after #33 conflict).
 - 2026-12-11 · **Hotfix `3da0ce3`** (orchestrator, found by lane 035): SNB MXFP4 R4 MUL_MAT_ID (#8) and fused gate/up (#17) sized the
   per-expert row map `n_tokens` — ggml allows duplicate expert ids per token row → **buffer overflow**; now `n_ids × n_tokens`
   (like ggml-cpu.c). MXFP4 added to test-backend-ops' duplicate-id cases: unfixed 0/4 (ERR 0.12–0.14), fixed 4/4 under SDE. Gate PASS.
@@ -230,7 +238,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 036 multi-stream-serving | pi | #30 | **merged** |
 | 037 glm-dsa-long-context | – | – | starting |
 | 038 op-profile-for-kit | – | – | starting |
-| 039 long-prefill (Opus) | – | – | starting |
+| 039 long-prefill (Opus) | claude | #34 | **merged** |
 | 040 numa-aware-repack (Opus) | – | – | starting |
 | 041 fa-decode-kv-split | – | – | starting |
 | 042 kit-serving-defaults | – | – | starting |
