@@ -5666,24 +5666,40 @@ static char * q4_r4_snb_align64(void * p) {
 
 // groups [g0, g1) of 4 rows times ncols columns; yptr(c) / sptr(c) give the activation buffer / dst row of column c
 template <typename YF, typename SF>
-static void q4_r4_snb_run(q4_r4_snb_gemv_fn gemv, int n, const char * w, size_t gstride, int64_t g0, int64_t g1,
-                          int64_t ncols, const YF & yptr, const SF & sptr) {
+static void q4_r4_snb_run(q4_r4_snb_gemv_fn gemv, q4_r4_snb_gemv_fn gemm, int gemm_ncols, int n, const char * w,
+                          size_t gstride, int64_t g0, int64_t g1, int64_t ncols, const YF & yptr, const SF & sptr) {
     if (g0 >= g1 || ncols <= 0) {
         return;
     }
-    // > 4 columns: row tiles of ~64 KiB of weights stay in L2 while the 4-column chunks pass over them
+    // > 4 columns: row tiles of ~64 KiB of weights stay in L2 while the column chunks pass over them
     const int64_t gt = ncols <= 4 ? g1 - g0 : MAX(1, 65536 / (int64_t) gstride);
+    // The prompt-processing GEMM (task 045) only runs above the batch-invariance bound: 5..16 columns keep the
+    // per-column GEMV, so speculative verification batches stay bit-identical to n = 1 decode (#27).
+    const bool    use_gemm = gemm != nullptr && ncols > GGML_CPU_BATCH_INVARIANT_N;
+    const int64_t nc       = use_gemm ? gemm_ncols : 4;
     for (int64_t gb = g0; gb < g1; gb += gt) {
         const int64_t ng = MIN(gt, g1 - gb);
-        for (int64_t c0 = 0; c0 < ncols; c0 += 4) {
-            const int    nc = (int) MIN(4, ncols - c0);
-            const void * y[4];
-            float *      s[4];
-            for (int j = 0; j < nc; ++j) {
+        for (int64_t c0 = 0; c0 < ncols; c0 += nc) {
+            const int    ncol = (int) MIN(nc, ncols - c0);
+            const void * y[8];
+            float *      s[8];
+            for (int j = 0; j < ncol; ++j) {
                 y[j] = yptr(c0 + j);
                 s[j] = sptr(c0 + j) + 4 * gb;
             }
-            gemv(n, (int) ng, w + gb * gstride, gstride, nc, y, s);
+            const char * wb = w + gb * gstride;
+            if (use_gemm) {
+                const int npair = ncol & ~1;
+                if (npair > 0) {
+                    gemm(n, (int) ng, wb, gstride, npair, y, s);
+                }
+                if (ncol & 1) {
+                    // odd trailing column: the column kernels take 1..4 columns
+                    gemv(n, (int) ng, wb, gstride, 1, y + npair, s + npair);
+                }
+            } else {
+                gemv(n, (int) ng, wb, gstride, ncol, y, s);
+            }
         }
     }
 }
@@ -5729,10 +5745,12 @@ static void q4_r4_snb_quantize_src1(const ggml_compute_params * params, const gg
 struct q4_0_r4_snb_policy {
     static constexpr ggml_type type    = GGML_TYPE_Q4_0;
     static constexpr int       act_qk  = QK4_0;  // activation blocks == weight blocks (q8_0)
+    static constexpr int       gemm_ncols = 8;   // prompt-processing tile, see ggml_gemm_q4_0_r4_snb
     static size_t act_stride(int64_t n) { return ggml_q4_r4_snb_act_stride(n); }
     static void   quantize_act(const float * x, void * vy, int64_t b0, int64_t b1) { ggml_q4_0_r4_snb_quantize_act(x, vy, b0, b1); }
     static q4_r4_snb_gemv_fn gemv()     { return ggml_gemv_q4_0_r4_snb; }
     static q4_r4_snb_gemv_fn gemv_ref() { return ggml_gemv_q4_0_r4_snb_generic; }
+    static q4_r4_snb_gemv_fn gemm()     { return ggml_gemm_q4_0_r4_snb; }
     static bool shape_ok(const ggml_tensor * t) { return t->ne[1] % 4 == 0; }
     static int  repack(ggml_tensor * t, const void * data, size_t data_size);
 };
@@ -5740,10 +5758,12 @@ struct q4_0_r4_snb_policy {
 struct iq4_nl_r4_snb_policy {
     static constexpr ggml_type type    = GGML_TYPE_IQ4_NL;
     static constexpr int       act_qk  = QK4_NL;
+    static constexpr int       gemm_ncols = 8;   // prompt-processing tile, see ggml_gemm_iq4_nl_r4_snb
     static size_t act_stride(int64_t n) { return ggml_q4_r4_snb_act_stride(n); }
     static void   quantize_act(const float * x, void * vy, int64_t b0, int64_t b1) { ggml_iq4_nl_r4_snb_quantize_act(x, vy, b0, b1); }
     static q4_r4_snb_gemv_fn gemv()     { return ggml_gemv_iq4_nl_r4_snb; }
     static q4_r4_snb_gemv_fn gemv_ref() { return ggml_gemv_iq4_nl_r4_snb_generic; }
+    static q4_r4_snb_gemv_fn gemm()     { return ggml_gemm_iq4_nl_r4_snb; }
     static bool shape_ok(const ggml_tensor * t) { return t->ne[1] % 4 == 0; }
     static int  repack(ggml_tensor * t, const void * data, size_t data_size);
 };
@@ -5751,10 +5771,12 @@ struct iq4_nl_r4_snb_policy {
 struct iq4_xs_r4_snb_policy {
     static constexpr ggml_type type    = GGML_TYPE_IQ4_XS;
     static constexpr int       act_qk  = QK_K;  // one activation block per 256-element super-block
+    static constexpr int       gemm_ncols = 8;   // prompt-processing tile, see ggml_gemm_iq4_xs_r4_snb
     static size_t act_stride(int64_t n) { return ggml_iq4_xs_r4_snb_act_stride(n); }
     static void   quantize_act(const float * x, void * vy, int64_t b0, int64_t b1) { ggml_iq4_xs_r4_snb_quantize_act(x, vy, b0, b1); }
     static q4_r4_snb_gemv_fn gemv()     { return ggml_gemv_iq4_xs_r4_snb; }
     static q4_r4_snb_gemv_fn gemv_ref() { return ggml_gemv_iq4_xs_r4_snb_generic; }
+    static q4_r4_snb_gemv_fn gemm()     { return ggml_gemm_iq4_xs_r4_snb; }
     static bool shape_ok(const ggml_tensor * t) { return t->ne[1] % 4 == 0 && t->ne[0] % QK_K == 0; }
     static int  repack(ggml_tensor * t, const void * data, size_t data_size);
 };
@@ -5763,6 +5785,11 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
     static q4_r4_snb_gemv_fn select_gemv(const ggml_compute_params * params) {
         // use_ref (test-backend-ops reference mode, test-iq4-q4_0-repack): scalar kernel on the same layout
         return params->use_ref ? P::gemv_ref() : P::gemv();
+    }
+
+    // null in reference mode: the scalar GEMV (4 columns per call) is the reference for the GEMM too
+    static q4_r4_snb_gemv_fn select_gemm(const ggml_compute_params * params) {
+        return params->use_ref ? nullptr : P::gemm();
     }
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
@@ -5829,7 +5856,8 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
         const int64_t g0      = ngroups * params->ith / params->nth;
         const int64_t g1      = ngroups * (params->ith + 1) / params->nth;
 
-        q4_r4_snb_run(select_gemv(params), (int) ne00, (const char *) src0->data, 4 * nb01, g0, g1, ncols,
+        q4_r4_snb_run(select_gemv(params), select_gemm(params), P::gemm_ncols, (int) ne00, (const char *) src0->data,
+            4 * nb01, g0, g1, ncols,
             [&](int64_t c) { return (const void *) (ybuf + c * ystride); },
             [&](int64_t c) {
                 const int64_t i11 = c % ne11;
@@ -5890,6 +5918,7 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
         const int64_t           g0      = ngroups * params->ith / params->nth;
         const int64_t           g1      = ngroups * (params->ith + 1) / params->nth;
         const q4_r4_snb_gemv_fn gemv    = select_gemv(params);
+        const q4_r4_snb_gemv_fn gemm    = select_gemm(params);
 
         for (int64_t a = 0; a < n_as; ++a) {
             const int64_t cne1 = counts[a];
@@ -5897,7 +5926,7 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
                 continue;
             }
             const q4_r4_snb_row * rm = rows + a * ne12_ids;
-            q4_r4_snb_run(gemv, (int) ne00, (const char *) src0->data + a * nb02, 4 * nb01, g0, g1, cne1,
+            q4_r4_snb_run(gemv, gemm, P::gemm_ncols, (int) ne00, (const char *) src0->data + a * nb02, 4 * nb01, g0, g1, cne1,
                 [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
                 [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });
         }

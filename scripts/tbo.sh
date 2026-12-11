@@ -132,6 +132,10 @@ SUBSET=(
     # Q4_0 / IQ4_NL / IQ4_XS (task 035)
     "mul_mat_repack_iq4;MUL_MAT;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
     "mul_mat_id_repack_iq4;MUL_MAT_ID;^type_a=(q4_0|iq4_nl|iq4_xs),;--repack"
+    # Q4_0 / IQ4_NL / IQ4_XS prompt processing (task 045): n > GGML_CPU_BATCH_INVARIANT_N runs the 8-column GEMM,
+    # 5..16 stays on the per-column GEMV; the odd trailing column goes back to the GEMV inside the 8-column tile
+    "mul_mat_repack_iq4_pp;MUL_MAT;^type_a=(q4_0|iq4_nl|iq4_xs),.*,n=(17|21|32|33|64|512),;--repack"
+    "mul_mat_id_repack_iq4_pp;MUL_MAT_ID;^type_a=(q4_0|iq4_nl|iq4_xs),.*,n=(17|21|32|33|64),;--repack"
     # FLASH_ATTN_EXT: decode (nb=1) and prompt (nb=32/64) with f16 / q8_0 KV, plus bf16 KV
     "flash_attn_kv;FLASH_ATTN_EXT;^hsk=256,hsv=256,nh=2,nr23=\[16,1\],kv=(113|1024|1025),nb=(1|64),mask=1,sinks=0,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=(f16|q8_0),type_V=(f16|q8_0),"
     "flash_attn_prefill;FLASH_ATTN_EXT;^hsk=64,hsv=64,nh=8,nr23=\[4,1\],kv=1024,nb=32,mask=1,sinks=0,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=(f16|q8_0),type_V=(f16|q8_0),"
