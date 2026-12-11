@@ -410,6 +410,21 @@ if [ "$QUICK" = 0 ]; then
     fi
 fi
 
+# Linux-only code paths (mbind / MPOL / move_pages / affinity) never compile in the MSVC build: syntax-check them for
+# x86_64-linux-gnu with zig on Windows hosts (issue #68: #62 + #63 broke the Linux build unnoticed). Linux hosts build them.
+if [ "$PLATFORM" = windows ]; then
+    run_logged "$OUT/linux-syntax-check.log" "$STEP_TIMEOUT" bash scripts/linux-syntax-check.sh
+    case $RC in
+        0) record "linux-syntax-check" PASS "$MS" "$(tail -1 "$OUT/linux-syntax-check.log")"
+           say "linux-syntax-check ${C_GRN}PASS${C_OFF} ($(ms_human "$MS"))" ;;
+        2) record "linux-syntax-check" SKIP 0 "no zig"
+           say "linux-syntax-check ${C_DIM}SKIP (no zig; set LAVX_ZIG)${C_OFF}" ;;
+        *) record "linux-syntax-check" FAIL "$MS" "exit $RC"
+           say "linux-syntax-check ${C_RED}FAIL${C_OFF} — see $OUT/linux-syntax-check.log"
+           grep -A3 '^FAIL' "$OUT/linux-syntax-check.log" | head -12 | sed 's/^/      /' ;;
+    esac
+fi
+
 # ---------------------------------------------------------------- 4. summary
 SUMMARY="$OUT/summary.md"
 {
