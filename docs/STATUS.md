@@ -13,6 +13,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **016 merged (#16)**: fused lightning-indexer kernel (4 K rows in L1 × 2 heads per pass, exact in-register
+  f16/bf16/q8_0 conversion, masked rows skipped; old path via `use_ref` / `GGML_INDEXER_REF=1`); 348/348 under SDE, KLD
+  ≤ 1e-6, top-1 100 %. uiCA: f16 K 1696 → 907, q8_0 K 1280 → 747 cycles per 128-wide row → GLM-5.3 @128K ≈ 50 → 27
+  ms/token (≈ 7 % of a token). The win is cycles; the F32 scratch was L1 traffic, not DRAM (spec corrected by the lane).
+  SDE caught two AVX2 intrinsics MSVC `/arch:AVX` accepted silently → protocol item 6.
 - 2026-12-11 · **First full gate on main** (`9fd90df`, all merged work through #14): `bash scripts/gate.sh` → PASS —
   build 301 s, scan WARN (MSVC runtime-dispatched AVX2 only), 15 tests PASS under SDE `-snb` incl. `tbo.sh --sde-subset`
   (125 s) and the new unit tests, smoke runs of llama-cli/bench/server. gate.sh now runs tbo + the new tests.
@@ -118,7 +123,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 013 server-defaults | pi | #5 | **merged** |
 | 014 bf16-snb-paths | pi | #9 | **merged** |
 | 015 numa-exec (Opus) | – | – | starting (1st start failed: Claude Code exit 2; retried) |
-| 016 indexer-fused | – | – | starting |
+| 016 indexer-fused | pi | #16 | **merged** |
 | 017 avx1-tiny-ops | pi | #13 | **merged** |
 | 018 src1-pack-reuse | – | – | starting |
 | 019 avx1-src1-quantizers | pi | #15 | **merged** |
@@ -132,6 +137,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 027 scan-object-attribution | – | – | starting |
 | 028 tiny-ops-round2 | – | – | starting |
 | 029 kit-e2e-qemu | – | – | starting |
+| 030 mxfp4-pp-gemm | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
@@ -147,6 +153,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   shared and loaded (~5 on 4 cores) → `nice`, `-j2`.
 
 ### Follow-ups queued (from reviews)
+- costmodel: `index_scan_macs()` is 32× low (lane 016); MSVC memory-operand folding in the indexer loop (hand asm / R=6 → ~512 cycles/row).
 - NUMA planner v2: expert replication factor r=2 with least-loaded routing (costmodel v2 recommendation; 109 GB/node
   free under the ×1 plan). Costmodel: r=4 row reports row-split semantics (E[max] 1.50); also model r=2 with experts
   split across both holders.
