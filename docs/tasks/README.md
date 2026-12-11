@@ -159,3 +159,21 @@ types, like the model loader, and compares them against the plain buffer + `use_
 how many cases really ran repacked and why the others did not, and fails when a type with a repack path got no
 repacked case. `GGML_TEST_REPACK_VERBOSE=1` prints the decision per node. Wire it into `scripts/tbo.sh` when
 task 007 lands.
+
+Repack formats and NUMA placement (task 040, `docs/research/numa-repack-design.md`): a new SNB repack format must also
+work under `--numa replicate`, where its weights live in the NUMA buffer types (`CPU_NUMA_REPL_PACKED` replicas of the
+repacked bytes for dense weights, `CPU_NUMA_SHARD` node row ranges for routed experts) instead of its own buffer type.
+To plug in:
+1. the format's `extra_buffer_type` implements `layout_traits(t)` (= the traits its `init_tensor` installs for `t`);
+2. its `tensor_traits` implement `layout_name()`, `repack(t, data, size)` (GGUF layout → `t->data`), `repacked_size(t)`
+   and `layout_supports_op(op)` (its `supports_op` minus "src0 is in my buffer"; refuse `view_offs != 0` when rows are
+   interleaved);
+3. every kernel reads the weight via `ggml_cpu_src_data(params, src0)` → `numa_repl_ok() { return true; }`;
+4. MUL_MAT_ID kernels split rows with `ggml_cpu_mmid_work_init` and read experts with `ggml_cpu_mmid_expert_data`, the
+   layout keeps row r at `r * nb01` (row interleave divides 64) → `numa_shard_ok() { return true; }`;
+5. add the type to `tests/test-numa-repack.cpp` (probe row + bit-identical vs the format's own buffer + poison) and
+   show logits byte-identical off vs `GGML_NUMA_FAKE_NODES=2 --numa replicate` in the PR.
+A format that skips 3–4 still works: its weights stay x1 in its own buffer type (no node-local copies). Never add a
+"step aside under NUMA" guard to `supports_op` (that was #32's stopgap). `GGML_NUMA_TRACE=1` logs each placed weight's
+buffer type + layout and, at exit, which buffer type / layout ran which op; `GGML_NUMA_REPACK=0` = placement without
+repacked layouts (A/B escape hatch).
