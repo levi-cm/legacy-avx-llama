@@ -232,7 +232,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   Unverified until the box: mbind/THP behaviour, real wall time.
 - 2026-12-10 · Wave A task specs 001–006 + lane protocol (`docs/tasks/README.md`).
 
-### Running (Wave A, Pi DeepSeek V4.1 Flash lanes)
+### Running (Pi DeepSeek / Claude Opus / Codex lanes)
 | task | lane | PR | state |
 |---|---|---|---|
 | 001 gate-scripts | pi | #14 | **merged** |
@@ -289,6 +289,8 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 058 upstream-scan (Opus) | – | – | starting |
 | 059 mhc-mix-fusion (Opus) | – | – | spec; starts after 050 |
 | 060 r4-shard-opt-in | – | – | spec; starts after 040 |
+| 061 tbo-subset-trim (Codex) | codex | – | starting |
+| 062 mla-kshift (Codex) | codex | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
