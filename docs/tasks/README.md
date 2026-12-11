@@ -84,7 +84,7 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 | 015 | numa-exec | B | (010 plan) — Opus lane | merged #18 |
 | 016 | indexer-fused | B | (012 findings) | merged #16 |
 | 017 | avx1-tiny-ops | B | (012 findings) | merged #13 |
-| 018 | src1-pack-reuse | B | (012 findings) | open |
+| 018 | src1-pack-reuse | B | (012 findings) | merged #23 |
 | 019 | avx1-src1-quantizers | B | (012 findings) | merged #15 |
 | 020 | q8_0-tg-kernel | B | (008 repack framework; coordinate) | open |
 | 021 | costmodel-v2 | B | (002, 012, 004) | merged #10 |

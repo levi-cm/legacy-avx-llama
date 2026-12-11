@@ -13,6 +13,13 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **018 merged (#23)**: packed-src1 reuse — a matmul packs its activation into one of 4 dedicated slots
+  (in front of wdata) with a key (src1 ptr/type/vec_dot_type/ne/nb); later matmuls with the identical src1 skip the
+  re-quantization **and** the publishing barrier; keys dropped when a node writes into the src1 range; never with use_ref or
+  `GGML_SRC1_PACK_REUSE=0`. Per batch-1 token: packs 63 → 40 (DSV4.1 q8_0), 52 → 34 (GLM q4_K); pack barriers −28…−41 %.
+  Lane's oracle found + fixed two real bugs (tiled MUL_MAT_ID read the pack from wdata; slot after the work buffer got
+  wiped by CONV_2D's memset). Logits byte-identical on 6 tiny models; full gate on #23 + main PASS; test-src1-pack-reuse
+  under SDE PASS (digest 8fe309de04a6688b), now in gate.sh.
 - 2026-12-11 · **030 merged (#21)**: MXFP4 PP GEMM on the R4 layout (decode once, 8 columns per pass, 2 columns per ymm
   accumulator); > 4 columns → GEMM, else #8's GEMV. Honest size: +10 % on the expert GEMM, +4.9 % modelled DSV4.1 PP (MXFP4
   decode is already cheap; the §5.2 ceiling needs per-256 activation scales + int16 weight scales, +5.9 % bytes → follow-up).
@@ -166,7 +173,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 015 numa-exec (Opus) | claude | #18 | **merged** |
 | 016 indexer-fused | pi | #16 | **merged** |
 | 017 avx1-tiny-ops | pi | #13 | **merged** |
-| 018 src1-pack-reuse | – | – | starting |
+| 018 src1-pack-reuse | pi | #23 | **merged** |
 | 019 avx1-src1-quantizers | pi | #15 | **merged** |
 | 020 q8_0-tg-kernel | – | – | starting |
 | 021 costmodel-v2 | pi | #10 | **merged** |
