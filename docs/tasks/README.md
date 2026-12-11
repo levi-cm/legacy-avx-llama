@@ -147,6 +147,8 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 058 | upstream-scan | B | — Opus | open |
 | 059 | mhc-mix-fusion | M2 | (050, 013/020) — Opus | spec, after 050 |
 | 060 | r4-shard-opt-in | M2 | (040, 029, 025, 033) | spec, after 040 |
+| 061 | tbo-subset-trim | infra | (011, 023) — Codex | open |
+| 062 | mla-kshift | B | (049) — Codex | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
