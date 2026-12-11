@@ -417,7 +417,7 @@ def warning(wid, severity, what, fix):
     return {"id": wid, "severity": severity, "what": what, "fix": fix}
 
 
-def evaluate(probe, raw):
+def evaluate(probe, raw, emulated=False):
     """Known-bad settings from docs/research/target-hardware.md §2.4 and §5."""
     w = []
     isa = probe["isa"]
@@ -427,10 +427,20 @@ def evaluate(probe, raw):
     mem = probe["memory"]
 
     if not isa["avx"]:
-        w.append(warning(
-            "isa_no_avx", "fail",
-            "CPU reports no AVX: this build uses AVX1 and will die with SIGILL on it.",
-            "Run the kit on the 4x Xeon E5-4650 box (Sandy Bridge or newer with AVX)."))
+        if emulated:
+            # Rehearsal run: kit/run.sh --exec-prefix executes every built binary through an
+            # emulator, so this box does not need AVX itself. Still reported, as info.
+            w.append(warning(
+                "isa_no_avx", "info",
+                "CPU reports no AVX, but this run executes the built binaries through the "
+                "kit's exec prefix (test mode), so the box itself does not need AVX.",
+                "No action for this rehearsal; a field report must come from a box that runs "
+                "the binaries natively."))
+        else:
+            w.append(warning(
+                "isa_no_avx", "fail",
+                "CPU reports no AVX: this build uses AVX1 and will die with SIGILL on it.",
+                "Run the kit on the 4x Xeon E5-4650 box (Sandy Bridge or newer with AVX)."))
     elif isa["avx2"] or isa["fma"] or isa["f16c"] or isa["avx512f"]:
         w.append(warning(
             "isa_not_snb", "info",
@@ -615,7 +625,7 @@ def evaluate(probe, raw):
 
 
 # ----------------------------------------------------------------------------- main ------
-def build(raw):
+def build(raw, emulated=False):
     lscpu = parse_lscpu(read(raw, "lscpu.txt"))
     flags = parse_flags(read(raw, "cpuinfo-flags.txt"))
     numa = parse_numactl(read(raw, "numactl-H.txt")) or parse_sysfs_numa(read(raw, "sysfs-numa.txt"))
@@ -685,7 +695,8 @@ def build(raw):
         "processors": parse_processors(raw),
         "disk": parse_df(read(raw, "df.txt")),
     }
-    probe["warnings"] = evaluate(probe, raw)
+    probe["warnings"] = evaluate(probe, raw, emulated)
+    probe["emulated"] = bool(emulated)
     sev = [x["severity"] for x in probe["warnings"]]
     probe["checks"] = {"blockers": sev.count("fail"), "warnings": sev.count("warn"),
                        "infos": sev.count("info")}
@@ -803,6 +814,9 @@ def main(argv=None):
     ap.add_argument("--md", help="write the human probe summary here")
     ap.add_argument("--status", help="write a one-line stage status file here")
     ap.add_argument("--kit-version", default="0.0.0")
+    ap.add_argument("--emulated", action="store_true",
+                    help="binaries run through an emulator prefix (kit --exec-prefix): a "
+                         "missing AVX on this box is info, not a blocker")
     ap.add_argument("--schema-only", action="store_true",
                     help="print probe.json to stdout and nothing else")
     args = ap.parse_args(argv)
@@ -810,7 +824,7 @@ def main(argv=None):
     if not os.path.isdir(args.raw):
         sys.stderr.write("probe: raw dir not found: %s\n" % args.raw)
         return 2
-    probe = build(args.raw)
+    probe = build(args.raw, emulated=args.emulated)
     probe["kit_version"] = args.kit_version
     probe["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     probe["python"] = platform.python_version()
