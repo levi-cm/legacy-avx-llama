@@ -412,14 +412,14 @@ static void test_read(ggml_backend_t be, ggml_backend_buffer_type_t kv_buft, con
 // row is nonzero (exactly representable in q8_0), so losing it, skipping a
 // partial chunk or counting a masked column changes the answer.
 static void test_long_attention(ggml_backend_t be, ggml_backend_buffer_type_t kv_buft,
-                                int n_kv, int visible, int hint, int marker_col) {
+                                int n_kv, int visible, int hint, int marker_col, int n_heads = 2) {
     constexpr int width = 32;
     ggml_init_params ip = { 12 * ggml_tensor_overhead(), nullptr, true };
     ggml_context * cache = ggml_init(ip);
     ggml_context * graph = ggml_init(ip);
     ggml_tensor * k = ggml_new_tensor_2d(cache, GGML_TYPE_Q8_0, width, n_kv);
     ggml_tensor * v = ggml_dup_tensor(cache, k);
-    ggml_tensor * q = ggml_new_tensor_3d(graph, GGML_TYPE_F32, width, 1, 2);
+    ggml_tensor * q = ggml_new_tensor_3d(graph, GGML_TYPE_F32, width, 1, n_heads);
     ggml_tensor * mask = ggml_new_tensor_1d(graph, GGML_TYPE_F16, n_kv);
     ggml_tensor * out = ggml_flash_attn_ext(graph, q, k, v, mask, 1.0f, 0.0f, 0.0f);
     ggml_flash_attn_ext_set_n_kv_max(out, hint);
@@ -632,6 +632,9 @@ int main() {
     }
     // A fully masked trailing chunk must contribute neither weight nor NaNs.
     test_long_attention(be, kv_buft, 1025, 512, 512, 511);
+    // Both workers consume the same disjoint sparse spans with two head blocks.
+    // GGML_FA_HC_CHUNKS=3 also exercises shared packs and a chunk with no visible keys.
+    test_long_attention(be, kv_buft, 1536, 9, 9, 1024, 16);
     // A single worker scans the entire mask into one list. Test the hint
     // below/at/above the list cap and a caller that undercounts by one.
     ggml_backend_cpu_set_n_threads(be, 1);

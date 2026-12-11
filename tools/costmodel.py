@@ -4144,7 +4144,7 @@ FA_V_CYCLES = {4: (35.20, 29.50), 8: (64.0, 49.50)}
 
 
 def decode_fa_grid(heads, dk, dv, threads, cores, segments, scan_sparse, old, *,
-                   sinks=False, share_sparse_setup=False):
+                   sinks=False, share_sparse_setup=False, cores_per_node=8):
     """Batch-1, one shared Q8 KV head. Each segment gives (grid rows, visible rows).
 
     Spread visible keys uniformly within a segment. Workers take strided items
@@ -4161,14 +4161,26 @@ def decode_fa_grid(heads, dk, dv, threads, cores, segments, scan_sparse, old, *,
     chunk_rows = rows if units >= threads else FA_HC_CHUNK_ROWS
     chunks = math.ceil(rows / chunk_rows)
     walk = [0.0] * cores
+    prep = [0.0] * cores
+    shared = scan_sparse and share_sparse_setup
+    shared_q = shared and chunks > 1
+    local_bytes = 0
+    remote_bytes = 0
+    q_readers = [set() for _ in range(units)]
     last_scan = [-1] * threads
-    mask_cells = 0
     nonempty = 0
     # #45 KQ plus scalar expf/loop proxies; V is charged separately for 4-key groups.
     visible_cycles = dk * 44 / 256 + old["exp_cycles_per_key"] + old["loop_cycles_per_key"]
     v_cycles = 0.0
     # Q quantization, VKQ zeroing and the partial vector store (16 B/store cycle).
-    setup_cycles = dk * old["q_quant_cycles_per_value"] + 2 * dv * 4 / 16
+    q_cycles = dk * old["q_quant_cycles_per_value"]
+    setup_cycles = (0 if shared_q else q_cycles) + 2 * dv * 4 / 16
+    mask_cells = rows if shared else 0
+    if shared_q:
+        for unit in range(units):
+            prep[(unit % threads) % cores] += min(block, heads - unit * block) * q_cycles
+        # Charge one new read of the source Q, pessimistically from one node.
+        remote_bytes += heads * dk * 4 if cores > cores_per_node else 0
     for chunk in range(chunks):
         begin = chunk * chunk_rows
         end = min(rows, begin + chunk_rows)
@@ -4179,8 +4191,26 @@ def decode_fa_grid(heads, dk, dv, threads, cores, segments, scan_sparse, old, *,
             visible += overlap * selected / length
             offset += length
         nonempty += visible > 0
+        if shared:
+            if units < threads and threads % units == 0:
+                # The producer rotates among the workers consuming this chunk.
+                groups = threads // units
+                owner = (chunk % groups) * units + (chunk // groups) % units
+            else:
+                owner = chunk % threads
+            owner_node = (owner % cores) // cores_per_node
+            # GCC 14.2.1 / llvm-mca 21.1.8 on Sandy Bridge: 487 cycles per
+            # 200 empty eight-cell iterations, 2302 cycles per 200 emissions.
+            # Round up and allow 32 cycles/chunk for setup and publication.
+            prep[owner % cores] += 2.5 * math.ceil((end - begin) / 8) + 12 * visible + 32
+            list_bytes = 64 * math.ceil(4 * (1 + visible) / 64)
+            local_bytes += list_bytes
+            # Treat the graph mask as if it were produced on node zero.
+            if owner_node != 0:
+                remote_bytes += 2 * (end - begin)
         for unit in range(units):
             worker = (chunk * units + unit) % threads
+            core = worker % cores
             nh = min(block, heads - unit * block)
             rate_heads = 4 if nh <= 4 else 8
             tail, full = FA_V_CYCLES[rate_heads]
@@ -4189,21 +4219,33 @@ def decode_fa_grid(heads, dk, dv, threads, cores, segments, scan_sparse, old, *,
             # rescale flushes may further reduce full-tile coverage.
             v_work = (grouped * full + (visible - grouped) * tail) * (dv / 32) * nh / rate_heads
             v_cycles += v_work
-            setup = setup_cycles
-            if scan_sparse and share_sparse_setup:
-                setup -= (1 - 1 / chunks) * dk * old["q_quant_cycles_per_value"]
-            cycles = nh * (visible * visible_cycles + setup) + v_work
-            if scan_sparse:
+            cycles = nh * (visible * visible_cycles + setup_cycles) + v_work
+            if shared:
+                local_bytes += list_bytes
+                if core // cores_per_node != owner_node:
+                    remote_bytes += list_bytes
+                if shared_q:
+                    q_readers[unit].add(core)
+            elif scan_sparse:
                 # The per-worker list is cached by (mask row, ic0, ic1).
                 if last_scan[worker] != chunk:
                     mask_cells += end - begin
-                    cycles += (end - begin) * old["mask_cycles_per_key"] / (units if share_sparse_setup else 1)
+                    cycles += (end - begin) * old["mask_cycles_per_key"]
                     last_scan[worker] = chunk
             else:
                 masked = nh * (end - begin - visible)
                 mask_cells += masked
                 cycles += masked * old["mask_cycles_per_key"]
-            walk[worker % cores] += cycles
+            walk[core] += cycles
+
+    q_stride = 64 * math.ceil((16 * math.ceil(block * (dk / 32) * 4 / 16) +
+                               block * (dk / 32) * 34) / 64) if shared_q else 0
+    for unit, readers in enumerate(q_readers):
+        source = (unit % threads) % cores
+        local_bytes += q_stride * len(readers | {source})
+        # Subsequent chunks reuse the same pack in the reader socket's LLC.
+        remote_bytes += q_stride * len({c // cores_per_node for c in readers} - {source // cores_per_node})
+    list_stride = 64 * math.ceil(4 * (1 + min(chunk_rows, sum(s for _, s in segments))) / 64)
 
     # Each head has a single ordered reduction. Two AVX multiplies and one
     # 32 B store per eight floats cost two issue cycles on SNB. Include one
@@ -4218,14 +4260,16 @@ def decode_fa_grid(heads, dk, dv, threads, cores, segments, scan_sparse, old, *,
     return dict(rows=rows, visible=sum(s for _, s in segments), head_block=block,
                 units=units, chunk_rows=chunk_rows, chunks=chunks, nonempty_chunks=nonempty,
                 items=units * chunks, walk_cores=min(cores, units * chunks),
-                mask_cells=round(mask_cells / (units if scan_sparse and share_sparse_setup else 1)),
+                mask_cells=round(mask_cells), setup_core_cycles=max(prep),
+                setup_scratch_bytes=(63 + chunks * list_stride + units * q_stride) if shared else 0,
+                setup_local_bytes=local_bytes, setup_remote_bytes=remote_bytes,
                 v_cycles=v_cycles, walk_core_cycles=max(walk), merge_core_cycles=max(reduce),
                 partial_bytes=units * block * chunks * (FA_HC_PARTIAL_HDR + dv) * 4,
                 partial_write_bytes=units * block * chunks * (2 + dv) * 4,
                 partial_read_bytes=heads * (nonempty * (2 + dv) + chunks - nonempty) * 4)
 
 
-def decode_fa_layers(model, ctx, threads, cores, sparse_fa, old, ubatch, share_sparse_setup=False):
+def decode_fa_layers(model, ctx, threads, cores, sparse_fa, old, ubatch, share_sparse_setup=False, cores_per_node=8):
     cfg = model.extra["cfg"]
     heads = cfg["num_attention_heads"]
     dk = model.kv.latent_dim
@@ -4234,7 +4278,7 @@ def decode_fa_layers(model, ctx, threads, cores, sparse_fa, old, ubatch, share_s
         rows = 256 * math.ceil(ctx / 256)  # llama_kv_cache::get_n_kv
         grid = decode_fa_grid(heads, dk, cfg["kv_lora_rank"], threads, cores,
                               [(rows, visible)], sparse_fa and visible < rows, old,
-                              share_sparse_setup=share_sparse_setup)
+                              share_sparse_setup=share_sparse_setup, cores_per_node=cores_per_node)
         return [dict(layers=model.n_layers, **grid)]
 
     # DSV4.1: [raw SWA cache | gathered top-k]. Use the full used high-water
@@ -4274,7 +4318,8 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
     link = target["remote"]["bw_all_cores_serving_one_node_gbps"] * 1e9
     pf, comp = load_prefill(), load_compute()
     idx_heads = model.extra["cfg"].get("index_n_heads", 32)
-    grids = decode_fa_layers(model, ctx, threads, cores, sparse_fa, pf["attention"]["old"], pf["ubatch"], share_sparse_setup)
+    grids = decode_fa_layers(model, ctx, threads, cores, sparse_fa, pf["attention"]["old"], pf["ubatch"],
+                             share_sparse_setup, target["machine"]["cores_per_socket"])
     components = []
 
     def add(key, b, cycles, remote_fraction=0.0):
@@ -4301,6 +4346,20 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
             add(key, b, walk * cores, 0 if kv_local else .75)
             components[-1]["head_block_reads_bytes"] = sum(
                 g["layers"] * g["visible"] * g["units"] * row_bytes for g in grids)
+            prep = sum(g["layers"] * g["setup_core_cycles"] for g in grids)
+            if prep:
+                local = sum(g["layers"] * g["setup_local_bytes"] for g in grids)
+                remote = sum(g["layers"] * g["setup_remote_bytes"] for g in grids)
+                add("fa_shared_setup", local + remote, prep * cores, remote / (local + remote))
+                setup = components[-1]
+                # Charge coherence serially with setup compute. Concentrate all traffic
+                # on one source link and use one socket's bandwidth for local transfers.
+                setup["qpi_ms"] = 1e3 * remote / link
+                setup["dram_ms"] = 1e3 * local / (bw / n)
+                setup["local_bytes_node"] = local
+                setup["remote_bytes_node"] = remote
+                setup["ms"] = setup["serial_ms"] = setup["compute_ms"] + setup["qpi_ms"] + setup["dram_ms"]
+                setup["bound"] = "serial setup"
             merge = sum(g["layers"] * g["merge_core_cycles"] for g in grids)
             add("fa_merge", 0, merge * cores)  # cache-resident partials; cold sensitivity below
         elif key == "indexer_scan":
@@ -4483,9 +4542,9 @@ def m1_selftest(target: dict) -> list[tuple[str, bool]]:
              math.isclose(op(gl_pp, "head")["cycles"], gl.comp("head").params / (1024/357.75) / 131072)),
             ("M1: #58 expert GEMV fallback matters around 16 columns",
              op(gl_pp, "experts")["cycles"] > op(m1_pp(gl, "q4k", target, 2048), "experts")["cycles"]),
-            ("M1: sharing sparse mask/Q setup preserves the grid and reduces walk work",
+            ("M1: sharing sparse mask/Q setup preserves the grid and saves at least 1% TG",
              m1_tg(gl, "q4k", 131072, target, share_sparse_setup=True)["fa_grids"][0]["mask_cells"] == 131072 and
-             m1_tg(gl, "q4k", 131072, target, share_sparse_setup=True)["ms"] < b["ms"]),
+             m1_tg(gl, "q4k", 131072, target, share_sparse_setup=True)["ms"] <= b["ms"] / 1.01),
             ("M1: dense MTP KV work grows with context",
              m1_workloads("glm53", "q4k", target, ctx=131072)["spec"][0]["dense_draft_fa_ms"] >
              m1_workloads("glm53", "q4k", target, ctx=4096)["spec"][0]["dense_draft_fa_ms"] > 0),
@@ -4528,6 +4587,7 @@ def m1_levers(model: Model, preset: str, target: dict) -> dict:
     }
     return {
         "tg_gain_pct": {k: gain(v["ms"], base["ms"]) for k,v in tg_alts.items()},
+        "fa_shared_sparse_setup_saved_ms": base["ms"] - tg_alts["fa_shared_sparse_setup"]["ms"],
         "pp_gain_pct": {k: gain(v["ms_per_token"], prompt["ms_per_token"]) for k,v in pp_alts.items()},
         "fa_cache_reuse_gain_pct": gain(base["ms"], base["uncached_fa_ms"]),
         "straggler_gain_pct": gain(tg(imbalance_us=.5)["ms"], base["ms"]),
