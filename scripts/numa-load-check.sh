@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Task 067: the metadata-only plan must match the allocations selected at real load.
+# Task 076: + Engram/PLE table row-split by node (CPU_NUMA_ROWS), KV caches replicated per node
+# (CPU_NUMA_KV) within the planned per-node KV reserve, logits byte-identical to NUMA off.
 # Only accepts the small, generated model directory. Every execution uses the run-slot lock.
 set -euo pipefail
 ROOT=$(git rev-parse --show-toplevel)
@@ -14,9 +16,16 @@ mkdir -p "$OUT"
 # 2/4 fake-node comparisons: explicit legacy cap restores #42's env-policy selection.
 for arch in deepseek41 glm-dsa; do
     model="$MODELS/tiny-$arch-f32-mxfp4-moe.gguf"
+    # NUMA off reference (task 076): same args without --numa replicate
+    unset GGML_NUMA_FAKE_NODES GGML_NUMA_TRACE
+    bash scripts/oracle-run.sh --timeout 300 -- "$BIN" -m "$model" -t 2 --threads-batch 2 --ctx-size 128 \
+        --fit off --no-warmup --log-verbosity 4 --no-log-prefix --batch-size 128 --ubatch-size 128 \
+        --no-tune-profile -f scripts/tiny-models/kld-text.txt --chunks 1 \
+        --save-all-logits "$OUT/$arch-off.bin" > "$OUT/$arch-off.log" 2>&1
     for n in 1 2 4; do
         export GGML_NUMA_FAKE_NODES=$n GGML_NUMA_TRACE=1
         unset GGML_NUMA_REPL_MAX_MIB GGML_NUMA_REPL_EXPERTS GGML_NUMA_SHARD_EXPERTS GGML_NUMA_REPACK
+        unset GGML_NUMA_ROWS GGML_NUMA_REPL_KV
         profile=(--no-tune-profile)
         case $n in
             1) profile=(--tune-profile "$FIX/single-1node-v1.json");;
@@ -37,16 +46,32 @@ for arch in deepseek41 glm-dsa; do
         grep -oE 'numa-plan tensor: [^ ]+ [^ ]+( [0-9]+)+' "$stem.dry.log" | sort > "$stem.dry.plan"
         grep -oE 'numa-plan tensor: [^ ]+ [^ ]+( [0-9]+)+' "$stem.new.log" | sort > "$stem.new.plan"
         cmp "$stem.dry.plan" "$stem.new.plan"
-        # Existing trace records actual placement for every initialized NUMA tensor.
+        # Existing trace records actual placement for every initialized NUMA weight (KV replicas are not weights).
         awk '/^numa-plan tensor: CPU_NUMA_/ {print $3, $4}' "$stem.new.plan" | sort > "$stem.expected"
-        awk '/numa-trace: CPU_NUMA_/ {for(i=1;i<=NF;i++) if($i=="numa-trace:"){print $(i+1),$(i+2);break}}' "$stem.new.log" | sort > "$stem.actual"
+        awk '/numa-trace: CPU_NUMA_/ {for(i=1;i<=NF;i++) if($i=="numa-trace:"){if($(i+1)!="CPU_NUMA_KV") print $(i+1),$(i+2);break}}' "$stem.new.log" | sort > "$stem.actual"
         cmp "$stem.expected" "$stem.actual"
+        # Task 076: the Engram/PLE table (DSV4.1) is row-split by node, never replicated or x1.
+        if grep -q 'numa-plan tensor: [^ ]* per_layer_token_embd.weight' "$stem.new.plan"; then
+            grep -q 'numa-plan tensor: CPU_NUMA_ROWS per_layer_token_embd.weight' "$stem.new.plan"
+            grep -q 'numa-plan tensor: CPU_NUMA_ROWS per_layer_token_embd.weight' "$stem.dry.plan"
+        elif [ "$arch" = deepseek41 ]; then
+            echo "$stem: no Engram table in the plan" >&2
+            exit 1
+        fi
+        # Task 076: KV caches replicated per node, actual per-node bytes within the plan's reserve.
+        grep -q 'numa-trace: CPU_NUMA_KV' "$stem.new.log"
+        grep -q 'KV actual=[0-9]* bytes per node (CPU_NUMA_KV' "$stem.new.log"
+        if grep -q 'EXCEEDS the load plan' "$stem.new.log"; then
+            echo "$stem: KV larger than the plan's reserve" >&2
+            exit 1
+        fi
+        cmp "$stem.new.bin" "$OUT/$arch-off.bin"
         if [ "$n" != 1 ]; then
             GGML_NUMA_REPL_MAX_MIB=4096 bash scripts/oracle-run.sh --timeout 300 -- "$BIN" "${args[@]}" \
                 -f scripts/tiny-models/kld-text.txt --chunks 1 --save-all-logits "$stem.old.bin" > "$stem.old.log" 2>&1
             cmp "$stem.new.bin" "$stem.old.bin"
         fi
-        echo "$arch fake $n: dry/live placement, NUMA trace, and (2/4 nodes) logits exact"
+        echo "$arch fake $n: dry/live placement, NUMA trace, Engram rows, KV replicas, logits exact vs NUMA off (2/4: vs legacy cap)"
     done
 done
 
