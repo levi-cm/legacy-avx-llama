@@ -57,6 +57,8 @@ of n = 2..n_max with partial-acceptance rollback `seq_rm`; every logit row must 
 | tiny-deepseek41 mxfp4-moe, tiny-llama q8_0 | FA off, f16 KV | 2–6 | IDENTICAL |
 | tiny-glm-dsa + MTP block | `--nextn` (MTP target graph) | 2–5 | IDENTICAL |
 | tiny-deepseek41 mxfp4-moe | `--layer-inp 1,2,3` (DSpark target graph) | 2–6 | IDENTICAL |
+| tiny-llama with every attn/FFN weight MXFP4 (`llama-quantize --tensor-type ...=mxfp4`), after rebasing on #21 (MXFP4 PP GEMM for > 4 columns) | FA auto, 40 steps | 2–16 | IDENTICAL (n ≥ 5 runs the #21 GEMM + GEMV tail: bit-identical per column to the GEMV); n = 17 DIFFERENT |
+| tiny-deepseek41 / glm-dsa / qwen3moe mxfp4-moe, after #21 | FA auto, 40 steps | 2–16 | IDENTICAL |
 | tiny-deepseek41 mxfp4-moe, before the fix | – | 2–5 | DIFFERENT, all rows (first node: Q8_0 MUL_MAT) |
 
 `scripts/spec-lossless.sh` (llama-server, `/completion`, temperature 0, 256 tokens, `return_tokens`, ids
@@ -132,8 +134,10 @@ Not weight-bound, per verify step: FA decode and the fused lightning indexer rea
 Findings:
 
 - **No GEMM tiles, no per-sequence splits.** Since the fix every matmul of a ≤ 16-token batch is a GEMV-class
-  path: MXFP4 R4 (1 call for n ≤ 4, 4-column chunks over 64 KB L2 row tiles above, so n = 5 reads DRAM once and
-  pays 1.30× compute on that op), Q8_0/K-quant `vec_dot` in 16×16 row/column tiles (weights once from DRAM, decode
+  path or a kernel that is bit-identical to one: MXFP4 R4 (1 GEMV call for n ≤ 4; above, row tiles of 64 KB stay in
+  L2 while #21's column-pair GEMM plus a 1-column GEMV tail pass over them, so n = 5 reads DRAM once; the table's
+  1.30× at n = 5 is the 4 + 1 GEMV split of #8, an upper bound since #21's GEMM is ~7 % cheaper per
+  column than the 4-column GEMV), Q8_0/K-quant `vec_dot` in 16×16 row/column tiles (weights once from DRAM, decode
   repeated per column). The fused MoE gate/up/GLU (#17) runs for any n.
 - **Q8_0 (DSV4.1 dense, head) stays memory-bound through n = 5.** With fp16 scales (today) it is 1.08× at n = 4
   and 1.35× at n = 5. After the D4 repack (#020) it is 1.00 throughout.
