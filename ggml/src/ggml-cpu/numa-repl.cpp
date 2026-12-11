@@ -21,7 +21,8 @@
 // Placement compatibility (what llama's weight placement probe sees): MUL_MAT and GET_ROWS can
 // replicate, MUL_MAT_ID (routed experts) only with GGML_NUMA_REPL_EXPERTS=1. An explicit
 // GGML_NUMA_REPL_MAX_MIB caps the size of replicas. Task 067's load-time planner decides which
-// compatible placements to use (Engram, embeddings and output x1) and checks the RAM budget.
+// compatible placements to use (Engram row-sharded, embeddings and output x1; task 076) and checks
+// the RAM budget.
 //
 // Task 032 (M2): with REPLICATE, routed experts (MUL_MAT_ID weights) are row-sharded by node instead of
 // staying x1 in the plain buffer: buffer type CPU_NUMA_SHARD (registered first, so it is offered before
@@ -47,9 +48,10 @@
 //                   replica; any other op writing into a replica buffer is mirrored after it ran. Reads go
 //                   through ggml_cpu_src_data (node replica), so any FA/indexer work split reads locally.
 //                   GGML_NUMA_REPL_KV=0: KV stays in the plain CPU buffer (task-032 behaviour).
-//   CPU_NUMA_ROWS - GET_ROWS weights too large to replicate (> GGML_NUMA_REPL_MAX_MIB: the DSV4.1 Engram table)
-//                   are row-sharded: standard layout, node k's contiguous row range mbind-ed to node k, GET_ROWS
-//                   fetches each row on a thread of the node that holds it. GGML_NUMA_ROWS=0: x1 plain buffer.
+//   CPU_NUMA_ROWS - single-copy GET_ROWS tables (the DSV4.1 Engram table) row-sharded: standard layout, node k's
+//                   contiguous row range mbind-ed to node k, GET_ROWS fetches each row on a thread of the node that
+//                   holds it. Which tables: llama's load planner (task 076: the Engram/PLE table); with an explicit
+//                   GGML_NUMA_REPL_MAX_MIB cap, every GET_ROWS table above the cap. GGML_NUMA_ROWS=0: x1 plain buffer.
 
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
@@ -648,6 +650,7 @@ static enum ggml_status numa_rows_buffer_init_tensor(ggml_backend_buffer_t buffe
     if (tensor->view_src != nullptr) {
         return GGML_STATUS_SUCCESS;
     }
+    numa_trace_tensor(buffer->buft, tensor);
 #if defined(__linux__)
     const auto * ctx = (const numa_rows_buffer_context *) buffer->context;
     if (g_repl_mbind && ctx->map_size != 0) {
@@ -658,8 +661,10 @@ static enum ggml_status numa_rows_buffer_init_tensor(ggml_backend_buffer_t buffe
             if (k == n - 1) {
                 o1 = GGML_PAD(o1, GGML_NUMA_SHARD_PART_ALIGN); // the tail page (padding is in get_alloc_size)
             }
-            if (o1 > o0) {
-                numa_mbind_range((char *) tensor->data + o0, o1 - o0, k);
+            // task 076: the load planner charged node k with these rows; like the replicas and expert shards (#53),
+            // a failed binding on a real multi-node box is a load error, not silent first-touch placement
+            if (o1 > o0 && !numa_mbind_range((char *) tensor->data + o0, o1 - o0, k) && n > 1) {
+                return GGML_STATUS_ALLOC_FAILED;
             }
         }
     }
@@ -729,6 +734,10 @@ static ggml_backend_buffer_t numa_rows_buft_alloc_buffer(ggml_backend_buffer_typ
         ctx->raw      = numa_repl_alloc_bound(size, -1, &ctx->map_size);
         ctx->raw_size = size;
         ctx->base     = ctx->raw;
+        if (ctx->raw == nullptr && ggml_cpu_numa_rows_n > 1) {
+            delete ctx; // no silent unbound fallback (task 076, same rule as CPU_NUMA_SHARD)
+            return nullptr;
+        }
     }
 #endif
     if (ctx->raw == nullptr) {
@@ -765,9 +774,11 @@ static bool numa_rows_buft_is_host(ggml_backend_buffer_type_t buft) {
 namespace ggml::cpu::numa_rows {
 
 class extra_buffer_type : public ggml::cpu::extra_buffer_type {
-    // Placement probe (context-less dummy buffer): take src0 of GET_ROWS when it is a 2-D table too large to
-    // replicate (CPU_NUMA_REPL is offered first and takes everything up to GGML_NUMA_REPL_MAX_MIB). Real
-    // buffers: standard layout, the normal CPU checks decide.
+    // Placement probe (context-less dummy buffer): take src0 of GET_ROWS when it is a contiguous 2-D table. Which
+    // tables land here: without an explicit cap llama's load planner (task 076) offers only the tables it plans
+    // row-sharded (the Engram/PLE table; CPU_NUMA_REPL is skipped for them); with GGML_NUMA_REPL_MAX_MIB the tables
+    // above the cap (CPU_NUMA_REPL is offered first and takes the rest). Real buffers: standard layout, the normal
+    // CPU checks decide.
     bool supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) override {
         GGML_UNUSED(dev);
         for (int i = 0; i < GGML_MAX_SRC; ++i) {
@@ -775,7 +786,8 @@ class extra_buffer_type : public ggml::cpu::extra_buffer_type {
             if (s == nullptr || s->buffer == nullptr || s->buffer->buft != numa_rows_buft() || s->buffer->context != nullptr) {
                 continue;
             }
-            return i == 0 && op->op == GGML_OP_GET_ROWS && ggml_nbytes(s) > g_repl_max_bytes &&
+            return i == 0 && op->op == GGML_OP_GET_ROWS &&
+                   (g_repl_max_bytes == SIZE_MAX || ggml_nbytes(s) > g_repl_max_bytes) &&
                    s->ne[2] == 1 && s->ne[3] == 1 && ggml_is_contiguous(s);
         }
         return true;
@@ -1175,7 +1187,7 @@ void ggml_cpu_numa_repl_init(int n_real_nodes) {
         atexit(numa_kernel_trace_print);
     }
 
-    // task 055: GET_ROWS tables too large for replicas are row-sharded (after CPU_NUMA_REPL in the probe order)
+    // task 055/076: single-copy GET_ROWS tables are row-sharded (after CPU_NUMA_REPL in the probe order)
     g_kv_debug = numa_repl_env_int("GGML_NUMA_KV_DEBUG", 0) != 0;
     if (numa_repl_env_int("GGML_NUMA_ROWS", 1) != 0) {
         ggml_cpu_numa_rows_n = n;
@@ -1319,6 +1331,19 @@ ggml_backend_buffer_type_t ggml_backend_cpu_numa_kv_buffer_type(void) {
 
 ggml_backend_buffer_type_t ggml_backend_cpu_numa_rows_buffer_type(void) {
     return ggml_cpu_numa_rows_n > 0 ? numa_rows_buft() : nullptr;
+}
+
+size_t ggml_backend_cpu_numa_rows_alloc_size(const struct ggml_tensor * tensor, int node) {
+    const int n = ggml_cpu_numa_rows_n;
+    GGML_ASSERT(node >= 0 && node < n);
+    int64_t r0, r1;
+    ggml_cpu_numa_rows_part(tensor->ne[1], tensor->nb[1], n, node, &r0, &r1);
+    size_t o0 = (size_t) r0 * tensor->nb[1];
+    size_t o1 = (size_t) r1 * tensor->nb[1];
+    if (node == n - 1) {
+        o1 = GGML_PAD(ggml_nbytes(tensor), GGML_NUMA_SHARD_PART_ALIGN); // the tail page (numa_rows_buft_get_alloc_size)
+    }
+    return o1 > o0 ? o1 - o0 : 0;
 }
 
 void * ggml_backend_cpu_numa_rows_part(const struct ggml_tensor * tensor, int node, int64_t * row0, int64_t * row1) {

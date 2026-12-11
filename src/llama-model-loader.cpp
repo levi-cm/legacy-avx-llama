@@ -1239,10 +1239,14 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
             const bool repl = cur.second == ggml_backend_cpu_numa_repl_buffer_type() ||
                               cur.second == ggml_backend_cpu_numa_repl_packed_buffer_type();
             const bool shard = cur.second == ggml_backend_cpu_numa_shard_buffer_type();
+            const bool rows = cur.second == ggml_backend_cpu_numa_rows_buffer_type();
             // x1 layout buffers remain a valid fallback when the selected layout is not
             // NUMA-aware (task 040). Never replace that layout by a different kernel.
+            // Task 076: CPU_NUMA_ROWS only for the GET_ROWS tables the plan row-splits (Engram/PLE);
+            // with GGML_NUMA_ROWS=0 such a table falls through to the interleaved x1 buffer.
             if ((repl && preferred != LLAMA_NUMA_PLACE_REPLICATE) ||
-                (shard && preferred != LLAMA_NUMA_PLACE_SHARD_ROWS)) {
+                (shard && (op != GGML_OP_MUL_MAT_ID || preferred != LLAMA_NUMA_PLACE_SHARD_ROWS)) ||
+                (rows && (op != GGML_OP_GET_ROWS || preferred != LLAMA_NUMA_PLACE_SHARD_ROWS))) {
                 continue;
             }
         }
@@ -1272,12 +1276,6 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     // do not lazy-read small tensors, it has significant overhead and is not worth it
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
     if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
-        return false;
-    }
-
-    // task 055: with `--numa replicate` a large table is kept resident and row-sharded by node (CPU_NUMA_ROWS,
-    // each node's rows mbind-ed to it); auto mode only reads lazily when nothing places the table
-    if (mode == LLAMA_LAZY_MODE_AUTO && llama_numa_rows_active()) {
         return false;
     }
 

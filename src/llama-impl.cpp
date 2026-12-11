@@ -37,12 +37,6 @@ ggml_backend_buffer_type_t llama_numa_kv_buft(ggml_backend_buffer_type_t buft) {
     return kv ? kv : buft;
 }
 
-bool llama_numa_rows_active(void) {
-    using fn_t = ggml_backend_buffer_type_t (*)(void);
-    auto * fn = (fn_t) llama_cpu_proc("ggml_backend_cpu_numa_rows_buffer_type");
-    return fn != nullptr && fn() != nullptr;
-}
-
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
         return;

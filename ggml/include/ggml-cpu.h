@@ -74,9 +74,12 @@ extern "C" {
     // buffer type for llama's KV caches / recurrent-free memory; NULL unless on. Graph writes (SET_ROWS) go to
     // every replica, other writing ops are mirrored; reads use the thread's node replica.
     GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_kv_buffer_type(void);
-    // task 055: GET_ROWS tables larger than GGML_NUMA_REPL_MAX_MIB (the DSV4.1 Engram table) row-sharded by node
-    // (GGML_NUMA_ROWS=0 turns it off): standard layout, node k's row range mbind-ed to node k; NULL unless on
+    // task 055/076: single-copy GET_ROWS tables (the DSV4.1 Engram table, chosen by llama's load planner; with an
+    // explicit GGML_NUMA_REPL_MAX_MIB the tables above it) row-sharded by node (GGML_NUMA_ROWS=0 turns it off):
+    // standard layout, node k's row range mbind-ed to node k; NULL unless on
     GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_rows_buffer_type(void);
+    // bytes of node `node`'s part of a row-sharded tensor incl. the last node's tail page (metadata-only tensors too)
+    GGML_BACKEND_API size_t                     ggml_backend_cpu_numa_rows_alloc_size(const struct ggml_tensor * tensor, int node);
     // node `node`'s rows [*row0, *row1) of a row-sharded tensor and their address; NULL if not row-sharded (tests)
     GGML_BACKEND_API void *                     ggml_backend_cpu_numa_rows_part(const struct ggml_tensor * tensor, int node,
                                                                                 int64_t * row0, int64_t * row1);
