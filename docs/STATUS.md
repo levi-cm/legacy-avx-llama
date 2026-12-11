@@ -28,6 +28,12 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **080 merged (#72)** (Opus; Sol refused it): GLM-5.3 MLA latent norms (`q_a_layernorm`, `kv_a_layernorm`) now eps 1e-6 per the
+  planning-thread rule — `config.json` has only `rms_norm_eps` 1e-5 and no latent field, the transformers `modeling_glm_moe_dsa.py`
+  builds both norms with the class default 1e-6 (vLLM passes `rms_norm_eps`, as we did). GGUF override via the existing
+  `<arch>.attention.latent_norm_rms_epsilon`; converter writes it only for a dedicated config field. graph-ref-check: new `glm-latvar`
+  variant + `latent_eps_1e5` planted fault (old code fails 12/28 there; 4.7e-6 rel on normal activations); DSV4.1 nodes byte-identical.
+  Caveat: the transformers file credits the HF team, publisher authorship not confirmed. Gate on #72 + main PASS.
 - 2026-12-11 · **043 merged (#69)** (DeepSeek lane hung → Sol finished on main): Q8_0 R4 PP GEMM, 4-column tile for n > 16 (batch
   invariance kept), weights via `ggml_cpu_src_data` (NUMA). GCC model **6.76 MAC/c** (llvm-mca 7.53) vs plain tinyBLAS 4.83 and the
   R4 per-column 4.62 → protocol 6b met (target ≥ 6; stretch 8 above the 7.53 p0 bound of exact int8 widening). Truth check SmolLM2
