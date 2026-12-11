@@ -232,6 +232,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 038 op-profile-for-kit | – | – | starting |
 | 039 long-prefill (Opus) | – | – | starting |
 | 040 numa-aware-repack (Opus) | – | – | starting |
+| 041 fa-decode-kv-split | – | – | starting |
 | 042 kit-serving-defaults | – | – | starting |
 | 043 q8_0-pp-gemm | – | – | starting |
 
