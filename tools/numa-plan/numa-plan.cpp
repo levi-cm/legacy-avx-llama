@@ -33,6 +33,8 @@ struct tool_args {
     bool     json_only = false;
     bool     list = false;
     llama_numa_preference preference = LLAMA_NUMA_PREFER_REPLICATE;
+    uint32_t expert_replicas = 2;
+    llama_numa_routing routing = LLAMA_NUMA_ROUTE_LEAST_LOADED;
 };
 
 static void usage(const char * prog) {
@@ -51,6 +53,13 @@ static void usage(const char * prog) {
         "      --budget-frac F    RAM fraction for the model (default 0.95, D20)\n"
         "      --headroom BYTES   per-node headroom on top of --budget-frac (default 1 GiB)\n"
         "      --prefer MODE      replicate (default, spec) | shard-experts\n"
+        "      --expert-replicas N  max nodes holding one routed expert (default 2, 1 = task 010\n"
+        "                         behaviour). The planner takes the largest r <= N that fits after\n"
+        "                         dense replication and the Engram table and degrades a layer to r=1\n"
+        "                         when it does not fit (largest layers first).\n"
+        "      --routing POLICY   how an active expert picks one of its holders: least-loaded\n"
+        "                         (default), owner, local-first. Only changes the modelled E[max],\n"
+        "                         the placement is the same.\n"
         "      --list             also print one line per tensor\n"
         "      --json             print the plan as JSON instead of the text summary\n"
         "      --dump FILE        write the plan JSON to FILE\n"
@@ -117,6 +126,27 @@ static bool parse_args(int argc, char ** argv, tool_args & a) {
                 a.preference = LLAMA_NUMA_PREFER_SHARD_EXPERTS;
             } else {
                 std::fprintf(stderr, "llama-numa-plan: --prefer must be replicate or shard-experts\n");
+                return false;
+            }
+        } else if (arg == "--expert-replicas") {
+            const char * v = next("--expert-replicas"); if (!v) return false;
+            uint64_t n = 0;
+            if (!parse_u64(v, n) || n < 1 || n > 64) {
+                std::fprintf(stderr, "llama-numa-plan: --expert-replicas must be 1..64\n");
+                return false;
+            }
+            a.expert_replicas = (uint32_t) n;
+        } else if (arg == "--routing") {
+            const char * v = next("--routing"); if (!v) return false;
+            const std::string pol = v;
+            if (pol == "least-loaded") {
+                a.routing = LLAMA_NUMA_ROUTE_LEAST_LOADED;
+            } else if (pol == "owner") {
+                a.routing = LLAMA_NUMA_ROUTE_OWNER;
+            } else if (pol == "local-first") {
+                a.routing = LLAMA_NUMA_ROUTE_LOCAL_FIRST;
+            } else {
+                std::fprintf(stderr, "llama-numa-plan: --routing must be least-loaded, owner or local-first\n");
                 return false;
             }
         } else if (arg == "--list") {
@@ -375,6 +405,8 @@ int main(int argc, char ** argv) {
 
     llama_numa_plan_params params;
     params.preference    = args.preference;
+    params.expert_replicas = args.expert_replicas;
+    params.routing       = args.routing;
     params.budget_frac   = args.budget_frac;
     params.headroom_bytes = args.headroom >= 0 ? (uint64_t) args.headroom : (1ULL << 30);
     params.kv_bytes_per_token = args.kv_bytes_per_token != 0
@@ -444,7 +476,7 @@ int main(int argc, char ** argv) {
                 std::printf("  %-44s %-14s %10s", it.name.c_str(),
                         llama_numa_placement_name(it.placement), fmt_gib(it.bytes).c_str());
                 if (it.placement == LLAMA_NUMA_PLACE_SHARD_EXPERTS) {
-                    std::printf("  %u experts top-%u", it.n_experts, it.top_k);
+                    std::printf("  %u experts top-%u, x%u", it.n_experts, it.top_k, it.expert_copies);
                 }
                 if (it.placement == LLAMA_NUMA_PLACE_SHARD_ROWS) {
                     std::printf("  %" PRIu64 " rows x %" PRIu64 " B", it.n_rows_of_table, it.row_bytes);
