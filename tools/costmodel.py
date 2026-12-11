@@ -4254,8 +4254,13 @@ def decode_fa_layers(model, ctx, threads, cores, sparse_fa, old, ubatch, share_s
     return grids
 
 
+def numa_head_is_local(model: Model, profile: dict, enabled: bool) -> bool:
+    # Tied embeddings and unsupported layouts keep the single-copy interleaved path.
+    return enabled and bool(model.comp("head").store()) and profile["head"] in ("q8_0", "q6_k", "f16", "f32")
+
+
 def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 32,
-          packed_numa: bool = True, r4_numa: bool = True, kv_local: bool = True, head_local: bool = False,
+          packed_numa: bool = True, r4_numa: bool = True, kv_local: bool = True, head_local: bool = True,
           imbalance_us: float = 0.0,
           barrier_savings: int = 0, index_rate: float | None = None,
           sparse_fa: bool = True, mhc_fused: bool = True, share_sparse_setup: bool = False) -> dict:
@@ -4266,6 +4271,7 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
     first-touch concentration is reported separately. No HT compute multiplier.
     """
     p = build_profile(model, preset, {}, "q8_0", None)
+    head_local = numa_head_is_local(model, p, head_local)
     c = compute_cost(model, p, ctx, "sparse")
     n = target["machine"]["nodes"]
     cores = min(threads, n * target["machine"]["cores_per_socket"])
@@ -4317,12 +4323,11 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
             add(key, elems*type_bits("q8_0")/8, macs / (index_rate or INDEXER_TG_RATE),
                 0 if kv_local else .75)
         elif row["params"]:
-            # #62 keeps output.weight interleaved even for NUMA-aware
-            # layouts (src/llama-numa-plan.cpp:147, llama-model-loader.cpp:1263).
             r4 = typ in M1_R4_TG
             if typ == "q8_0" and not packed_numa:
                 r4 = False
-            remote = .75 if (typ in R4_NUMA_TYPES and not r4_numa) or (key == "head" and not head_local) else 0.0
+            interleaved = not head_local if key == "head" else typ in R4_NUMA_TYPES and not r4_numa
+            remote = (n - 1) / n if interleaved else 0.0
             if r4:
                 cycles = row["params"] / M1_R4_TG[typ]
             else:
@@ -4372,7 +4377,7 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
     ram = c.ram["engram_table_bytes"]/n+c.ram["kv_bytes_at_ctx"]/(1 if kv_local else n)
     for cls, params in c.ram["store_params_by_class"].items():
         typ = p.get(cls,"bf16")
-        one_copy = cls == "experts" or cls == "embed" or (cls == "head" and not head_local) or (typ in R4_NUMA_TYPES and not r4_numa)
+        one_copy = cls in ("experts", "embed", "head") or (typ in R4_NUMA_TYPES and not r4_numa)
         ram += params * type_bits(typ)/8 / (n if one_copy else 1)
     return dict(model=model.key, ctx=ctx, threads=threads, components=components, ram_bytes_node=ram,
                 barriers=count, sync_ms=sync_ms, imbalance_ms=imbalance_ms,
@@ -4384,7 +4389,7 @@ def m1_tg(model: Model, preset: str, ctx: int, target: dict, *, threads: int = 3
 
 
 def m1_pp(model: Model, preset: str, target: dict, ubatch: int, *, packed_numa=True,
-          r4_numa=True, kv_local=True, fa="new", overrides=None,
+          r4_numa=True, kv_local=True, head_local=True, fa="new", overrides=None,
           ctx=131072, threads=32) -> dict:
     """Use #39's component model, with actual M1 kernel rates and Q8 KV."""
     p = build_profile(model, preset, {}, "q8_0", None)
@@ -4398,8 +4403,8 @@ def m1_pp(model: Model, preset: str, target: dict, ubatch: int, *, packed_numa=T
     link = target["remote"]["bw_all_cores_serving_one_node_gbps"] * 1e9
     for c in result["components"]:
         remote = 0.75 if model.key == "glm53" and not r4_numa and c["key"] in ("w_q4_k", "experts") else 0
-        if c["key"] == "head":
-            remote = .75
+        if c["key"] == "head" and not numa_head_is_local(model, p, head_local):
+            remote = (n - 1) / n
         if c["key"] in ("fa", "indexer") and not kv_local:
             remote = .75  # one logical K row/query; cache residency is unmeasured
         if c["key"] == "qpi":
@@ -4472,11 +4477,13 @@ def m1_selftest(target: dict) -> list[tuple[str, bool]]:
             ("M1: R4 Q4_K opt-in cannot worsen PP model", m1_pp(gl,"q4k",target,512,r4_numa=True)["prompt_s"] <= m1_pp(gl,"q4k",target,512,r4_numa=False)["prompt_s"]),
             ("M1: #47 saves precisely 640 barriers", m1_tg(ds,"d26",131072,target,mhc_fused=False)["barriers"]-a["barriers"] == 640),
             ("M1: sparse decode saves head scans at 32T", b["ms"] < m1_tg(gl,"q4k",131072,target,sparse_fa=False)["ms"]),
-            ("M1: head locality reduces QPI without changing logical bytes",
-             m1_tg(gl,"q4k",131072,target,head_local=True)["ideal_ms"] == b["ideal_ms"] and
-             m1_tg(gl,"q4k",131072,target,head_local=True)["ms"] < b["ms"]),
-            ("M1: #62 keeps output heads interleaved even with #54",
-             all(op(budget, "head")["remote_bytes_node"] > 0 for budget in (a, b, ds_pp, gl_pp))),
+            ("M1: row splitting improves both TG presets by at least 1% at unchanged RAM and logical bytes",
+             all(old["ms"] >= 1.01 * new["ms"] and old["ideal_ms"] == new["ideal_ms"] and
+                 old["ram_bytes_node"] == new["ram_bytes_node"] and op(old, "head")["remote_bytes_node"] > 0
+                 for old, new in ((m1_tg(ds, "d26", 131072, target, head_local=False), a),
+                                  (m1_tg(gl, "q4k", 131072, target, head_local=False), b)))),
+            ("M1: standalone Q8_0 and Q6_K heads read locally in TG and PP",
+             all(op(budget, "head")["remote_bytes_node"] == 0 for budget in (a, b, ds_pp, gl_pp))),
             ("M1: #69/#58 and #74 full-loop rates",
              all(math.isclose(pf["weights"][t]["mac_per_cycle"], macs/cycles)
                  for t, macs, cycles in (("q8_0", 512, 75.75), ("q4_k", 8192, 717), ("q6_k", 4096, 824.25))) and
@@ -4507,7 +4514,7 @@ def m1_levers(model: Model, preset: str, target: dict) -> dict:
         return 100 * (old / new - 1)
 
     tg_alts = {
-        "output_head_local": tg(head_local=True),
+        "output_head_interleaved": tg(head_local=False),
         "fa_shared_sparse_setup": tg(share_sparse_setup=True),
         "indexer_fp32_ceiling": tg(index_rate=8),
         "063_router": tg(barrier_savings=8*model.n_layers),
@@ -4531,7 +4538,7 @@ def m1_levers(model: Model, preset: str, target: dict) -> dict:
         "pp_gain_pct": {k: gain(v["ms_per_token"], prompt["ms_per_token"]) for k,v in pp_alts.items()},
         "fa_cache_reuse_gain_pct": gain(base["ms"], base["uncached_fa_ms"]),
         "straggler_gain_pct": gain(tg(imbalance_us=.5)["ms"], base["ms"]),
-        "head_replica_extra_bytes_node": tg_alts["output_head_local"]["ram_bytes_node"] - base["ram_bytes_node"],
+        "head_row_split_extra_bytes_node": base["ram_bytes_node"] - tg_alts["output_head_interleaved"]["ram_bytes_node"],
     }
 
 

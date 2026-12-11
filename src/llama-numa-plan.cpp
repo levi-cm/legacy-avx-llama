@@ -144,7 +144,10 @@ llama_numa_placement llama_numa_load_preference(const char * name_c, const int64
         // not fit next to that node's model share (DSV4.1: 202.8 GB table), replicas are 4 x 202.8 GB.
         return LLAMA_NUMA_PLACE_SHARD_ROWS;
     }
-    if (name == "token_embd.weight" || name == "output.weight") {
+    if (name == "output.weight") {
+        return LLAMA_NUMA_PLACE_SHARD_ROWS;
+    }
+    if (name == "token_embd.weight") {
         return LLAMA_NUMA_PLACE_INTERLEAVE;
     }
     return LLAMA_NUMA_PLACE_REPLICATE;
@@ -156,6 +159,9 @@ llama_numa_load_class llama_numa_load_class_of(const char * name_c, const int64_
         case LLAMA_NUMA_ROLE_ENGRAM_TABLE: return LLAMA_NUMA_LOAD_ENGRAM;
         default: break;
     }
+    if (name_c && std::strcmp(name_c, "output.weight") == 0) {
+        return LLAMA_NUMA_LOAD_HEAD;
+    }
     return llama_numa_load_preference(name_c, ne) == LLAMA_NUMA_PLACE_INTERLEAVE ? LLAMA_NUMA_LOAD_LOOKUP :
                                                                                   LLAMA_NUMA_LOAD_DENSE;
 }
@@ -165,7 +171,8 @@ const char * llama_numa_load_class_name(llama_numa_load_class cls) {
         case LLAMA_NUMA_LOAD_DENSE:   return "dense";
         case LLAMA_NUMA_LOAD_EXPERTS: return "experts";
         case LLAMA_NUMA_LOAD_ENGRAM:  return "engram-rows";
-        case LLAMA_NUMA_LOAD_LOOKUP:  return "lookup/head";
+        case LLAMA_NUMA_LOAD_LOOKUP:  return "lookup";
+        case LLAMA_NUMA_LOAD_HEAD:    return "head";
         default:                      return "?";
     }
 }

@@ -1858,7 +1858,8 @@ void ggml_compute_forward_mul_mat(
     }
 
     // If tiled is supported, it will execute the full op here and we return
-    if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
+    const bool numa_rows = src0->view_src == NULL && ggml_cpu_numa_is_rows(src0);
+    if (!numa_rows && ggml_compute_forward_mul_mat_tiled(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
         return;
     }
@@ -1902,7 +1903,7 @@ void ggml_compute_forward_mul_mat(
     const bool src1_cont = ggml_is_contiguous(src1);
 
     // small batches (speculative verification) stay on the batch-invariant vec_dot path, see GGML_CPU_BATCH_INVARIANT_N
-    if (!params->use_ref && src1_cont && ne11 > GGML_CPU_BATCH_INVARIANT_N) {
+    if (!numa_rows && !params->use_ref && src1_cont && ne11 > GGML_CPU_BATCH_INVARIANT_N) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -2033,7 +2034,7 @@ UseGgmlGemm1:;
     }
 
 #if GGML_USE_LLAMAFILE
-    if (!params->use_ref && src1->type != vec_dot_type && ne11 > GGML_CPU_BATCH_INVARIANT_N) {
+    if (!numa_rows && !params->use_ref && src1->type != vec_dot_type && ne11 > GGML_CPU_BATCH_INVARIANT_N) {
         const void* wdata = wdata_packed;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -2056,6 +2057,18 @@ UseGgmlGemm1:;
     }
 UseGgmlGemm2:;
 #endif
+
+    if (numa_rows) {
+        struct ggml_cpu_mmid_work work;
+        ggml_cpu_numa_rows_matmul_work(params, src0, 1, &work);
+        ggml_cpu_numa_rows_trace_matmul(params, dst);
+        for (int s = 0; s < work.n_seg; ++s) {
+            ggml_compute_forward_mul_mat_one_chunk(params, dst, wdata_packed, src0->type, 1,
+                    work.u0[s], work.u1[s], 0, ne1 * ne2 * ne3);
+        }
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
 
     // This is the size of the first dimension of the result, so we can iterate that way. (see the ASSERT above, these are the same numbers)
     const int64_t nr0 = ne0;
