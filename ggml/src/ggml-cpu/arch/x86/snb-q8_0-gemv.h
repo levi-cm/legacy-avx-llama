@@ -18,11 +18,13 @@
 //   group bytes [ b * 128 ................. b * 128 + 127 ]  quants of block b
 //                chunk j of block b (16 B, j = 0..7):
 //                    [r0 k=4j+0..3][r1 k=4j+0..3][r2 k=4j+0..3][r3 k=4j+0..3]
-//   group bytes [ nb*128 + b*16 .......... nb*128 + b*16 + 15 ]  scales of block b:
-//                    4 x fp32, one per row  (was 4 x fp16 in the GGUF -> widened, exact)
+//   group bytes [ nb*128 + b*8 ........... nb*128 + b*8 + 7  ]  scales of block b:
+//                    4 x fp16, one per row (the GGUF block_q8_0.d values, unchanged)
 //
-//   group size = nb * 144 B, nb = k/32. Groups are 16-byte aligned, the tensor is 32-byte
-//   aligned, so every quants chunk and every scale vector is 16-byte aligned.
+//   group size = nb * 136 B = 34 B per 32 weights -> **byte-neutral** with block_q8_0 (protocol
+//   item 6a: TG on the target is memory-bound, a layout may not add bytes per weight for
+//   compute's sake). The fp16 scales are converted to fp32 in registers, once per 4-row block,
+//   with ggml_snb_f16_to_f32_x4 -- no fp16 table lookup, no bytes.
 //   Rows beyond `nrows` in the last group are zero-filled (they compute zeros and are dropped).
 //
 // The 4-byte interleave is what makes the kernel hadd-free: one pmaddwd result holds the partial
@@ -39,6 +41,7 @@
 // ---------------------------------------------------------------------------------------------
 // Inner loop per (block, 4 rows, 1 column): 8 x 16 B of weights, 8 x 16 B of activation quants
 //
+//   fp16 d[4] -> fp32 (p1/p5) ggml_snb_f16_to_f32_x4, 4 row scales, ~16 instructions
 //   pabsb  w          (p15)   |w|, unsigned operand of pmaddubsw
 //   psignb y, w       (p15)   sign(w)*y, signed operand
 //   pmaddubsw         (p0)    8 int16 pair sums = sums of 2 products each
@@ -48,9 +51,11 @@
 //   vmulps d[4rows]*dy (p0)   fp32 scale of the block, one multiply for all four rows
 //   vaddps            (p1)    fp32 accumulator, one lane per row
 //
-// so 16 p0 uops + 24 p15 uops + ~18 loads per 128 weights (32 weights x 4 rows), i.e.
-// 0.125 p0/weight for the dot product itself. The old one-row path needs 2 fp16 table lookups
-// per block (256 KB LUT = one SNB core's L2) -- that is what this layout removes.
+// so 16 p0 uops (madd) + 2 p0 (vmulps) + ~19 loads + ~23 p15 + ~16 converter uops per 128 weights
+// (32 weights x 4 rows) = 4.75 p0 per 32 weights, i.e. 6.7 weights/p0-cycle -- 5x the ~1.3
+// weights/cycle/core that 30 GB/s/socket over 8 cores needs at 8.5 bpw (protocol 6a asks for
+// >= 1.5x). The old one-row path needs 2 fp16 *table* lookups per block (256 KB LUT = one SNB
+// core's L2); this layout replaces them with 1 register conversion per 4-row block.
 //
 // Only SNB-legal instructions: SSE2/SSSE3/SSE4.1 integer in 128-bit lanes, AVX1 256-bit float,
 // no AVX2, no FMA, no F16C, no 256-bit integer ops.
@@ -68,8 +73,8 @@
 #define SNB_Q8_0_QK      32    // values per Q8_0 block
 #define SNB_Q8_0_ROWS     4    // rows per repacked group
 #define SNB_Q8_0_QRUN    128   // bytes of quants per (block, group): 4 rows * 32 int8
-#define SNB_Q8_0_SCALES   16   // bytes of scales per (block, group): 4 * fp32
-#define SNB_Q8_0_BLOCK  144    // SNB_Q8_0_QRUN + SNB_Q8_0_SCALES
+#define SNB_Q8_0_SCALES    8   // bytes of scales per (block, group): 4 * fp16 (byte-neutral)
+#define SNB_Q8_0_BLOCK   136   // SNB_Q8_0_QRUN + SNB_Q8_0_SCALES  (= 34 B per 32 weights)
 
 // block_q8_0 (ggml-common.h) as this file needs it: ggml_half d + 32 int8. Checked against
 // ggml-common.h in the test (sizeof + offsets).
@@ -120,8 +125,8 @@ static inline void snb_q8_0_repack(int64_t k, int64_t nrows, const void * src, v
         uint8_t * gs = gq + (size_t) nb * SNB_Q8_0_QRUN;
 
         for (int64_t b = 0; b < nb; ++b) {
-            // 4 scales at once: assemble the 4 fp16 deltas of the group into 8 bytes and let the
-            // SNB converter produce the four fp32 values (lanes r0..r3).
+            // the four fp16 deltas of the group go into the layout unchanged (byte-neutral); the
+            // kernel converts them to fp32 in registers once per 4-row block
             uint16_t h4[4] = { 0, 0, 0, 0 };
             for (int r = 0; r < SNB_Q8_0_ROWS; ++r) {
                 const int64_t row = SNB_Q8_0_ROWS * g + r;
@@ -132,7 +137,7 @@ static inline void snb_q8_0_repack(int64_t k, int64_t nrows, const void * src, v
                     (const struct snb_q8_0_block *) (sbase + (size_t) row * srow);
                 h4[r] = s[b].d;
             }
-            _mm_storeu_ps((float *) (gs + 16 * b), ggml_snb_f16_to_f32_x4(h4));
+            memcpy(gs + 8 * b, h4, sizeof(h4));
 
             for (int r = 0; r < SNB_Q8_0_ROWS; ++r) {
                 const int64_t row = SNB_Q8_0_ROWS * g + r;
@@ -169,7 +174,10 @@ static inline void snb_q8_0_pack_act(int64_t k, const float * x, void * dst, voi
     from_float(x, tmp, k);
 
     for (int64_t b = 0; b < nb; ++b) {
-        _mm_storeu_ps(ds + b, ggml_snb_f16_to_f32_x4(&tmp[b].d));
+        // one fp32 scale per block per column (activation side: scratch, no weight bytes)
+        float d4[4];
+        _mm_storeu_ps(d4, ggml_snb_f16_to_f32_x4(&tmp[b].d));
+        ds[b] = d4[0];
         for (int j = 0; j < 8; ++j) {
             int32_t v;
             memcpy(&v, tmp[b].qs + 4 * j, 4);
@@ -193,7 +201,7 @@ static inline void snb_q8_0_gemv_impl(int64_t k, int64_t nrows,
 
     for (int64_t g = g0; g < g1; g += SNB_Q8_0_ROWS) {
         const uint8_t * gq = w + (size_t) (g / SNB_Q8_0_ROWS) * gbytes;
-        const float   * gs = (const float *) (gq + (size_t) nb * SNB_Q8_0_QRUN);
+        const uint8_t * gs = gq + (size_t) nb * SNB_Q8_0_QRUN;   // 4 x fp16 per block
 
         __m128 acc[NCOLS];
         for (int c = 0; c < NCOLS; ++c) {
@@ -202,7 +210,8 @@ static inline void snb_q8_0_gemv_impl(int64_t k, int64_t nrows,
 
         for (int64_t b = 0; b < nb; ++b) {
             const uint8_t * xq = gq + (size_t) b * SNB_Q8_0_QRUN;
-            const __m128    dg = _mm_loadu_ps(gs + 4 * b);
+            // 4 fp16 block scales (rows 0..3) -> 4 fp32, in registers (no table, no bytes)
+            const __m128    dg = ggml_snb_f16_to_f32_x4(gs + 8 * b);
 
             _mm_prefetch((const char *) (xq + 2048), _MM_HINT_T0);
 
@@ -274,7 +283,7 @@ static inline void snb_q8_0_gemm_q8(int64_t k, int64_t nrows, int64_t ncols,
 
     for (int64_t g = g0; g < g1; g += SNB_Q8_0_ROWS) {
         const uint8_t * gq = w + (size_t) (g / SNB_Q8_0_ROWS) * gbytes;
-        const float   * gs = (const float *) (gq + (size_t) nb * SNB_Q8_0_QRUN);
+        const uint8_t * gs = gq + (size_t) nb * SNB_Q8_0_QRUN;   // 4 x fp16 per block
         const int64_t   nr = (nrows - g < SNB_Q8_0_ROWS) ? (nrows - g) : SNB_Q8_0_ROWS;
 
         for (int64_t c = 0; c < ncols; ++c) {
@@ -295,7 +304,7 @@ static inline void snb_q8_0_gemm_q8(int64_t k, int64_t nrows, int64_t ncols,
                     isum = _mm_add_epi32(isum, _mm_madd_epi16(
                                 _mm_maddubs_epi16(_mm_abs_epi8(xv), _mm_sign_epi8(yv, xv)), ones));
                 }
-                const __m128 d = _mm_mul_ps(_mm_loadu_ps(gs + 4 * b), _mm_broadcast_ss(ad + b));
+                const __m128 d = _mm_mul_ps(ggml_snb_f16_to_f32_x4(gs + 8 * b), _mm_broadcast_ss(ad + b));
                 acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(isum), d));
             }
 
@@ -322,11 +331,13 @@ static inline void snb_q8_0_gemm_q8(int64_t k, int64_t nrows, int64_t ncols,
 static inline void snb_q8_0_dequant_row(int64_t k, const uint8_t * w, int64_t row, float * out) {
     const int64_t nb   = snb_q8_0_nblocks(k);
     const uint8_t * gq = w + (size_t) (row / SNB_Q8_0_ROWS) * snb_q8_0_group_bytes(k);
-    const float   * gs = (const float *) (gq + (size_t) nb * SNB_Q8_0_QRUN);
+    const uint8_t * gs = gq + (size_t) nb * SNB_Q8_0_QRUN;
     const int       lane = (int) (row % SNB_Q8_0_ROWS);
 
     for (int64_t b = 0; b < nb; ++b) {
-        const __m128 d = _mm_broadcast_ss(gs + 4 * b + lane);
+        float d4[SNB_Q8_0_ROWS];
+        _mm_storeu_ps(d4, ggml_snb_f16_to_f32_x4(gs + 8 * b));
+        const __m128 d = _mm_set1_ps(d4[lane]);
         for (int j = 0; j < 8; ++j) {
             int32_t v;
             memcpy(&v, gq + (size_t) b * SNB_Q8_0_QRUN + 16 * j + 4 * lane, 4);

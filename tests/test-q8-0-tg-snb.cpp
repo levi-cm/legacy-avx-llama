@@ -177,18 +177,17 @@ static void run_case(int64_t k, int64_t nrows, int ncols) {
             const uint8_t * gs = gq + (size_t) nb * 128;
             for (int64_t b = 0; b < nb; ++b) {
                 for (int r = 0; r < 4; ++r) {
-                    const int64_t row    = 4 * g + r;
-                    const bool    valid  = row < nrows;
-                    float         want_d = 0.0f;
+                    const int64_t row   = 4 * g + r;
+                    const bool    valid = row < nrows;
+                    // byte-neutral layout: the 4 fp16 deltas are stored unchanged
+                    uint16_t want_h = 0;
                     if (valid) {
-                        uint16_t h = 0;
-                        memcpy(&h, &wplain[(size_t) row * row_bytes + (size_t) b * 34], 2);
-                        want_d = ggml_fp16_to_fp32(h);
+                        memcpy(&want_h, &wplain[(size_t) row * row_bytes + (size_t) b * 34], 2);
                     }
-                    float got_d = 0.0f;
-                    memcpy(&got_d, gs + 16 * b + 4 * r, 4);
-                    if (got_d != want_d) {
-                        fail("layout/scale", got_d, want_d);
+                    uint16_t got_h = 0;
+                    memcpy(&got_h, gs + 8 * b + 2 * r, 2);
+                    if (got_h != want_h) {
+                        fail("layout/scale", ggml_fp16_to_fp32(got_h), ggml_fp16_to_fp32(want_h));
                     }
                     for (int j = 0; j < 8; ++j) {
                         for (int i = 0; i < 4; ++i) {
