@@ -5750,10 +5750,13 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
                 return true;
             case GGML_OP_MUL_MAT_ID:
                 {
-                    const int64_t n_as = op->src[0]->ne[2];
-                    const int64_t ne12 = src1->ne[2];
+                    const int64_t n_as  = op->src[0]->ne[2];
+                    const int64_t ne12  = src1->ne[2];
+                    const int64_t n_ids = op->src[2]->ne[0];
+                    // duplicate expert ids in one token row are allowed (ggml_compute_forward_mul_mat_id sizes its
+                    // row map the same way), so the map is n_as x n_ids x ne12 rows
                     size = 64 + GGML_PAD(ystride * (size_t) (src1->ne[1] * ne12), 64) + sizeof(int64_t) * n_as +
-                           sizeof(q4_r4_snb_row) * n_as * ne12;
+                           sizeof(q4_r4_snb_row) * (size_t) n_as * n_ids * ne12;
                     return true;
                 }
             default:
@@ -5830,10 +5833,11 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
         const size_t  ystride = P::act_stride(ne00);
         const int64_t ncols   = ne11 * ne12;
 
-        char *          ybuf   = q4_r4_snb_align64(params->wdata);
-        int64_t *       counts = (int64_t *) (ybuf + GGML_PAD(ystride * ncols, 64));  // [n_as]
-        q4_r4_snb_row * rows   = (q4_r4_snb_row *) (counts + n_as);                  // [n_as][ne12]
-        GGML_ASSERT((char *) (rows + n_as * ne12) <= (char *) params->wdata + params->wsize);
+        char *          ybuf     = q4_r4_snb_align64(params->wdata);
+        int64_t *       counts   = (int64_t *) (ybuf + GGML_PAD(ystride * ncols, 64));  // [n_as]
+        const int64_t   ne12_ids = ne12 * n_ids;                                       // rows per expert, duplicates included
+        q4_r4_snb_row * rows     = (q4_r4_snb_row *) (counts + n_as);                   // [n_as][n_ids * ne12]
+        GGML_ASSERT((char *) (rows + n_as * ne12_ids) <= (char *) params->wdata + params->wsize);
 
         q4_r4_snb_quantize_src1<P>(params, src1, ybuf, ystride, ncols);
 
@@ -5850,7 +5854,7 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
                         memset((char *) dst->data + id * nb1 + iid1 * nb2, 0, ne0 * sizeof(float));
                         continue;
                     }
-                    rows[i02 * ne12 + counts[i02]] = { id, (int32_t) iid1 };
+                    rows[i02 * ne12_ids + counts[i02]] = { id, (int32_t) iid1 };
                     counts[i02] += 1;
                 }
             }
@@ -5868,7 +5872,7 @@ template <typename P> class tensor_traits_q4_r4_snb : public tensor_traits_base 
             if (cne1 == 0) {
                 continue;
             }
-            const q4_r4_snb_row * rm = rows + a * ne12;
+            const q4_r4_snb_row * rm = rows + a * ne12_ids;
             q4_r4_snb_run(gemv, (int) ne00, (const char *) src0->data + a * nb02, 4 * nb01, g0, g1, cne1,
                 [&](int64_t c) { return (const void *) (ybuf + ((rm[c].i1 % ne11) + rm[c].i2 * ne11) * ystride); },
                 [&](int64_t c) { return (float *) ((char *) dst->data + rm[c].i1 * nb1 + rm[c].i2 * nb2); });

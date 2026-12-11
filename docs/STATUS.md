@@ -183,7 +183,7 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 032 expert-row-shard (Opus) | – | – | starting |
 | 033 autotune-apply | – | – | starting |
 | 034 q6_K-tg-kernel | – | – | starting |
-| 035 iq4-q4_0-tg-kernels | – | – | starting |
+| 035 iq4-q4_0-tg-kernels | pi | PR | **review** |
 | 036 multi-stream-serving | – | – | starting |
 | 037 glm-dsa-long-context | – | – | starting |
 

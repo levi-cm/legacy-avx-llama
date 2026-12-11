@@ -6949,14 +6949,21 @@ static void gemv_q4_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x, 
     }
 }
 
-// IQ4_XS: 6-bit sub-block scales of sub-block i, 4 rows -> [s0,s0,s1,s1,s2,s2,s3,s3] as int16 (pgmaddwd operand)
+// IQ4_XS: 6-bit sub-block scales of sub-block i, 4 rows -> [s0,s0,s1,s1,s2,s2,s3,s3] as int16 (pmaddwd operand).
+// Pure vector: broadcast the 24-bit word once, then 3 uniform right shifts + masks (no per-lane shift, no stack).
 static inline __m128i iq4_xs_r4_snb_ls(const uint8_t * GGML_RESTRICT ls) {
-    const uint32_t w = (uint32_t) ls[0] | ((uint32_t) ls[1] << 8) | ((uint32_t) ls[2] << 16);
-    const short s0 = (short) ((int) ((w >>  0) & 63) - 32);
-    const short s1 = (short) ((int) ((w >>  6) & 63) - 32);
-    const short s2 = (short) ((int) ((w >> 12) & 63) - 32);
-    const short s3 = (short) ((int) ((w >> 18) & 63) - 32);
-    return _mm_setr_epi16(s0, s0, s1, s1, s2, s2, s3, s3);
+    const __m128i c63 = _mm_set1_epi32(63);
+    const __m128i c32 = _mm_set1_epi32(32);
+    uint32_t      w;
+    memcpy(&w, ls, 3);
+    const __m128i x  = _mm_cvtsi32_si128((int) w);
+    const __m128i l0 = _mm_and_si128(x, c63);
+    const __m128i l1 = _mm_and_si128(_mm_srli_epi32(x, 6), c63);
+    const __m128i l2 = _mm_and_si128(_mm_srli_epi32(x, 12), c63);
+    const __m128i l3 = _mm_and_si128(_mm_srli_epi32(x, 18), c63);
+    const __m128i v  = _mm_sub_epi32(_mm_unpacklo_epi64(_mm_unpacklo_epi32(l0, l1), _mm_unpacklo_epi32(l2, l3)), c32);
+    // pmaddwd operand: duplicate the low 16 bits of each dword -> [s0,s0,s1,s1,s2,s2,s3,s3]
+    return _mm_shufflehi_epi16(_mm_shufflelo_epi16(v, 0xA0), 0xA0);
 }
 
 template <int NC>

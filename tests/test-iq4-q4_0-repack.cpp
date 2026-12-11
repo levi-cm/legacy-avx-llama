@@ -165,12 +165,12 @@ struct test_ctx {
 // is_id = false: MUL_MAT  w[k, n], x[k, m, b2]
 // is_id = true : MUL_MAT_ID w[k, n, n_exp], x[k, n11, n_tok], ids[n_used, n_tok]; n11 = 1 (broadcast) or n_used
 static bool run_case(test_ctx & tc, ggml_type type, bool is_id, int64_t k, int64_t n, int64_t m, int64_t b2, int64_t n_exp,
-                     int n_used, int64_t n11) {
+                     int n_used, int64_t n11, bool dup_ids = false) {
     char name[256];
     if (is_id) {
-        snprintf(name, sizeof(name), "MUL_MAT_ID %-7s k=%-5lld n=%-4lld n_exp=%lld n_used=%d n11=%lld n_tok=%lld",
+        snprintf(name, sizeof(name), "MUL_MAT_ID %-7s k=%-5lld n=%-4lld n_exp=%lld n_used=%d n11=%lld n_tok=%lld%s",
                  ggml_type_name(type), (long long) k, (long long) n, (long long) n_exp, n_used, (long long) n11,
-                 (long long) m);
+                 (long long) m, dup_ids ? " dup" : "");
     } else {
         snprintf(name, sizeof(name), "MUL_MAT    %-7s k=%-5lld n=%-4lld m=%-2lld b2=%lld", ggml_type_name(type),
                  (long long) k, (long long) n, (long long) m, (long long) b2);
@@ -226,7 +226,8 @@ static bool run_case(test_ctx & tc, ggml_type type, bool is_id, int64_t k, int64
                 }
                 std::shuffle(perm.begin(), perm.end(), rng);
                 for (int j = 0; j < n_used; ++j) {
-                    iv[t * n_used + j] = perm[j];
+                    // duplicate ids exercise the row map: the same expert may be selected twice for one token
+                    iv[t * n_used + j] = (dup_ids && j > 0) ? iv[t * n_used + 0] : perm[j];
                 }
             }
             ggml_backend_tensor_set(ids, iv.data(), 0, iv.size() * sizeof(int32_t));
@@ -344,6 +345,10 @@ int main(int argc, char ** argv) {
         }
         tally(run_case(tc, type, true, 512, 128, 33, 1, 16, 4, 1));
 
+        // duplicate expert ids in one token row (the row map must hold n_as x n_ids x n_tok rows)
+        tally(run_case(tc, type, true, 256, 64, 9, 1, 8, 4, 1, true));
+        tally(run_case(tc, type, true, 128, 36, 3, 1, 8, 8, 8, true));
+
         tally(check_unsupported(tc, type, 256, 6));
         tally(check_unsupported(tc, type, 64, 2));
     }
@@ -371,6 +376,9 @@ int main(int argc, char ** argv) {
             tally(run_case(tc, type, true, 256, 20, t, 1, 6, 3, 3));
         }
         tally(run_case(tc, type, true, 1024, 128, 33, 1, 16, 4, 1));
+
+        tally(run_case(tc, type, true, 512, 64, 9, 1, 8, 4, 1, true));
+        tally(run_case(tc, type, true, 256, 36, 3, 1, 8, 8, 8, true));
 
         tally(check_unsupported(tc, type, 256, 6));
         tally(check_unsupported(tc, type, 512, 2));
