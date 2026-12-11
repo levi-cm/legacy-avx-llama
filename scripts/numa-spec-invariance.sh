@@ -40,12 +40,14 @@ run() {
     local mode=$1; shift
     if [ "$windows" = 1 ]; then
         local args=()
-        local seconds=60
-        # Two SDE invocations, at most 30 s of oracle execution each.
-        # Run-slot queue time and native fixture generation are not SDE time.
+        local seconds=${NUMA_SPEC_NATIVE_TIMEOUT:-120}
+        # Two SDE invocations. Run-slot queue time and native fixture generation are not SDE time.
+        # The per-process limit was 30 s: on a loaded PCAlina the 4-node SDE run exceeded it and the gate
+        # failed with exit 1 although every comparison it finished was identical (#78's first gate, the
+        # post-merge main gate at de357cf). A real mismatch fails on the comparison, not on time.
         if [ "$mode" = --sde ]; then
             args+=(--sde)
-            seconds=30
+            seconds=${NUMA_SPEC_SDE_TIMEOUT:-300}
         fi
         bash scripts/oracle-run.sh "${args[@]}" --timeout "$seconds" -- "$@"
     elif [ "$mode" = --qemu ]; then
