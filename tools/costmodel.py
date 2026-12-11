@@ -474,7 +474,7 @@ def ds_v41_from_config(cfg: dict, source: str, key: str = "dsv41") -> Model:
                  engram_table_row_elems=float(engram_hd), notes=notes,
                  topk=topk, n_experts=n_routed, moe_inter=moe_i,
                  attn_macs_per_position=float(heads * (kv_lat + kv_lat)),
-                 extra={"spec": {
+                 extra={"cfg": tc, "spec": {
                      # DSpark drafter (task 031): num_nextn stages = full DSV4 blocks with their own small MoE
                      "method": "dspark",
                      "stages": int(tc.get("num_nextn_predict_layers", 0) or 0),
@@ -559,7 +559,7 @@ def glm53_from_config(cfg: dict, source: str, key: str = "glm53") -> Model:
                  moe_layers, dense_layers, h, vocab, comps, kv, native, notes=notes,
                  topk=topk, n_experts=n_routed, moe_inter=moe_i,
                  attn_macs_per_position=float(heads * (kv_lora + rope + kv_lora)),
-                 extra={"spec": {
+                 extra={"cfg": cfg, "spec": {
                      # MTP (task 031): num_nextn_predict_layers full MoE decoder blocks + eh_proj, shared head
                      "method": "mtp",
                      "layers": int(cfg.get("num_nextn_predict_layers", 0) or 0),
@@ -3403,6 +3403,7 @@ def selftest(args) -> int:
     structural.append(("dsv41: all components non-negative at ctx 8K",
                        all(r["bytes"] >= 0 and r["macs"] >= 0 for r in noz.rows)))
 
+    structural.extend(prefill_selftest(target))
     fails += selftest_v2(target, structural)
 
     # --- speculative decoding (task 031) -------------------------------------------
@@ -3495,6 +3496,378 @@ MODEL_ALIASES = {
 }
 
 
+# --------------------------------------------------------------------------------------
+# prefill (task 039): long-prompt prompt processing, time per component per prompt token
+# --------------------------------------------------------------------------------------
+
+PREFILL_JSON = CM_DIR / "prefill.json"
+PREFILL_LENGTHS = (8192, 32768, 131072, 262144)
+
+
+def load_prefill() -> dict:
+    return json.loads(PREFILL_JSON.read_text(encoding="utf-8"))
+
+
+def _binom_pmf(n: int, p: float) -> list[float]:
+    """Binomial(n, p) pmf, computed in log space (n up to a few thousand)."""
+    out = []
+    lq = math.log1p(-p)
+    lp = math.log(p)
+    for k in range(n + 1):
+        lc = math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+        out.append(math.exp(lc + k * lp + (n - k) * lq))
+    return out
+
+
+def mxfp4_cycles_per_mac(ncols: int, tab: dict) -> float:
+    """cycles per MAC.column of the SNB MXFP4 R4 dispatch (task 030) for one expert with ncols tokens:
+    8-column GEMM passes, then 5..7 -> 4-column GEMM + GEMV tail, 1..4 -> GEMV."""
+    if ncols <= 0:
+        return 0.0
+    c = tab
+    tot = 0.0
+    n8, r = divmod(ncols, 8)
+    tot += n8 * 8 * c["gemm8"]
+    if r >= 5:
+        tot += 4 * c["gemm4"] + (r - 4) * c[str(r - 4)]
+    elif r > 0:
+        tot += r * c[str(r)]
+    return tot / ncols / 1024.0
+
+
+def expert_columns(ubatch: int, topk: int, n_experts: int) -> dict:
+    """Tokens per expert in one ubatch: Binomial(ubatch, topk/E) (a token picks topk distinct experts)."""
+    pmf = _binom_pmf(ubatch, topk / n_experts)
+    mean = ubatch * topk / n_experts
+    return {"pmf": pmf, "mean": mean, "p_used": 1.0 - pmf[0]}
+
+
+def _avg(f, n_tokens: int, samples: int = 2048) -> float:
+    """mean of f(p) over prompt positions p = 0..n_tokens-1 (midpoint sampling)."""
+    m = min(samples, n_tokens)
+    step = n_tokens / m
+    return sum(f(int((i + 0.5) * step)) for i in range(m)) / m
+
+
+def prefill_model(model: Model, profile: dict[str, str], n_prompt: int, target: dict, pf: dict,
+                  ubatch: int | None = None, fa: str = "new", overrides: dict | None = None) -> dict:
+    """Per-prompt-token time of prefilling an n_prompt-token prompt from an empty cache.
+
+    Every component is costed as max(compute, DRAM) on the whole box (compute-bound GEMMs, all
+    32 cores, perfect parallel split), plus barrier and QPI terms per ubatch. 'overrides' replaces
+    kernel rates for lever what-ifs (see prefill_levers)."""
+    ov = overrides or {}
+    U = int(ubatch or pf["ubatch"])
+    N = int(n_prompt)
+    mach = target["machine"]
+    cores = int(mach["nodes"]) * int(mach["cores_per_socket"])
+    hz = float(mach["clock_ghz_all_core"]) * 1e9
+    C = cores * hz
+    bw = float(target["memory"]["bw_total_gbps"]) * 1e9
+    W = pf["weights"]
+    A = pf["attention"]
+    cfg = model.extra.get("cfg")
+    if cfg is None or model.kv.kind not in ("csa2", "mla_dsa"):
+        raise SystemExit("--prefill models DSV4.1 (csa2) and GLM-5.3 (mla_dsa) only")
+
+    comps: list[dict] = []
+
+    def add(key, label, cycles, nbytes=0.0, note=""):
+        t_c = cycles / C
+        t_m = nbytes / bw
+        comps.append({"key": key, "label": label, "cycles": cycles, "bytes": nbytes,
+                      "ms": 1e3 * max(t_c, t_m), "bound": "memory" if t_m > t_c else "compute",
+                      "note": note})
+
+    def rate(name):
+        return float(ov.get(name, W[name]["mac_per_cycle"] if "mac_per_cycle" in W.get(name, {}) else 0.0))
+
+    nl = model.n_layers
+    heads = int(cfg.get("num_attention_heads", 64))
+    if model.kv.kind == "csa2":
+        swa = int(cfg.get("sliding_window", 128))
+        ratios = list(cfg.get("compress_ratios", []))[:nl]
+        kv_src = list(cfg.get("kv_source_layer_ids", []))
+        idx_src = list(cfg.get("index_source_layer_ids", []))
+        cand = cfg.get("candidate_source_layer_id")
+        topk_attn = int(cfg.get("index_topk", 512))
+        cand_blocks = int(cfg.get("candidate_topk_blocks", 2048))
+        cand_bs = int(cfg.get("candidate_block_size", 8))
+        dk = dv = int(cfg.get("head_dim", 512))
+        # CED (src/models/deepseek41.cpp: prune after the last KV source layer): layers past it run only
+        # for the last n_swa (+ rollback) tokens of the prompt
+        l_enc = max(kv_src) + 1 if kv_src else nl
+        keep = swa + int(pf.get("keep_window_extra", 0))
+        dec_frac = min(1.0, keep / N)
+        run_frac = (l_enc + (nl - l_enc) * dec_frac) / nl
+        enc_layers = list(range(l_enc))
+    else:
+        swa = 0
+        ratios = [1] * nl
+        idx_types = list(cfg.get("indexer_types", []))[:nl]
+        idx_src = [i for i, t in enumerate(idx_types) if t == "full"] or list(range(nl))
+        cand = None
+        topk_attn = int(cfg["index_topk"])
+        dk = int(cfg["kv_lora_rank"]) + int(cfg["qk_rope_head_dim"])
+        dv = int(cfg["kv_lora_rank"])
+        l_enc = nl
+        dec_frac = 1.0
+        run_frac = 1.0
+        enc_layers = list(range(nl))
+    idx_heads = int(cfg.get("index_n_heads", 32))
+    idx_hd = int(cfg.get("index_head_dim", 128))
+
+    # ---- weight GEMMs ------------------------------------------------------------------
+    def layer_frac(comp: Comp) -> float:
+        if comp.key in ("head",):
+            return 1.0 / N                      # one output row per prompt (server / CLI)
+        if model.kv.kind == "csa2":
+            if comp.key in ("engram_wkv", "compressor"):
+                return 1.0                      # engram layers 1,14 and KV sources 2..20 are encoder layers
+            if comp.key == "indexer_w":
+                n_in = sum(1 for i in idx_src if i < l_enc)
+                return (n_in + (len(idx_src) - n_in) * dec_frac) / max(1, len(idx_src))
+            return run_frac
+        return 1.0
+
+    by_type: dict[str, list[float]] = {}
+    for comp in model.comps:
+        if comp.params <= 0 or comp.key in ("indexer_scan", "embed", "engram_rows", "experts"):
+            continue
+        t = profile.get(comp.cls, "bf16")
+        macs = comp.params * layer_frac(comp)
+        by_type.setdefault(t, [0.0, 0.0])
+        by_type[t][0] += macs
+        by_type[t][1] += macs * type_bits(t) / 8 / U      # dense weights: read once per ubatch
+    for t, (macs, nbytes) in sorted(by_type.items(), key=lambda kv: -kv[1][0]):
+        key = t if t in W else ("f32" if t in ("bf16", "f32", "f16", "fp8_blk32", "fp8_blk128") else "q8_0")
+        r = rate(key)
+        extra = ""
+        if key in ("q4_k", "q6_k"):
+            # unpack per call, amortized over the ubatch columns of a dense matmul
+            cyc = macs / r + macs * float(ov.get(key + "_unpack", W[key]["unpack_cycles_per_weight"])) / U
+        else:
+            cyc = macs / r
+        add("w_" + t, f"weights {t} (dense: attention, shared, ...)", cyc, nbytes,
+            f"{macs / 1e9:.2f} GMAC/token at {r:g} MAC/cycle{extra}")
+
+    # ---- routed experts ----------------------------------------------------------------
+    ex = model.comp("experts")
+    if ex is not None and model.topk:
+        et = profile.get("experts")
+        cols = expert_columns(U, model.topk, model.n_experts)
+        exp_params = ex.params / model.topk / max(1, model.n_moe_layers)   # one expert, one layer
+        moe_layers_run = model.n_moe_layers * run_frac
+        macs = ex.params * run_frac
+        if et == "mxfp4" and "mxfp4_gemm8" not in ov:
+            tab = dict(W["mxfp4"]["cycles_per_1024_mac_col"])
+            num = sum(p * n * mxfp4_cycles_per_mac(n, tab) for n, p in enumerate(cols["pmf"]) if n)
+            cpm = num / cols["mean"]
+            note = f"{cols['mean']:.1f} tokens/expert, {1 / cpm:.2f} MAC/cycle effective (GEMV tails incl.)"
+        else:
+            key = "mxfp4" if et == "mxfp4" else (et if et in W else "q8_0")
+            if key == "mxfp4":
+                r = float(ov["mxfp4_gemm8"])
+            else:
+                r = rate(key)
+            unpack = float(ov.get(key + "_unpack", W.get(key, {}).get("unpack_cycles_per_weight", 0.0)))                 if key in ("q4_k", "q6_k") else 0.0
+            # unpack is per expert call: amortized over that expert's columns
+            cpm = 1.0 / r + unpack * cols["p_used"] / cols["mean"]
+            note = f"{cols['mean']:.1f} tokens/expert, {1 / cpm:.2f} MAC/cycle effective"
+        nbytes = (model.n_experts * cols["p_used"] * exp_params * type_bits(et) / 8 * moe_layers_run) / U
+        add("experts", f"routed experts {et} (top-{model.topk} of {model.n_experts})",
+            macs * cpm, nbytes, note + f"; every used expert read once per ubatch")
+
+    # ---- attention core (flash attention over the visible keys) ------------------------
+    def fa_cost(visible: float, n_kv: float) -> float:
+        """cycles for one query row and one layer, all heads"""
+        if fa == "old":
+            o = A["old"]
+            per_vis = (dk / 64) * o["kq_cycles_per_64_mac"] + (dv / 32) * (o["v_dequant_cycles_per_32"] + o["v_mad_cycles_per_32"]) \
+                + o["exp_cycles_per_key"] + o["loop_cycles_per_key"]
+            return heads * (visible * per_vis + n_kv * o["mask_cycles_per_key"] + dk * o["q_quant_cycles_per_value"])
+        o = A["new"]
+        units = math.ceil(heads / o["heads_per_unit"])
+        per_hv = dk / float(ov.get("fa_kq", o["kq_mac_per_cycle"])) + dv / float(ov.get("fa_pv", o["pv_mac_per_cycle"])) \
+            + o["softmax_cycles_per_head_key"]
+        deq = dk * o["dequant_cycles_per_value"]        # V is a view of K (both models)
+        return heads * visible * per_hv + units * (visible * deq + n_kv * o["mask_cycles_per_8_keys"] / 8) \
+            + heads * dk * o["qt_cycles_per_value"]
+
+    def cells(p: int) -> float:
+        return float(min(N, (p // U + 1) * U))       # KV cells in the cache when p's ubatch runs
+
+    fa_cyc = 0.0
+    mask_bytes = 0.0
+    gb = pf["graph_bytes"]
+    if model.kv.kind == "csa2":
+        n_raw = swa + U
+        for il in enc_layers:
+            r = ratios[il] if il < len(ratios) else 0
+            if r == 0:
+                fa_cyc += _avg(lambda p: fa_cost(min(swa, p + 1), n_raw), N)
+            else:
+                fa_cyc += _avg(lambda p, r=r: fa_cost(min(swa, p + 1) + min(topk_attn, (p + 1) / r),
+                                                     n_raw + cells(p) / r), N)
+                mask_bytes += _avg(lambda p, r=r: gb["dsv41_mask_bytes_per_comp_row"] * cells(p) / r, N)
+        # the last `keep` prompt tokens also run the decoder layers (window + top-k, cost ~ constant)
+        fa_cyc += dec_frac * sum(fa_cost(swa + topk_attn, n_raw + N / max(1, ratios[il] or 1))
+                                 for il in range(l_enc, nl))
+    else:
+        fa_cyc = nl * _avg(lambda p: fa_cost(min(topk_attn, p + 1), cells(p)), N)
+        mask_bytes = nl * _avg(lambda p: gb["glm_mask_bytes_per_cell"] * cells(p), N)
+    add("fa", f"attention core (flash attn, {'per-row path' if fa == 'old' else 'task-039 path'})", fa_cyc, 0.0,
+        f"{heads} heads, DK {dk} / DV {dv}, top-{topk_attn}")
+    add("mask", "attention masks (top-k mask build + concat)", 0.0, mask_bytes,
+        "materialized f16 masks per query row and layer")
+
+    # ---- indexer scan + top-k ----------------------------------------------------------
+    idx_rate = float(ov.get("indexer", pf["indexer"]["mac_per_cycle"]))
+    tk = float(ov.get("top_k", pf["top_k"]["cycles_per_element"]))
+    idx_mac = 0.0
+    tk_el = 0.0
+    sc_bytes = 0.0
+    for il in idx_src:
+        if il >= l_enc:
+            continue
+        r = ratios[il] if il < len(ratios) and ratios[il] else 1
+        idx_mac += _avg(lambda p, r=r: idx_heads * idx_hd * (p + 1) / r, N)     # fused kernel skips masked rows
+        n_sc = _avg(lambda p, r=r: cells(p) / r, N)                              # scored elements per query
+        tk_el += n_sc + (n_sc / cand_bs if (cand is not None and il == cand) else 0.0)
+        sc_bytes += gb["score_bytes_per_element"] * n_sc
+    add("indexer", "indexer score pass (fused lightning indexer)", idx_mac / idx_rate, 0.0,
+        f"{idx_mac / 1e9:.3f} GMAC/token at {idx_rate:g} MAC/cycle")
+    add("top_k", "indexer top-k (partial sort over the scores)", tk_el * tk, sc_bytes,
+        f"{tk_el / 1e3:.0f}k elements/token")
+
+    # ---- sync + QPI per ubatch -----------------------------------------------------------
+    sync = load_sync()
+    key = model.key if model.key in sync.get("counts", {}) else None
+    barriers = None
+    if key:
+        # per graph evaluation (one ubatch in PP): mainline node + pack barriers, op-inventory sec. 7
+        m = sync["counts"][key]
+        barriers = float(m.get("node_barriers", 0)) + float(m.get("pack_barriers", 0))
+    if barriers is None:
+        barriers = 85.0 * nl
+    bar_us = float(target["sync"]["barrier_us"])
+    add("sync", "barriers (hierarchical, per ubatch)", barriers * run_frac * bar_us * 1e-6 * C / U, 0.0,
+        f"{barriers * run_frac:.0f} barriers per ubatch")
+    q = pf["qpi"]
+    qpi_bytes = q["activation_bytes_per_token_layer_per_hidden"] * model.hidden * nl * run_frac * q["remote_fraction"]
+    comps.append({"key": "qpi", "label": "QPI activation exchange (design B, row-sharded)",
+                  "cycles": 0.0, "bytes": qpi_bytes, "ms": 1e3 * qpi_bytes / (q["gbps_total"] * 1e9),
+                  "bound": "qpi", "note": "assumed, see prefill.json"})
+
+    total = sum(c["ms"] for c in comps)
+    crit = max(comps, key=lambda c: c["ms"])
+    return {"model": model.key, "n_prompt": N, "ubatch": U, "fa": fa, "components": comps,
+            "ms_per_token": total, "tok_s": 1e3 / total, "prompt_s": total * N / 1e3,
+            "critical": crit["key"], "run_frac": run_frac, "l_enc": l_enc}
+
+
+def prefill_levers(model: Model, profile: dict[str, str], target: dict, pf: dict,
+                   lengths=PREFILL_LENGTHS, base_fa: str = "old") -> list[dict]:
+    """What-if table: each lever = an override of a kernel rate or of ubatch, on top of the base
+    (base_fa 'old' = main today, 'new' = after task 039)."""
+    W = pf["weights"]
+    levers = [
+        ("fa", "FA prefill on shared q8_0 K/V rows (task 039, this PR)", dict(fa="new"), {}),
+        ("q8_pp", "Q8_0 PP GEMM at the q8 x q8 ceiling (7.1 MAC/cycle; R4 decode-once)", {}, {"q8_0": 7.1}),
+        ("q4k_pp", "Q4_K PP GEMM on a load-time U4S layout (12.7 mca -> 11 MAC/cycle, no per-call unpack)", {},
+         {"q4_k": 11.0, "q4_k_unpack": 0.0}),
+        ("mxfp4_v2", "MXFP4 GEMM v2: per-256 act. scales + int16 w-scales (+27 %, +5.9 % TG bytes)", {},
+         {"mxfp4_gemm8": 12.6}),
+        ("ub2048", "ubatch 512 -> 2048 (more tokens per expert, fewer GEMV tails)", dict(ubatch=2048), {}),
+        ("idx_gemm", "indexer prefill as a GEMM (K row decoded once for all query rows)", {}, {"indexer": 7.5}),
+        ("topk", "top-k by radix select instead of partial_sort", {}, {"top_k": 2.0}),
+    ]
+    if base_fa == "new":
+        levers = levers[1:]
+    rows = []
+    for N in lengths:
+        base = prefill_model(model, profile, N, target, pf, fa=base_fa)
+        for key, label, kw, ov in levers:
+            args = dict(fa=base_fa)
+            args.update(kw)
+            alt = prefill_model(model, profile, N, target, pf, overrides=ov, **args)
+            rows.append({"lever": key, "label": label, "n_prompt": N,
+                         "ms_before": base["ms_per_token"], "ms_after": alt["ms_per_token"],
+                         "gain_pct": 100.0 * (base["ms_per_token"] / alt["ms_per_token"] - 1.0),
+                         "prompt_s_saved": (base["ms_per_token"] - alt["ms_per_token"]) * N / 1e3})
+    return rows
+
+
+def render_prefill(model: Model, profile_name: str, profile: dict[str, str], target: dict, pf: dict,
+                   lengths=PREFILL_LENGTHS, ubatch: int | None = None) -> str:
+    out = [f"## prefill: {model.name} - profile `{profile_name}` - ubatch {ubatch or pf['ubatch']}", ""]
+    for fa in ("old", "new"):
+        res = [prefill_model(model, profile, N, target, pf, ubatch=ubatch, fa=fa) for N in lengths]
+        hdr = "| component | " + " | ".join(f"{N // 1024}K" for N in lengths) + " | bound @128K | note |"
+        out.append(f"### FA = {'per-row path (main)' if fa == 'old' else 'task-039 path'}: ms per prompt token")
+        out.append("")
+        out.append(hdr)
+        out.append("|---|" + "---:|" * len(lengths) + "---|---|")
+        keys = [c["key"] for c in res[0]["components"]]
+        i128 = lengths.index(131072) if 131072 in lengths else -1
+        for i, k in enumerate(keys):
+            c0 = res[0]["components"][i]
+            vals = " | ".join(f"{r['components'][i]['ms']:.2f}" for r in res)
+            bnd = res[i128]["components"][i]["bound"] if i128 >= 0 else ""
+            out.append(f"| {c0['label']} | {vals} | {bnd} | {res[i128]['components'][i]['note']} |")
+        out.append("| **total ms/token** | " + " | ".join(f"**{r['ms_per_token']:.2f}**" for r in res) + " | | |")
+        out.append("| PP tok/s | " + " | ".join(f"{r['tok_s']:.1f}" for r in res) + " | | |")
+        out.append("| whole prompt | " + " | ".join(
+            f"{r['prompt_s'] / 60:.1f} min" if r["prompt_s"] >= 120 else f"{r['prompt_s']:.0f} s" for r in res)
+            + " | | |")
+        out.append("| critical component | " + " | ".join(r["critical"] for r in res) + " | | |")
+        out.append("")
+    for base_fa, title in (("old", "levers on top of main (FA per-row path)"),
+                           ("new", "remaining levers on top of this PR (task-039 FA path)")):
+        rows = prefill_levers(model, profile, target, pf, lengths, base_fa)
+        out.append(f"### {title}: modelled gain of the whole prefill")
+        out.append("")
+        out.append("| lever | " + " | ".join(f"{N // 1024}K" for N in lengths) + " | saved @128K |")
+        out.append("|---|" + "---:|" * len(lengths) + "---:|")
+        for key in dict.fromkeys(r["lever"] for r in rows):
+            rr = [r for r in rows if r["lever"] == key]
+            r128 = next((r for r in rr if r["n_prompt"] == 131072), rr[-1])
+            out.append(f"| {rr[0]['label']} | " + " | ".join(f"{r['gain_pct']:+.1f} %" for r in rr)
+                       + f" | {r128['prompt_s_saved'] / 60:.1f} min |")
+        out.append("")
+    return "\n".join(out)
+
+
+def prefill_selftest(target: dict) -> list[tuple[str, bool]]:
+    pf = load_prefill()
+    checks = []
+    ds = load_model("dsv41", None)
+    gl = load_model("glm53", None)
+    pds = build_profile(ds, "d26", {}, None, None)
+    pgl = build_profile(gl, "q4k", {}, None, None)
+    # expert column distribution: mean = U*k/E, pmf sums to 1
+    c = expert_columns(512, 6, 384)
+    checks.append(("prefill: DSV4.1 tokens/expert at ubatch 512 == 8", abs(c["mean"] - 8.0) < 1e-12))
+    checks.append(("prefill: binomial pmf sums to 1", abs(sum(c["pmf"]) - 1.0) < 1e-9))
+    # MXFP4 dispatch: 8 columns = one GEMM pass, 4 columns = the 4-column GEMV
+    tab = pf["weights"]["mxfp4"]["cycles_per_1024_mac_col"]
+    checks.append(("prefill: mxfp4 8 cols -> gemm8 rate", abs(mxfp4_cycles_per_mac(8, tab) * 1024 - tab["gemm8"]) < 1e-9))
+    checks.append(("prefill: mxfp4 4 cols -> GEMV n=4", abs(mxfp4_cycles_per_mac(4, tab) * 1024 - tab["4"]) < 1e-9))
+    for m, p, name in ((ds, pds, "DSV4.1"), (gl, pgl, "GLM-5.3")):
+        old = [prefill_model(m, p, N, target, pf, fa="old")["ms_per_token"] for N in PREFILL_LENGTHS]
+        new = [prefill_model(m, p, N, target, pf, fa="new")["ms_per_token"] for N in PREFILL_LENGTHS]
+        checks.append((f"prefill: {name} new FA path never slower", all(b <= a for a, b in zip(old, new))))
+        checks.append((f"prefill: {name} per-token cost grows with the prompt", all(x < y for x, y in zip(old, old[1:]))))
+    # CED: DSV4.1 runs 21 of 40 layers on every prompt token at >= 8K
+    r = prefill_model(ds, pds, 131072, target, pf)
+    checks.append(("prefill: DSV4.1 CED encoder = 21 layers", r["l_enc"] == 21))
+    # new FA per (head, visible key) at DK = DV = 512 ~ 512/7.36 + 512/8 + 2.5 cycles
+    o = pf["attention"]["new"]
+    per = 512 / o["kq_mac_per_cycle"] + 512 / o["pv_mac_per_cycle"] + o["softmax_cycles_per_head_key"]
+    checks.append(("prefill: new FA ~136 cycles per (head, key) at 512/512", 130 < per < 140))
+    return checks
+
+
 def load_target() -> dict:
     return json.loads(TARGET_JSON.read_text(encoding="utf-8"))
 
@@ -3576,6 +3949,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mc-samples", type=int, default=100_000,
                     help="Monte-Carlo samples for E[max] (default 100000)")
     ap.add_argument("--seed", type=int, default=1, help="RNG seed for Monte-Carlo (default 1)")
+    ap.add_argument("--prefill", default=None, metavar="N[,N...]|all",
+                    help="task 039: long-prompt prefill model (ms per prompt token per component, levers) "
+                         "for a prompt of N tokens; 'all' = 8K,32K,128K,256K")
+    ap.add_argument("--ubatch", type=int, default=None, help="ubatch for --prefill (default prefill.json)")
     ap.add_argument("--scenarios", action="store_true",
                     help="print the task-021 item-4 scenario grid (scenarios.json) and exit")
     ap.add_argument("--spec", metavar="D,A",
@@ -3648,6 +4025,22 @@ def main(argv: list[str] | None = None) -> int:
         return rc
 
     target = load_target()
+    if args.prefill:
+        pf = load_prefill()
+        lengths = PREFILL_LENGTHS if args.prefill == "all" else tuple(
+            int(x.lower().replace("k", "")) * (1024 if "k" in x.lower() else 1) for x in args.prefill.split(","))
+        model = load_model(args.model or "dsv41", args.config)
+        preset = args.profile or ("d26" if model.kv.kind == "csa2" else "q4k")
+        profile = build_profile(model, preset, {}, args.kv, args.engram_table)
+        if args.json:
+            res = {str(N): {fa: prefill_model(model, profile, N, target, pf, ubatch=args.ubatch, fa=fa)
+                            for fa in ("old", "new")} for N in lengths}
+            res["levers"] = prefill_levers(model, profile, target, pf, lengths)
+            res["levers_after_039"] = prefill_levers(model, profile, target, pf, lengths, "new")
+            print(json.dumps(res, indent=2, default=float))
+        else:
+            print(render_prefill(model, preset, profile, target, pf, lengths, args.ubatch))
+        return 0
     ctx = args.ctx if args.ctx is not None else int(target["defaults"]["ctx"])
     batch = args.batch if args.batch is not None else int(target["defaults"]["pp_batch"])
     overrides = {}

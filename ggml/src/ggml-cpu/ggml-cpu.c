@@ -16,6 +16,7 @@
 #include "common.h"
 #include "ggml-barrier.h"
 #include "tiled/tiled.h"
+#include "fa-prefill-snb.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -3784,6 +3785,9 @@ struct ggml_cplan ggml_graph_plan(
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
+                        // task 039: SNB prefill path for shared q8_0 K/V rows (fa-prefill-snb.h)
+                        const size_t pf_snb = sizeof(float)*ggml_fa_pf_wsize(DK, DV)*n_tasks;
+
                         // Q8_0 K/V decode with heads as columns (task 026): per-thread Q pack,
                         // VKQ accumulators for n_q*GGML_FA_HC_MAX_HEADS heads, block scales
                         size_t hc = 0;
@@ -3793,7 +3797,7 @@ struct ggml_cplan ggml_graph_plan(
                                     MIN(node->src[0]->ne[1], GGML_FA_HC_MAX_Q), GGML_FA_HC_MAX_HEADS)*n_tasks;
                         }
 
-                        cur += MAX(MAX(prefill, decode), hc);
+                        cur += MAX(MAX(prefill, decode), MAX(pf_snb, hc));
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
