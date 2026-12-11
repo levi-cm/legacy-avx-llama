@@ -1193,8 +1193,7 @@ void ggml_cpu_numa_repl_init(int n_real_nodes) {
     }
 
     GGML_LOG_INFO("%s: NUMA weight replication on: %d replica(s), %s, experts %s, repacked layouts %s, max %zu MiB per tensor, "
-        "larger GET_ROWS tables %s, KV cache %s
-", __func__, n,
+        "larger GET_ROWS tables %s, KV cache %s\n", __func__, n,
         g_repl_fake ? "fake nodes (no mbind, no pinning)" : (g_repl_mbind ? "mbind + per-node pinning" : "no binding"),
         g_repl_experts ? "replicated" : (ggml_cpu_numa_shard_n > 0 ? "row-sharded by node (CPU_NUMA_SHARD)" : "x1 (plain CPU buffer)"),
         g_numa_repack ? "placed (NUMA-aware layouts)" : "off (GGML_NUMA_REPACK=0)", g_repl_max_bytes >> 20,
