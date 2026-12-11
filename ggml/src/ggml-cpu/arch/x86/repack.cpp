@@ -6814,7 +6814,7 @@ static inline void q4_0_r4_snb_block(const uint8_t * GGML_RESTRICT q, const uint
 
 // IQ4_NL / IQ4_XS: signed codebook via pshufb + psignb; scale is `ones` (IQ4_NL) or the int16 sub-block scale
 // broadcast (IQ4_XS), applied by the widening pmaddwd
-template <int NC, bool SUBSCALE>
+template <int NC>
 static inline void iq4_r4_snb_block(const uint8_t * GGML_RESTRICT q, const uint8_t * const * y, __m128i * isum,
                                     const __m128i lut, const __m128i m4, const __m128i scale) {
     Q4_R4_SNB_UNROLL
@@ -6844,7 +6844,6 @@ static inline void iq4_r4_snb_block(const uint8_t * GGML_RESTRICT q, const uint8
             isum[c] = h == 0 ? s32 : _mm_add_epi32(isum[c], s32);
         }
     }
-    GGML_UNUSED(SUBSCALE);
 }
 
 // Q4_0 / IQ4_NL GEMV: 2 blocks (256 weights) per 256-bit float step, lanes = 4 rows x 2 blocks
@@ -6897,8 +6896,8 @@ static void gemv_q4_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x, 
                 q4_0_r4_snb_block<NC>(q,      y0, s0, isum0, m4, ones);
                 q4_0_r4_snb_block<NC>(q + 64, y1, s1, isum1, m4, ones);
             } else {
-                iq4_r4_snb_block<NC, false>(q,      y0, isum0, lut, m4, ones);
-                iq4_r4_snb_block<NC, false>(q + 64, y1, isum1, lut, m4, ones);
+                iq4_r4_snb_block<NC>(q,      y0, isum0, lut, m4, ones);
+                iq4_r4_snb_block<NC>(q + 64, y1, isum1, lut, m4, ones);
             }
 
             const __m256 dx = q4_r4_snb_f16x8(e);
@@ -6932,7 +6931,7 @@ static void gemv_q4_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT x, 
             if (FMT == 0) {
                 q4_0_r4_snb_block<NC>(q, y0, s0, isum0, m4, ones);
             } else {
-                iq4_r4_snb_block<NC, false>(q, y0, isum0, lut, m4, ones);
+                iq4_r4_snb_block<NC>(q, y0, isum0, lut, m4, ones);
             }
             const __m128 dx = q4_r4_snb_f16x4(e);
             Q4_R4_SNB_UNROLL
@@ -7003,7 +7002,7 @@ static void gemv_iq4_xs_r4_snb(int n, int ngroups, const uint8_t * GGML_RESTRICT
                     yi[c] = (const uint8_t *) vy[c] + (size_t) b * GGML_IQ4_XS_R4_SNB_ACT_BLOCK + (size_t) i * 128;
                 }
                 __m128i isum[NC];
-                iq4_r4_snb_block<NC, true>(sb, yi, isum, lut, m4, lsv);
+                iq4_r4_snb_block<NC>(sb, yi, isum, lut, m4, lsv);
                 Q4_R4_SNB_UNROLL
                 for (int c = 0; c < NC; ++c) {
                     acc32[c] = _mm_add_epi32(acc32[c], isum[c]);
