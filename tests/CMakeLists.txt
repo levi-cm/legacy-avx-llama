@@ -448,6 +448,16 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64|x86_64h|i[3-6]86)")
     else()
         target_compile_options(test-q8-0-tg-snb PRIVATE -mavx -msse4.2)
     endif()
+
+    # task 039: FA prefill kernel on shared q8_0 K/V rows (header-only, AVX1)
+    llama_build_and_test(test-fa-prefill-snb.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-fa-prefill-snb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src
+                                                           ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-cpu)
+    if (MSVC)
+        target_compile_options(test-fa-prefill-snb PRIVATE /arch:AVX)
+    else()
+        target_compile_options(test-fa-prefill-snb PRIVATE -mavx -msse4.1)
+    endif()
 endif()
 
 # Q8_0 flash-attention decode kernels (heads as columns, task 026): scalar-reference test of the
