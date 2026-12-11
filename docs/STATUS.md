@@ -13,6 +13,11 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
   `docs/toolchain/scan-isa.sh` clean on 3.76M insns except 48 `lzcnt` in `libmtmd.so` (dr_flac `rep bsr`,
   CPUID-guarded → whitelisted false positive). ik_llama can't be configured for SNB (3 blockers) →
   port ideas, not code. See `docs/research/build-baseline.md`.
+- 2026-12-11 · **028 merged (#20)**: ROPE/ROPE_BACK f32 bit-exact AVX1 (split cos/sin cache, cache only for the `n_rot`
+  pairs read — an MLA [576,64] row did 288 rope_yarn calls for 32), SUM_ROWS/NORM vectorized (ggml_float accumulators,
+  order-only change), TOP_K_MASK + DSV4_HC_COMB (Sinkhorn) bit-exact, ARGSORT per-thread work buffer (plan size added).
+  SDE: 788/788 f32 + 617/617 ROPE cases; model md5 identical vector vs scalar on 4 tiny models; KLD ≤ 2e-6. Left scalar
+  with reasons: SWIGLU_CLAMP/sigmoid/softplus (expf exactness), router fusion.
 - 2026-12-11 · **009 merged (#19)**: hierarchical NUMA-aware `ggml_barrier` (per-node 128 B arrive/epoch lines,
   4-way root, epoch sense reversal robust to changing active-thread counts, groups = `ith % n_nodes` = #18's pinning);
   `GGML_BARRIER=flat|hier` (default hier when > 1 node), `GGML_BARRIER_FAKE_NODES` for tests; flat path = mainline code.
@@ -156,12 +161,13 @@ Updated by the orchestrator on every merge. Plan: `docs/PLAN.md`. Tasks: `docs/t
 | 025 q4_K-tg-kernel | – | – | starting |
 | 026 fa-q8_0-decode | – | – | starting |
 | 027 scan-object-attribution | – | – | starting |
-| 028 tiny-ops-round2 | – | – | starting |
+| 028 tiny-ops-round2 | pi | #20 | **merged** |
 | 029 kit-e2e-qemu | – | – | starting |
 | 030 mxfp4-pp-gemm | – | – | starting |
 | 031 spec-decoding-snb (Opus) | – | – | starting |
 | 032 expert-row-shard (Opus) | – | – | starting |
 | 033 autotune-apply | – | – | starting |
+| 034 q6_K-tg-kernel | – | – | starting |
 
 ### Next (Wave B candidates, spec after the gate + KLD harness land)
 - Q8_0 TG kernel (after 008 lands the SNB repack framework), expert sharding + per-node expert execution
