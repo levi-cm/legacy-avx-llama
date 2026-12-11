@@ -2,7 +2,7 @@
 # ISA merge gate: SNB-flag build -> forbidden-instruction scan -> tests under the ISA oracle.
 #
 #   scripts/gate.sh [--build-dir DIR] [--skip-build] [--quick] [--strict-scan]
-#                   [--scan-objects|--no-scan-objects] [--no-oracle] [--jobs N]
+#                   [--scan-objects|--no-scan-objects] [--no-oracle] [--jobs N] [--athlon]
 #
 # Windows (Git Bash on PCAlina): build through scripts/snb-build.sh (MSVC, /arch:AVX, build
 # slot lock), scan with docs/toolchain/snb_scan.py (dumpbin backend). Every project object
@@ -27,6 +27,7 @@ usage() {
 BUILD_DIR=""
 SKIP_BUILD=0
 QUICK=0
+ATHLON=0
 STRICT_SCAN=""
 SCAN_OBJS=""
 NO_ORACLE=0
@@ -38,6 +39,7 @@ while [ $# -gt 0 ]; do
         --build-dir=*)  BUILD_DIR="${1#*=}"; shift ;;
         --skip-build)   SKIP_BUILD=1; shift ;;
         --quick)        QUICK=1; shift ;;
+        --athlon)       ATHLON=1; shift ;;
         --strict-scan)  STRICT_SCAN=1; shift ;;
         --no-strict-scan) STRICT_SCAN=0; shift ;;
         --scan-objects) SCAN_OBJS=1; shift ;;
@@ -63,6 +65,11 @@ case "$(uname -s)" in
     Linux*)               PLATFORM=linux ;;
     *)                    PLATFORM=other ;;
 esac
+
+if [ "$ATHLON" = 1 ] && { [ "$PLATFORM" != linux ] || [ "$QUICK" = 1 ] || [ "$NO_ORACLE" = 1 ]; }; then
+    echo "gate: --athlon requires Linux, the full target list and the QEMU oracle" >&2
+    exit 2
+fi
 
 if [ -z "$BUILD_DIR" ]; then
     if [ "$PLATFORM" = windows ]; then BUILD_DIR=.dev/build-snb; else BUILD_DIR=.dev/build-linux-snb; fi
@@ -155,6 +162,15 @@ if [ "$QUICK" = 1 ]; then
     TARGETS=(test-quantize-fns)
     TESTS=(test-quantize-fns)
 fi
+if [ "$ATHLON" = 1 ]; then
+    # Build and scan every gate target. Bound only the QEMU execution on the shared Athlon.
+    QEMU_TESTS=(test-backend-ops test-fp16-snb test-bf16-snb test-mxfp8 test-mxfp4-moe-glu
+                test-snb-tiny-ops test-numa-plan test-numa-repl test-tune-profile)
+    for t in "${TESTS[@]}"; do
+        [[ " ${QEMU_TESTS[*]} " == *" $t "* ]] || record "test:$t" SKIP 0 "Athlon time-boxed subset"
+    done
+    TESTS=("${QEMU_TESTS[@]}")
+fi
 
 say "gate: $COMMIT on $BRANCH  [$PLATFORM, build dir $BUILD_DIR]"
 say "gate: logs -> $OUT"
@@ -171,20 +187,23 @@ else
     else
         NICE=()
         if command -v nice >/dev/null 2>&1; then NICE=(nice -n 19); fi
-        GEN=""
+        GEN=()
         if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
-        t0=$(date +%s%N)
-        {
-            "${NICE[@]}" cmake -S . -B "$BUILD_DIR" "${GEN[@]}" -DCMAKE_BUILD_TYPE=Release \
+        run_logged "$OUT/01-configure.log" "$STEP_TIMEOUT" "${NICE[@]}" \
+            cmake -S . -B "$BUILD_DIR" "${GEN[@]}" -DCMAKE_BUILD_TYPE=Release \
                 -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_SSE42=ON -DGGML_AVX2=OFF \
                 -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_AVX512=OFF -DGGML_OPENMP=OFF \
                 -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=ON \
                 -DCMAKE_C_FLAGS=-march=sandybridge -DCMAKE_CXX_FLAGS=-march=sandybridge
-            "${NICE[@]}" cmake --build "$BUILD_DIR" -j "$JOBS" --target "${TARGETS[@]}"
-        } > "$OUT/01-build.log" 2>&1
-        RC=$?
-        t1=$(date +%s%N)
-        MS=$(( (t1 - t0) / 1000000 ))
+        if [ "$RC" -ne 0 ]; then
+            say "configure: FAIL (exit $RC) — see $OUT/01-configure.log"
+            tail -20 "$OUT/01-configure.log"
+            exit 1
+        fi
+        configure_ms=$MS
+        run_logged "$OUT/01-build.log" "$BUILD_TIMEOUT" "${NICE[@]}" \
+            cmake --build "$BUILD_DIR" -j "$JOBS" --target "${TARGETS[@]}"
+        MS=$(( MS + configure_ms ))
     fi
     if [ "$RC" -eq 0 ]; then
         record build PASS "$MS" "--"
@@ -193,6 +212,7 @@ else
         record build FAIL "$MS" "exit $RC, see 01-build.log"
         say "build: ${C_RED}FAIL${C_OFF} (exit $RC) — see $OUT/01-build.log"
         tail -20 "$OUT/01-build.log"
+        [ "$PLATFORM" != linux ] || exit 1
     fi
 fi
 
@@ -256,15 +276,19 @@ else
     if [ "$PLATFORM" = windows ]; then
         while IFS= read -r f; do BINS+=("$f"); done < <(ls -1 "$BIN"/*.exe "$BIN"/*.dll 2>/dev/null)
     else
-        while IFS= read -r f; do BINS+=("$f"); done < <(ls -1 "$BIN"/* 2>/dev/null | while read -r f; do
-            [ -x "$f" ] && [ ! -d "$f" ] && echo "$f"; done)
+        # Versioned .so aliases refer to the same image. Shared libraries need no execute bit.
+        for f in "$BIN"/*; do
+            [ -f "$f" ] && [ ! -L "$f" ] && { [ -x "$f" ] || [[ $f == *.so* ]]; } && BINS+=("$f")
+        done
     fi
     if [ "${#BINS[@]}" -eq 0 ]; then
         record scan FAIL 0 "no .exe/.dll/.so found in $BIN"
         say "scan: ${C_RED}FAIL${C_OFF} (no binaries)"
     else
+        scan_jobs=()
+        [ "$PLATFORM" != linux ] || scan_jobs=(--jobs "$JOBS")
         run_logged "$OUT/02-scan.log" "$STEP_TIMEOUT" \
-            "$PY" docs/toolchain/snb_scan.py --limit=20 "${SCAN_ALLOW[@]}" "${BINS[@]}"
+            "$PY" docs/toolchain/snb_scan.py --limit=20 "${scan_jobs[@]}" "${SCAN_ALLOW[@]}" "${BINS[@]}"
         SCAN_RC=$RC
         hits=$(grep -c "potentially unsupported" "$OUT/02-scan.log" 2>/dev/null || true)
         BINWORD=binaries; [ "${hits:-0}" = 1 ] && BINWORD=binary
@@ -321,6 +345,11 @@ run_test() {  # run_test <binary-name> [args...]
     local exe="$BIN/$name"
     [ -f "$exe" ] || exe="$BIN/$name.exe"
     if [ ! -f "$exe" ]; then
+        if [ "$ATHLON" = 1 ]; then
+            record "test:$name" FAIL 0 "required Athlon test missing"
+            say "test:$name FAIL (not built)"
+            return
+        fi
         record "test:$name" SKIP 0 "not built"
         say "test:$name ${C_DIM}SKIP (not built)${C_OFF}"
         return
@@ -335,6 +364,13 @@ run_test() {  # run_test <binary-name> [args...]
     local -a test_args=()
     case "$name" in
         test-tune-profile) test_args=(tools/snb-tune/tests/fixtures/profiles) ;;
+        test-backend-ops)
+            if [ "$PLATFORM" = linux ]; then
+                test_args=(-b CPU -j 1)
+                if [ "$ATHLON" = 1 ]; then
+                    test_args+=(-o MUL_MAT -p '^type_a=q4_K,type_b=f32,m=16,n=(1|4),k=256,')
+                fi
+            fi ;;
     esac
     # test-backend-ops: only `-b CPU` compares the CPU kernels against the CPU reference path (use_ref);
     # scripts/tbo.sh runs the ISA-true filtered subset under SDE (it adds SDE itself), see task 007.
@@ -355,11 +391,16 @@ run_test() {  # run_test <binary-name> [args...]
     if [ "$PLATFORM" = windows ] && command -v cygpath >/dev/null 2>&1; then
         target=$(cygpath -w "$exe")   # SDE is a Windows binary: needs a Windows path
     fi
-    run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "${test_args[@]}" "$@"
+    TEST_ARG_HARDWARE_CONCURRENCY=1 run_logged "$log" "$TEST_TIMEOUT" "${ORACLE[@]}" "$target" "${test_args[@]}" "$@"
     local rc=$RC ms=$MS
     # test-backend-ops compares backends against the CPU backend; with only the CPU
     # backend it skips all work, so exit 0 there does not test anything.
     if [ "$name" = test-backend-ops ]; then
+        if [ "$ATHLON" = 1 ] && ! grep -Eq 'MUL_MAT\(.*\): .*OK' "$log"; then
+            record "test:$name" FAIL "$ms" "no passing CPU reference case (exit $rc)"
+            say "test:$name FAIL (no passing CPU reference case) — see $log"
+            return
+        fi
         if grep -qi "Skipping CPU backend" "$log"; then
             record "test:$name" SKIP "$ms" "no reference backend (skips CPU), exit $rc"
             say "test:$name ${C_YEL}SKIP${C_OFF} (skips CPU backend, tests nothing)"
@@ -383,7 +424,12 @@ for t in "${TESTS[@]}"; do
     run_test "$t"
 done
 
-if [ "$QUICK" = 0 ]; then
+if [ "$ATHLON" = 1 ]; then
+    for t in "${MODEL_TESTS[@]}" graph-ref-check numa-spec-invariance server-lan-check; do
+        record "$t" SKIP 0 "model-backed suite omitted on Athlon"
+    done
+    for t in "${SMOKE[@]}"; do run_test "$t" --version; done
+elif [ "$QUICK" = 0 ]; then
     if [ -f "$SPEC_MODEL" ]; then
         run_test test-spec-batch-invariance -m "$SPEC_MODEL" -t 1 --n-max 5 --steps 16
     else
