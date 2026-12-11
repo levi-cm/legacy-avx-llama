@@ -380,6 +380,9 @@ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
+# AVX1 element-wise / reduction kernels vs scalar references (task 017)
+llama_build_and_test(test-snb-tiny-ops.cpp LABEL "main behavior backend" LINK ggml)
+
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
@@ -400,9 +403,14 @@ endif()
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-barrier-hier.cpp  LABEL "main behavior"  LINK ggml)
+    target_include_directories(test-barrier-hier PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
+    llama_build_and_test(test-numa-repl.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-mxfp4-repack.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-mxfp4-moe-glu.cpp LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-mxfp8.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-quantize-q8k-snb.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-src1-pack-reuse.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
@@ -465,6 +473,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
+
+# NUMA placement planner (task 010): pure logic, synthetic tensor lists, no model files
+llama_build_and_test(test-numa-plan.cpp LABEL "main behavior" LINK llama-numa-plan-core)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)

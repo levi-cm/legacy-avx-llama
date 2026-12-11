@@ -11920,6 +11920,12 @@ struct test_diag : public test_case {
 
 // GGML_OP_LIGHTNING_INDEXER
 struct test_lightning_indexer : public test_case {
+    enum mask_mode {
+        MASK_RANDOM,  // random -inf blocks (init_tensor_kq_mask)
+        MASK_CAUSAL,  // long runs of visible rows, one moving boundary per row -> run detection and its tails
+        MASK_SCATTER, // alternating visible/masked rows -> shortest possible runs
+    };
+
     const int64_t hsk; // indexer K head size
     const int64_t nh; // num indexer heads
     const int64_t kv; // kv size
@@ -11928,9 +11934,10 @@ struct test_lightning_indexer : public test_case {
     const int64_t nm; // ne[3] of mask
 
     const ggml_type type_K;
+    const mask_mode mode;
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, mode);
     }
 
     double max_nmse_err() override {
@@ -11942,8 +11949,8 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, mask_mode mode = MASK_RANDOM)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), mode(mode) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
@@ -11975,6 +11982,30 @@ struct test_lightning_indexer : public test_case {
             } else {
                 init_tensor_uniform(t);
             }
+        }
+
+        if (mode == MASK_RANDOM) {
+            return;
+        }
+
+        // overwrite the mask with a deterministic pattern: the K cache is shared by all rows/streams,
+        // so the values are a function of (kv row, batch row) only
+        std::vector<float>       data_f32(kv*nb);
+        std::vector<ggml_fp16_t> data_f16(kv*nb);
+
+        for (int64_t i1 = 0; i1 < nb; ++i1) {
+            // last visible row of this batch row (a causal mask at position (i1 + 1)*kv/nb - 1)
+            const int64_t n_vis = (i1 + 1)*kv/nb;
+            for (int64_t i0 = 0; i0 < kv; ++i0) {
+                const bool vis = mode == MASK_CAUSAL ? i0 < n_vis : i0 % 2 == 0;
+                data_f32[i1*kv + i0] = vis ? 0.0f : -INFINITY;
+            }
+        }
+        ggml_fp32_to_fp16_row(data_f32.data(), data_f16.data(), kv*nb);
+
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        for (int64_t i3 = 0; i3 < m->ne[3]; ++i3) {
+            ggml_backend_tensor_set(m, data_f16.data(), i3*m->nb[3], data_f16.size()*sizeof(ggml_fp16_t));
         }
     }
 };
@@ -16854,6 +16885,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
+        }
+    }
+
+    // lightning_indexer, indexer shapes the target models use: 64- and 96-wide heads (the tiny deepseek41 /
+    // glm-dsa GGUFs run a 64-wide indexer), odd and single head counts, K types = the indexer K-cache types
+    // (f16 default, bf16, q8_0 = the KV-cache Q8 of D8, f32), and the row-skip patterns of a real mask
+    {
+        for (int hsk : { 64, 96 }) {
+            for (int nh : { 1, 3, 32 }) {
+                for (int kv : { 64, 257 }) {
+                    for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
+                        test_cases.emplace_back(new test_lightning_indexer(hsk, nh, kv, 7, 1, 1, type_K));
+                    }
+                }
+            }
+        }
+        // the skip patterns: long runs with a moving boundary, isolated rows in between masked ones
+        for (auto mode : { test_lightning_indexer::MASK_CAUSAL, test_lightning_indexer::MASK_SCATTER }) {
+            for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                test_cases.emplace_back(new test_lightning_indexer( 64,  3,  64, 5, 1, 1, type_K, mode));
+                test_cases.emplace_back(new test_lightning_indexer(128, 32, 512, 5, 1, 1, type_K, mode));
+                test_cases.emplace_back(new test_lightning_indexer(128, 32, 512, 5, 4, 1, type_K, mode));
+            }
         }
     }
 

@@ -27,21 +27,24 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
    disk→RAM streaming / mmap paging / partial offload; claim speed from PCAlina timings. Target speed
    comes only from uiCA / llvm-mca `-mcpu=sandybridge`, port-0 budgets and roofline/bytes-per-token
    models (`docs/research/target-hardware.md`).
-6. **ISA oracle on PCAlina:** Intel SDE
+6. **MSVC trap:** `/arch:AVX` silently compiles AVX2 intrinsics (e.g. `_mm256_cvtepu16_epi32`, `_mm256_and_si256`)
+   into `vpmovzxwd ymm` / `vpand ymm` — no error, no warning (seen in #16). Only SDE `-snb` and the scan catch it:
+   run your new code under SDE, keep all integer SIMD 128-bit.
+7. **ISA oracle on PCAlina:** Intel SDE
    `C:\Users\alina\levi-cm-projects\legacy-avx-llama\.dev\sde-external-10.13.1-2026-07-28-win\sde.exe -snb -- <prog> <args>`.
    Check the exit code. SDE prints a message and stops on an instruction SNB lacks.
-7. **Linux oracle (Athlon X4, Void Linux, weak + shared CPU):** `bash C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/ssh/athlon.sh '<posix script>'`
+8. **Linux oracle (Athlon X4, Void Linux, weak + shared CPU):** `bash C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/ssh/athlon.sh '<posix script>'`
    runs a script there, `.dev/ssh/athlon-cp.sh <local> <remote>` copies a file. It has gcc, clang,
    cmake, `qemu-x86_64` (always `-cpu SandyBridge`; without it QEMU runs AVX2 fine). Its own CPU has no
    AVX, so AVX binaries run **only** under qemu there. Rules: `nice -n 19`, `-j2`, work only in
    `~/lavx-scratch/<task-id>/`, delete it when done, leave nothing running.
-8. **Git/PR.** Commit in small logical commits with clear messages. Push your branch to `origin` (credentials: the repo-local gh helper, account levi-cm) and open a PR
+9. **Git/PR.** Commit in small logical commits with clear messages. Push your branch to `origin` (credentials: the repo-local gh helper, account levi-cm) and open a PR
    against `main` with `gh pr create`. **Do not merge.** The orchestrator runs the gate, reviews and merges.
    Never push to any other remote, never change repo visibility.
-9. **PR body = report.** Sections: Summary · Files · Commands run (exact, with trimmed output and exit
+10. **PR body = report.** Sections: Summary · Files · Commands run (exact, with trimmed output and exit
    codes) · Oracle results (SDE/QEMU, scan, tests, KLD if numerics) · Budget/model numbers if any ·
    Open questions · Follow-ups. Say plainly what you could not run or verify.
-10. **Finish** with one line: `PR <url>, head <sha>, gate: <what you ran and its result>`.
+11. **Finish** with one line: `PR <url>, head <sha>, gate: <what you ran and its result>`.
 
 ## Shared resources
 
@@ -58,29 +61,41 @@ Every lane reads `AGENTS.md`, `docs/DECISIONS.md` (D1–D30, binding), `docs/PLA
 
 | # | slug | wave | depends on | status |
 |---|---|---|---|---|
-| 001 | gate-scripts | A | – | open |
+| 001 | gate-scripts | A | – | merged #14 |
 | 002 | costmodel | A | – | merged #2 |
 | 003 | tiny-models-kld | A | – | open (tiny models already in `.dev/models/tiny/`) |
 | 004 | fp16-free-audit | A | – | merged #6 |
 | 005 | engram-mxfp8 | A | – | merged #7 |
 | 006 | topology-autotune-skeleton | A | – | merged #1 |
-| 007 | backend-ops-ref-gate | A+ | (001 for wiring) | open |
+| 007 | backend-ops-ref-gate | A+ | (001 for wiring) | merged #11 |
 | 008 | mxfp4-tg-kernel | B | (003 for KLD) — Opus lane | merged #8 |
-| 009 | hier-barrier | B | – | open |
-| 010 | numa-placement-planner | B | (006 schema) | open |
+| 009 | hier-barrier | B | – | merged #19 |
+| 010 | numa-placement-planner | B | (006 schema) | merged #12 |
 | 011 | field-kit-v1 | B | (001/006/007 optional) | merged #4 |
 | 012 | op-inventory | B | (002/003 optional) | merged #3 |
 | 013 | server-defaults | B | – | merged #5 |
 | 014 | bf16-snb-paths | B | – | merged #9 |
-| 015 | numa-exec | B | (010 plan) — Opus lane | open |
-| 016 | indexer-fused | B | (012 findings) | open |
-| 017 | avx1-tiny-ops | B | (012 findings) | open |
+| 015 | numa-exec | B | (010 plan) — Opus lane | merged #18 |
+| 016 | indexer-fused | B | (012 findings) | merged #16 |
+| 017 | avx1-tiny-ops | B | (012 findings) | merged #13 |
 | 018 | src1-pack-reuse | B | (012 findings) | open |
-| 019 | avx1-src1-quantizers | B | (012 findings) | open |
+| 019 | avx1-src1-quantizers | B | (012 findings) | merged #15 |
 | 020 | q8_0-tg-kernel | B | (008 repack framework; coordinate) | open |
-| 021 | costmodel-v2 | B | (002, 012, 004) | open |
-| 022 | fused-moe-gate-up | B/M2 | (008) — Opus lane | open |
+| 021 | costmodel-v2 | B | (002, 012, 004) | merged #10 |
+| 022 | fused-moe-gate-up | B/M2 | (008) — Opus lane | merged #17 |
 | 023 | backend-ops-repack-mode | B | (008) | open |
+| 024 | numa-planner-v2 | B | (010, 021) | open |
+| 025 | q4_K-tg-kernel | B | (008; 019 for q8_K) | open |
+| 026 | fa-q8_0-decode | B | (013 q8_0 KV default) | open |
+| 027 | scan-object-attribution | B | (001) | open |
+| 028 | tiny-ops-round2 | B | (017) | merged #20 |
+| 029 | kit-e2e-qemu | B | (011, 001, 007) | open |
+| 030 | mxfp4-pp-gemm | M3 | (008) | open |
+| 031 | spec-decoding-snb | M4 | (008, 017) — Opus lane | open |
+| 032 | expert-row-shard | M2 | (015, 017, 008) — Opus lane | open |
+| 033 | autotune-apply | M1 | (006, 015, 009) | open |
+| 034 | q6_K-tg-kernel | B | (025 pattern, 019) | open |
+| 035 | iq4-q4_0-tg-kernels | M1 | (008 pattern) | open |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.

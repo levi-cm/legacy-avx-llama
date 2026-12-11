@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "tool_version": "hand-written fixture (plan-only, not a measurement)",
+  "timestamp": "2026-12-10T00:00:00Z",
+  "host": {
+    "hostname": "single-node-fixture",
+    "cpu_model": "1 node, 256 GB",
+    "flags_ok": true,
+    "note": "one NUMA node: every placement must become local, cross-node traffic must be 0"
+  },
+  "topology": {
+    "nodes": [
+      { "id": 0, "cpus": [0, 1, 2, 3, 4, 5, 6, 7], "mem_bytes": 256000000000 }
+    ],
+    "distance": [[10]],
+    "packages": 1,
+    "cores": 8,
+    "threads_per_core": 2
+  },
+  "bw_gbs": {
+    "local": [30.0],
+    "matrix": [[30.0]]
+  },
+  "warnings": []
+}

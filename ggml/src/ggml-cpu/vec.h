@@ -1625,6 +1625,9 @@ inline static void ggml_vec_geglu_bf16(const int n, ggml_bf16_t * y, const ggml_
 }
 
 void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * g);
+// GGML_GLU_OP_SWIGLU_CLAMP: y = silu(min(x, limit)) * clamp(g, -limit, limit); element-wise, so any split of a row gives the
+// same bits (shared by the GLU op and the fused MoE gate+up epilogue, task 022)
+void ggml_vec_swiglu_clamp_f32(const int n, float * y, const float * x, const float * g, const float limit);
 
 inline static void ggml_vec_swiglu_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g) {
     for (int i = 0; i < n; ++i) {
