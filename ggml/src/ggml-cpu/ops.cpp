@@ -9,8 +9,10 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#include "fa-prefill-snb.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <type_traits>
@@ -10164,9 +10166,150 @@ static void ggml_flash_attn_ext_reduce_partials(
     }
 }
 
+// task 039: prompt-processing FA on a q8_0 cache for K/V heads shared by >= 2 query heads (MLA / latent
+// KV / GQA), see fa-prefill-snb.h. Returns false (and does nothing) when the op does not qualify; the
+// caller then runs the per-row path. GGML_FA_PREFILL_SNB=0 turns it off, GGML_FA_PREFILL_SNB_DEBUG=1
+// prints the shapes it takes.
+static bool ggml_compute_forward_flash_attn_ext_pf_snb(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+#if defined(__AVX__)
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_FA_PREFILL_SNB");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    static const bool debug = [] {
+        const char * e = getenv("GGML_FA_PREFILL_SNB_DEBUG");
+        return e != nullptr && atoi(e) != 0;
+    }();
+
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    if (!enabled || params->use_ref) {
+        return false;
+    }
+    if (k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 || q->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // kv_rows (src5) and the indexed bias (src6/7) keep the per-row path
+    if (dst->src[5] || dst->src[6] || !mask || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1) {
+        return false;
+    }
+    if (sinks && sinks->type != GGML_TYPE_F32) {
+        return false;
+    }
+    float max_bias = 0.0f, logit_softcap = 0.0f;
+    memcpy(&max_bias,      (float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
+    GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
+    GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
+
+    const int64_t DK = nek0;
+    const int64_t DV = nev0;
+    if (neq1 < GGML_FA_PF_MIN_Q || DK % QK8_0 != 0 || DV % QK8_0 != 0) {
+        return false;
+    }
+    if (nek2 != nev2 || nek3 != nev3 || neq2 % nek2 != 0 || neq3 % nek3 != 0) {
+        return false;
+    }
+    const int64_t rk2 = neq2/nek2;
+    const int64_t rk3 = neq3/nek3;
+    if (rk2 < 2) {
+        return false; // no shared rows: the per-row path has nothing to amortize
+    }
+    if (mask->ne[0] < nek1 || mask->ne[1] < neq1) {
+        return false;
+    }
+
+    // V row = the first DV values of the K row (MLA: V is a view of K; DSV4.1: the same tensor)
+    const bool v_is_k = v->data == k->data && nbv1 == nbk1 && nbv2 == nbk2 && nbv3 == nbk3 && DV <= DK;
+
+    float scale = 1.0f;
+    memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
+
+    const int64_t nhb   = (rk2 + GGML_FA_PF_HMAX - 1) / GGML_FA_PF_HMAX; // head blocks per KV head
+    const int64_t hblk  = (rk2 + nhb - 1) / nhb;                         // heads per block (balanced)
+    const int64_t units = neq3*neq1*nek2*nhb;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    if (debug && ith == 0) {
+        static std::atomic<int> n_printed{0};
+        if (n_printed.fetch_add(1) < 16) {
+            fprintf(stderr, "[fa-prefill-snb] DK=%lld DV=%lld n_q=%lld heads=%lld kv_heads=%lld n_kv=%lld h_blk=%lld v_is_k=%d units=%lld nth=%d\n",
+                    (long long) DK, (long long) DV, (long long) neq1, (long long) neq2, (long long) nek2,
+                    (long long) nek1, (long long) hblk, (int) v_is_k, (long long) units, nth);
+        }
+    }
+
+    float * wbuf = (float *) params->wdata + (size_t) ith*ggml_fa_pf_wsize(DK, DV);
+    const float * sinks_data = sinks ? (const float *) sinks->data : nullptr;
+
+    // cyclic split: neighbouring query rows (similar causal lengths) go to different threads
+    for (int64_t iu = ith; iu < units; iu += nth) {
+        int64_t r = iu;
+        const int64_t hb  = r % nhb;  r /= nhb;
+        const int64_t ik2 = r % nek2; r /= nek2;
+        const int64_t iq1 = r % neq1; r /= neq1;
+        const int64_t iq3 = r;
+
+        const int64_t ik3 = iq3 / rk3;
+        const int64_t h0  = ik2*rk2 + hb*hblk;
+        const int64_t nh  = std::min(hblk, (ik2 + 1)*rk2 - h0);
+        if (nh <= 0) {
+            continue;
+        }
+
+        ggml_fa_pf_unit u;
+        u.q      = (const float *) ((const char *) q->data + iq1*nbq1 + h0*nbq2 + iq3*nbq3);
+        u.q_hs   = nbq2;
+        u.nh     = nh;
+        u.dk     = DK;
+        u.dv     = DV;
+        u.k      = (const char *) k->data + ik2*nbk2 + ik3*nbk3;
+        u.k_rs   = nbk1;
+        u.v      = (const char *) v->data + ik2*nbv2 + ik3*nbv3;
+        u.v_rs   = nbv1;
+        u.v_is_k = v_is_k;
+        u.mask   = (const uint16_t *) ((const char *) mask->data + iq1*mask->nb[1] + (iq3 % mask->ne[3])*mask->nb[3]);
+        u.n_kv   = nek1;
+        u.scale  = scale;
+        u.sinks  = sinks_data ? sinks_data + h0 : nullptr;
+        u.out    = (float *) ((char *) dst->data + (iq3*ne2*ne1 + h0 + iq1*ne1)*nb1);
+        u.out_hs = nb1;
+
+        ggml_fa_pf_run(u, wbuf);
+    }
+    return true;
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+
+    if (ggml_compute_forward_flash_attn_ext_pf_snb(params, dst)) {
+        return;
+    }
 
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
