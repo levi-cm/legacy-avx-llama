@@ -14,6 +14,9 @@
 //   5. MoE FFN (MXFP4, SNB R4): fused gate+up+SWIGLU(_CLAMP) (#17) and down, sharded vs CPU_REPACK, byte-identical,
 //      fusion really taken (gate/up keep a NaN sentinel), poison of gate's node-1 part changes only GLU rows in R_1;
 //   6. Linux real mode (GGML_NUMA_SHARD_TEST_REAL=1): /proc/self/numa_maps lists bind: ranges of the node parts.
+//   7. Edge matrix (GGML_NUMA_SHARD_TEST_EDGES=1): 256 experts, skewed/duplicate/skipped routing,
+//      empty and unequal shards, per-slot inputs, n=16/17/512 and exact batch-1 comparisons.
+//      Explicit death test: argv[1] --reject-id <type> <low|high>, expecting the id assertion.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -207,9 +210,27 @@ static void check_layout(const env & E, ggml_tensor * w, const std::vector<uint8
 }
 
 // 3. + 4. MUL_MAT_ID: sharded vs unsharded, poison node 1
+enum class routing { random, duplicate, each_once, skip, skip_all, invalid_low, invalid_high };
+
+static std::vector<int32_t> edge_ids(int64_t n_exp, int n_used, int64_t n_tok, routing route) {
+    auto iv = random_ids(n_exp, n_used, n_tok);
+    for (size_t i = 0; i < iv.size(); ++i) {
+        switch (route) {
+            case routing::duplicate: iv[i] = (int32_t) (n_exp - 1); break;
+            case routing::each_once: iv[i] = (int32_t) (i % n_exp); break;
+            case routing::skip:      iv[i] = i % 3 == 0 ? -1 : (int32_t) (i % n_exp); break;
+            case routing::skip_all:  iv[i] = -1; break;
+            case routing::invalid_low:  iv[i] = -2; break;
+            case routing::invalid_high: iv[i] = (int32_t) n_exp; break;
+            default: break;
+        }
+    }
+    return iv;
+}
+
 static bool run_mmid(const env & E, ggml_type type, int64_t K, int64_t M, int64_t n_exp, int n_used, int64_t n_tok,
-                     bool duplicate_ids = false) {
-    const bool repacked_type = E.r4 && (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K ||
+                     bool duplicate_ids = false, bool per_slot = false, routing route = routing::random, bool batch_check = false) {
+    const bool repacked_type = E.r4 && M % 4 == 0 && (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K ||
         type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS);
     ggml_backend_buffer_type_t ref_buft = repacked_type ? E.repack : ggml_backend_cpu_buffer_type();
 
@@ -220,18 +241,24 @@ static bool run_mmid(const env & E, ggml_type type, int64_t K, int64_t M, int64_
 
     ggml_tensor * ws  = ggml_new_tensor_3d(ctx_s, type, K, M, n_exp);
     ggml_tensor * wr  = ggml_new_tensor_3d(ctx_r, type, K, M, n_exp);
-    ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tok);
+    ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, per_slot ? n_used : 1, n_tok);
     ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
     ggml_tensor * ys  = ggml_mul_mat_id(ctx, ws, x, ids);
     ggml_tensor * yr  = ggml_mul_mat_id(ctx, wr, x, ids);
+    ggml_tensor * x1 = nullptr, * ids1 = nullptr, * y1 = nullptr;
+    if (batch_check) {
+        x1 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, x->ne[1], 1);
+        ids1 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+        y1 = ggml_mul_mat_id(ctx, ws, x1, ids1);
+    }
 
     ggml_backend_buffer_t bs = ggml_backend_alloc_ctx_tensors_from_buft(ctx_s, E.shard);
     ggml_backend_buffer_t br = ggml_backend_alloc_ctx_tensors_from_buft(ctx_r, ref_buft);
     ggml_backend_buffer_t ba = ggml_backend_alloc_ctx_tensors(ctx, E.be);
 
     char label[160];
-    snprintf(label, sizeof(label), "MUL_MAT_ID %-7s K=%-4lld M=%-4lld E=%-2lld used=%d tok=%-3lld %s", ggml_type_name(type),
-             (long long) K, (long long) M, (long long) n_exp, n_used, (long long) n_tok, repacked_type ? "(R4 repack)" : "(plain)");
+    snprintf(label, sizeof(label), "MUL_MAT_ID %-7s K=%-4lld M=%-4lld E=%-2lld used=%d tok=%-3lld %s slot=%d route=%d batch=%d", ggml_type_name(type),
+             (long long) K, (long long) M, (long long) n_exp, n_used, (long long) n_tok, repacked_type ? "(R4 repack)" : "(plain)", per_slot, (int) route, batch_check);
 
     bool ok = bs && br && ba && ggml_backend_dev_supports_op(E.dev, ys);
     CHECK(ok, "%s: alloc failed or op not supported", label);
@@ -242,8 +269,7 @@ static bool run_mmid(const env & E, ggml_type type, int64_t K, int64_t M, int64_
         const std::vector<float> xv = random_f32(ggml_nelements(x));
         ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
         // Exercise the duplicate-id row map's worst case (all pairs owned by one expert), and PP > 16.
-        const std::vector<int32_t> iv = duplicate_ids ? std::vector<int32_t>(n_used * n_tok, 1) :
-            random_ids(n_exp, n_used, n_tok);
+        const std::vector<int32_t> iv = edge_ids(n_exp, n_used, n_tok, duplicate_ids ? routing::duplicate : route);
         ggml_backend_tensor_set(ids, iv.data(), 0, iv.size() * sizeof(int32_t));
 
         CHECK((ws->extra != nullptr) == repacked_type, "%s: unexpected shard layout", label);
@@ -262,6 +288,15 @@ static bool run_mmid(const env & E, ggml_type type, int64_t K, int64_t M, int64_
         }
         check_work_split(E, ws, repacked_type ? 4 : 16);
 
+        const std::vector<uint8_t> sentinel(ggml_nbytes(ys), 0xFF);
+        ggml_backend_tensor_set(ys, sentinel.data(), 0, sentinel.size());
+        ggml_backend_tensor_set(yr, sentinel.data(), 0, sentinel.size());
+        if (route == routing::invalid_low || route == routing::invalid_high) {
+            // Run only on explicit request as a death test: the checked id contract must abort.
+            compute(E.be, ctx, ys);
+            CHECK(false, "%s: invalid id was not rejected", label);
+            std::exit(2);
+        }
         compute(E.be, ctx, yr);
         compute(E.be, ctx, ys);
         const std::vector<uint8_t> o_ref = read_bytes(yr);
@@ -270,6 +305,36 @@ static bool run_mmid(const env & E, ggml_type type, int64_t K, int64_t M, int64_
         diff_rows(o_sh, o_ref, M, 0, M, &d0, &out0);
         CHECK(d0 == 0, "%s: %zu of %zu values differ from the unsharded result", label, d0, o_ref.size() / 4);
         ok = ok && d0 == 0;
+        // Independently check skipped slots, not just equality between two paths.
+        size_t nonfinite = 0;
+        for (size_t i = 0; i < iv.size(); ++i) {
+            if (iv[i] == -1) {
+                const auto first = o_sh.begin() + i * M * sizeof(float);
+                CHECK(std::all_of(first, first + M * sizeof(float), [](uint8_t b) { return b == 0; }),
+                      "%s: skipped slot %zu is not +0", label, i);
+            } else {
+                for (int64_t r = 0; r < M; ++r) {
+                    float value;
+                    memcpy(&value, o_sh.data() + (i * M + r) * sizeof(float), sizeof(value));
+                    nonfinite += !std::isfinite(value);
+                }
+            }
+        }
+        CHECK(nonfinite == 0, "%s: %zu nonfinite values (possible unwritten output rows)", label, nonfinite);
+        ok = ok && nonfinite == 0;
+        if (batch_check) {
+            ggml_cgraph * one = ggml_new_graph(ctx);
+            ggml_build_forward_expand(one, y1);
+            for (int64_t token = 0; token < n_tok; ++token) {
+                ggml_backend_tensor_set(x1, xv.data() + token * K * x->ne[1], 0, ggml_nbytes(x1));
+                ggml_backend_tensor_set(ids1, iv.data() + token * n_used, 0, ggml_nbytes(ids1));
+                CHECK(ggml_backend_graph_compute(E.be, one) == GGML_STATUS_SUCCESS, "%s: batch-1 compute failed", label);
+                const auto single = read_bytes(y1);
+                const bool same = memcmp(single.data(), o_sh.data() + token * single.size(), single.size()) == 0;
+                CHECK(same, "%s: token %lld differs from batch-1", label, (long long) token);
+                ok = ok && same;
+            }
+        }
 
         // poison node 1's part: only rows R_1 may change
         size_t d1 = 0, out1 = 0, d2 = 0, out2 = 0;
@@ -284,7 +349,7 @@ static bool run_mmid(const env & E, ggml_type type, int64_t K, int64_t M, int64_
             memcpy(p1, keep.data(), sz);
             compute(E.be, ctx, ys);
             diff_rows(read_bytes(ys), o_ref, M, 0, M, &d2, &out2);
-            const bool pok = d1 > 0 && out1 == 0 && d2 == 0;
+            const bool pok = (route == routing::skip_all ? d1 == 0 : d1 > 0) && out1 == 0 && d2 == 0;
             CHECK(pok, "%s: poison node 1 rows [%lld,%lld): %zu changed, %zu outside; after restore %zu differ", label,
                   (long long) r0, (long long) r1, d1, out1, d2);
             ok = ok && pok;
@@ -313,7 +378,8 @@ static void fill_sentinel(ggml_tensor * t) {
 }
 
 // 5. MoE FFN on MXFP4 R4: GLU(MUL_MAT_ID(gate), MUL_MAT_ID(up)) fused, then MUL_MAT_ID(down); sharded vs CPU_REPACK
-static bool run_moe_ffn(const env & E, bool clamp, int64_t n_embd, int64_t n_ff, int64_t n_exp, int n_used, int64_t n_tok) {
+static bool run_moe_ffn(const env & E, bool clamp, int64_t n_embd, int64_t n_ff, int64_t n_exp, int n_used, int64_t n_tok,
+                        bool skip_alias = false, routing route = routing::random) {
     ggml_init_params ip = { 64 * ggml_tensor_overhead() + 16 * ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx_s = ggml_init(ip);
     ggml_context * ctx_r = ggml_init(ip);
@@ -361,7 +427,7 @@ static bool run_moe_ffn(const env & E, bool clamp, int64_t n_embd, int64_t n_ff,
         check_work_split(E, ds, 4);
         const std::vector<float> xv = random_f32(ggml_nelements(x));
         ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
-        const std::vector<int32_t> iv = random_ids(n_exp, n_used, n_tok);
+        const std::vector<int32_t> iv = edge_ids(n_exp, n_used, n_tok, skip_alias ? routing::skip : route);
         ggml_backend_tensor_set(ids, iv.data(), 0, iv.size() * sizeof(int32_t));
 
         auto run = [&](const ffn & f) {
@@ -380,6 +446,31 @@ static bool run_moe_ffn(const env & E, bool clamp, int64_t n_embd, int64_t n_ff,
         diff_rows(r_sh.second, r_ref.second, n_embd, 0, n_embd, &dd, &od);
         ok = fused_ref && fused_sh && dg == 0 && dd == 0;
         CHECK(ok, "%s: fused ref=%d sharded=%d, glu diffs %zu, down diffs %zu", label, fused_ref, fused_sh, dg, dd);
+        for (size_t i = 0; i < iv.size(); ++i) {
+            if (iv[i] == -1) {
+                const auto first = r_sh.first.begin() + i * n_ff * sizeof(float);
+                CHECK(std::all_of(first, first + n_ff * sizeof(float), [](uint8_t b) { return b == 0; }),
+                      "%s: skipped GLU slot %zu is not +0", label, i);
+            }
+        }
+        if (skip_alias || route != routing::random) {
+            ggml_set_output(fr.gate); // graph must retain the gate; blocks fusion without changing kernels
+            const auto unfused = run(fr);
+            CHECK(!all_sentinel(fr.gate) && unfused == r_ref, "%s: fused vs unfused mismatch", label);
+            ok = ok && unfused == r_ref;
+        }
+        if (skip_alias) {
+            // The graph allocator may reuse a dead activation for GLU after the two (unfused)
+            // matmuls. Reproduce that lifetime overlap without relying on allocator heuristics.
+            CHECK(ggml_nbytes(fs.glu) == ggml_nbytes(x), "%s: alias size mismatch", label);
+            void * saved = fs.glu->data;
+            fs.glu->data = x->data;
+            const auto aliased = run(fs);
+            fs.glu->data = saved;
+            ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+            CHECK(aliased == r_ref, "%s: fused GLU with a recycled activation differs", label);
+            ok = ok && aliased == r_ref;
+        }
 
         // poison gate's node-1 part: only GLU rows in R_1 change
         size_t  sz = 0, d1 = 0, o1 = 0;
@@ -392,7 +483,7 @@ static bool run_moe_ffn(const env & E, bool clamp, int64_t n_embd, int64_t n_ff,
             diff_rows(r_p.first, r_ref.first, n_ff, r0, r1, &d1, &o1);
             memcpy(p1, keep.data(), sz);
             const auto r_back = run(fs);
-            const bool pok = d1 > 0 && o1 == 0 && r_back == r_ref;
+            const bool pok = (route == routing::skip_all ? d1 == 0 : d1 > 0) && o1 == 0 && r_back == r_ref;
             CHECK(pok, "%s: poison gate node 1 rows [%lld,%lld): %zu glu values changed, %zu outside; restore ok=%d", label,
                   (long long) r0, (long long) r1, d1, o1, r_back == r_ref);
             ok = ok && pok;
@@ -483,6 +574,20 @@ int main(int argc, char ** argv) {
 
     // plain types (vec_dot path; Q4_K with >= 8 tokens per expert takes the tiled path) and MXFP4 (SNB R4 repack)
     const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4 };
+    if (argc == 5 && strcmp(argv[2], "--reject-id") == 0) {
+        for (ggml_type t : types) {
+            if (strcmp(argv[3], ggml_type_name(t)) == 0 && (strcmp(argv[4], "low") == 0 || strcmp(argv[4], "high") == 0)) {
+                run_mmid(E, t, 256, 64, 2, 1, 1, false, false,
+                         strcmp(argv[4], "low") == 0 ? routing::invalid_low : routing::invalid_high);
+                // Reaching this point means no assertion fired (or setup failed).
+                ggml_backend_free(E.be);
+                return 2;
+            }
+        }
+        fprintf(stderr, "unknown reject-id type or bound\n");
+        ggml_backend_free(E.be);
+        return 2;
+    }
     for (ggml_type t : types) {
         tally(run_mmid(E, t, 256, 256, 8, 2, 1));    // TG
         tally(run_mmid(E, t, 256, 320, 8, 6, 4));    // uneven split (320 rows), DSV4.1 n_used
@@ -500,9 +605,40 @@ int main(int argc, char ** argv) {
             tally(run_moe_ffn(E, clamp, 256, 256, 8, 6, 1));
             tally(run_moe_ffn(E, clamp, 256, 320, 8, 6, 4));
             tally(run_moe_ffn(E, clamp, 512, 256, 16, 8, 33));
+            tally(run_moe_ffn(E, clamp, 256, 64, 4, 4, 17, true));
         }
     } else {
         printf("  MoE FFN cases skipped: no sharding-aware MXFP4 repack in this build (needs AVX)\n");
+    }
+
+    // Cheap regression for speculative batches in the regular gate, with deliberate repeated
+    // ids (32 routed columns in a 16-token batch) and independently packed slot activations.
+    for (ggml_type t : types) {
+        const int64_t block = ggml_blck_size(t);
+        const int64_t K = block == 1 ? 256 : block == 32 ? 9 * block : 3 * block;
+        tally(run_mmid(E, t, K, 68, 2, 2, 16, true, true, routing::duplicate, true));
+    }
+
+    if (env_int("GGML_NUMA_SHARD_TEST_EDGES", 0)) {
+        for (ggml_type t : types) {
+            // Each expert exactly once, including the last expert in a large table. M=4 also
+            // creates empty leading shards on multi-node runs.
+            tally(run_mmid(E, t, 256, 4, 256, 1, 256, false, false, routing::each_once));
+            tally(run_mmid(E, t, 256, 4, 256, 8, 1, false, true, routing::skip));
+            tally(run_mmid(E, t, 256, 64, 2, 2, 17, true, false));
+            tally(run_mmid(E, t, 256, 64, 2, 1, 512, true, false));
+            tally(run_mmid(E, t, 256, 68, 4, 4, 16, false, false, routing::each_once, true));
+            tally(run_mmid(E, t, 256, 69, 4, 2, 17, false, true, routing::skip)); // plain tail fallback
+            tally(run_mmid(E, t, 256, 69, 4, 2, 16, false, true, routing::skip, true));
+            tally(run_mmid(E, t, 256, 64, 4, 2, 1, false, true, routing::skip_all));
+        }
+        if (E.r4) {
+            for (bool clamp : { true, false }) {
+                tally(run_moe_ffn(E, clamp, 64, 64, 4, 4, 16, false, routing::duplicate));
+                tally(run_moe_ffn(E, clamp, 64, 64, 4, 1, 512, false, routing::duplicate));
+                tally(run_moe_ffn(E, clamp, 64, 64, 4, 4, 1, false, routing::skip_all));
+            }
+        }
     }
 
     if (real) {
