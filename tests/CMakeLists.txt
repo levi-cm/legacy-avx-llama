@@ -233,6 +233,7 @@ llama_build(test-llama-archs.cpp)
 
 # speculative decoding: verification batch (n = 1 + n_draft) bit-identical to n = 1 decode (task 031); needs -m MODEL
 llama_build(test-spec-batch-invariance.cpp)
+llama_build(test-engram-mxfp8.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
@@ -385,6 +386,7 @@ llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
 # AVX1 element-wise / reduction kernels vs scalar references (task 017)
 llama_build_and_test(test-snb-tiny-ops.cpp LABEL "main behavior backend" LINK ggml)
+llama_build_and_test(test-mla-kshift.cpp LABEL "main behavior backend" LINK llama ggml)
 
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
@@ -410,10 +412,13 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     target_include_directories(test-barrier-hier PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
     llama_build_and_test(test-numa-repl.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-numa-shard.cpp LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-numa-repack.cpp LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-mxfp4-repack.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-q6_K-repack.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-iq4-q4_0-repack.cpp LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-mxfp4-moe-glu.cpp LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-q4k-repack.cpp   LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-mxfp8.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-q8k-snb.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-src1-pack-reuse.cpp  LABEL "main behavior"  LINK ggml)
@@ -517,6 +522,11 @@ endif()
 
 # NUMA placement planner (task 010): pure logic, synthetic tensor lists, no model files
 llama_build_and_test(test-numa-plan.cpp LABEL "main behavior" LINK llama-numa-plan-core)
+
+# Machine profile reader + tuning policy (task 033): pure logic on the committed profile fixtures
+# (tools/snb-tune/tests/fixtures/profiles), no model, no box.
+llama_build_and_test(test-tune-profile.cpp LABEL "main behavior" LINK llama-tune-profile-core
+    ARGS ${PROJECT_SOURCE_DIR}/tools/snb-tune/tests/fixtures/profiles)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)

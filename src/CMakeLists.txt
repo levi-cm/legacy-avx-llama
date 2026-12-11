@@ -69,6 +69,12 @@ add_library(llama-numa-plan-core STATIC llama-numa-plan.cpp)
 target_include_directories(llama-numa-plan-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features   (llama-numa-plan-core PRIVATE cxx_std_17)
 
+# Machine profile reader + tuning policy (task 033): also pure (profile + user flags -> settings),
+# so the policy is unit-tested without a model, a box or ggml.
+add_library(llama-tune-profile-core STATIC llama-tune-profile.cpp)
+target_include_directories(llama-tune-profile-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features   (llama-tune-profile-core PRIVATE cxx_std_17)
+
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
 target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})

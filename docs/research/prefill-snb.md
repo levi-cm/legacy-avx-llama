@@ -147,7 +147,8 @@ PP is compute-bound, so the NUMA design matters only through bytes that cross QP
 When it runs (`ggml_compute_forward_flash_attn_ext_pf_snb` in `ops.cpp`, else the per-row path):
 ≥ 17 query rows (spec-decoding verify batches ≤ 16 keep the n = 1 decode arithmetic, #27), K and V q8_0,
 Q f32, ≥ 2 query heads per K/V head, f16 mask with one head plane, no ALiBi, no softcap, no `kv_rows`, no
-indexed bias, not `use_ref`, AVX build. `GGML_FA_PREFILL_SNB=0` disables it;
+indexed bias, not `use_ref`, AVX build. **Default OFF since the M1 check** (end-to-end it moved logits further from an
+f32-KV run than the per-row path; see STATUS) — `GGML_FA_PREFILL_SNB=1` enables it;
 `GGML_FA_PREFILL_SNB_DEBUG=1` prints the shapes it takes.
 
 Debug switches for the numerics below (task 046), all off by default and all meant for `-t 1` runs:
@@ -334,15 +335,23 @@ at a few percent of the kernel, and it also lands at or below main in the table 
 | 5 | MXFP4 GEMM v2 (per-256 act. scales + int16 w-scales, +27 % on experts) | +8 / +7 / +6 % | — | high + **+5.9 % TG bytes** → blocked by rule 6a; not worth it | rejected |
 | 6 | indexer prefill as a GEMM (K row decoded once for all query rows, ~7.5 MAC/cycle) | +0.1 / +2.3 / +4.3 % | +0.2 / +3.1 / +5.6 % | medium | unowned (#16 follow-up) |
 | 7 | top-k by radix select | 0 | 0 | | not worth it |
-| 8 | prefix KV reuse across requests (`--cache-ram`, slot save/restore) | saves the whole prefix | saves the whole prefix | low (exists in the server) | verify only (follow-up) |
+| 8 | prefix KV reuse across requests (`--cache-ram`, slot save/restore) | saves the whole prefix | saves the whole prefix | low (exists in the server) | verified, #049 → `prefix-cache.md` |
 | 9 | HT for PP | ≤ few % (p0-bound loops) | ≤ few % | autotune | 033 |
 
 Prefix reuse: the DSV4 cache supports appending to a cached prefix and a short rollback (`seq_rm` with
 `p0 > pos_max`, or within `rs_max`), and the server has a RAM prompt cache (`--cache-ram`, off by
 default for decision models); arbitrary truncation inside the compressed history returns false and makes
 the server re-prefill. For an agent re-sending a growing conversation that is exactly the case that
-works, and it saves the entire prefix (minutes to hours at these PP rates) — it needs an end-to-end check
-on tiny DSV4.1/GLM models, not code.
+works, and it saves the entire prefix (minutes to hours at these PP rates).
+
+**Verified** (#049, `docs/research/prefix-cache.md`): on tiny `deepseek41` and `glm-dsa` the in-place
+append reproduces a from-scratch prefill of the same prompt byte for byte (saved slot states, 0 of
+204 752 / 167 572 bytes differ), and checkpoints, `--cache-ram` and slot files reuse the prefix too —
+only the suffix is evaluated (`timings.cache_n` = shared prefix). After generation the newest checkpoint
+takes over, so at most `n_batch + 4` tokens are re-prefilled: for a chat turn appending ~500 tokens to
+128K that is 516 instead of 131 072 tokens, i.e. the modelled 36.6 min (DSV4.1) / 3.7 h (GLM-5.3)
+prefill drops to seconds. `--cache-reuse` (K-shift) had to be disabled for the MLA/DSA caches: the
+shifted rows came out wrong (see that note).
 
 ## 10. Assumptions and what is not verified
 
