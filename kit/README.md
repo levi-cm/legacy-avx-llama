@@ -68,6 +68,21 @@ weight type, the barrier/idle share and the straggler share, per layer role. `RE
 summary; `tools/costmodel/calibrate.py` compares a profile with the cost model. `--no-profile`
 skips these runs.
 
+Stage 7 also checks real page placement. It loads the primary `--model` in replicate
+mode with Q8 KV and the configured slot count and context budget (3 × 128K by
+default), or uses the tiny smoke model at context 512. The kit runs a NUMA plan dry
+run and then starts a temporary, authenticated loopback server on an ephemeral
+port. After loading, it captures `/proc/<pid>/maps`, `/proc/<pid>/numa_maps` and,
+when installed, `numastat -p`, then stops the server.
+
+The NUMA page residency table in `REPORT.md` lists the plan's bytes, confirmed
+resident pages and off-plan pages by tensor class and Linux node. The counts use base
+pages and can include resident huge-page padding. Shared VMAs can limit attribution.
+The report shows how many additional pages may be involved when it cannot assign
+them to a class and node. Raw evidence is in `report/numa-maps/`. This check runs
+independently of `--no-profile` and is skipped with `--exec-prefix` because
+qemu-user exposes the emulator's host mappings.
+
 ### What to send back for calibration
 
 - Run the kit natively on the E5-4650 box with `--model` pointing to the GGUF you want to measure.
@@ -246,7 +261,7 @@ Do **not** use numbers from such a run as target performance (AGENTS.md, D30).
   `docs/research/target-hardware.md` §2.4/§5. Pure function of a raw directory, so the
   committed fixtures under `kit/tests/fixtures/` test it without hardware.
 * `kit/lib/report.py` — stage 9: redaction pass, then `REPORT.md`.
-* `kit/serve.sh` — the only thing that starts `llama-server`; reads `kit/server.env`.
+* `kit/serve.sh` — starts the configured server using `kit/server.env`.
 * `bash kit/tests/run-tests.sh` — shell/Python syntax, fixture tests for probes, redaction,
   exec-prefix rendering and GGUF headers, offline checks of the server arguments and API-key
   handling, and plain and prefixed dry runs that must write nothing. No hardware or build needed.
