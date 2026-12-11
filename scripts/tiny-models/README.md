@@ -260,3 +260,28 @@ the whole graph on an emulated Sandy Bridge.
   the KLD check on the real GGUF.
 * No performance conclusions of any kind: PCAlina is dev hardware (AGENTS.md), all timings in this
   directory are wall-clock only.
+
+## DeepSeek41 MXFP8 Engram end-to-end (task 072)
+
+The default task-003 F32 DeepSeek41 backbone has a 32-by-508 Engram table.
+Generate deterministic **external PLE-only shards** (the same layout as the
+separate table in D26); the backbone is identical for every case:
+
+```bash
+BASE=C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/models/tiny/tiny-deepseek41-f32.gguf
+python scripts/tiny-models/gen_engram_tiny.py --base "$BASE" --out tmp/engram
+bash scripts/snb-build.sh .dev/build-snb test-engram-mxfp8
+GGML_NUMA_FAKE_NODES=2 GGML_NUMA_TRACE=1 bash scripts/oracle-run.sh --sde --timeout 120 -- \
+    .dev/build-snb/bin/test-engram-mxfp8.exe "$BASE" tmp/engram
+```
+
+The stdlib generator writes its own MANIFEST.json (backbone and shard hashes).
+Type 44 and type 43 files have identical MXFP8 payloads; the F32 shard contains
+the independently decoded exact values. Three deliberately invalid shards cover
+truncation, excess payload and a non-block-aligned width. The test forces lazy
+reading (AUTO would not select tiny tables), checks the prefetch and repair logs,
+observes the actual GET_ROWS source buffer/type, and compares the gathered F32
+rows and every raw F32 logit through prompt and token-by-token decoding with
+NUMA off and two fake nodes. The fake-node run checks single-copy placement,
+not physical page locality. The full gate generates these small shards in its
+own log directory whenever the default F32 backbone is available.

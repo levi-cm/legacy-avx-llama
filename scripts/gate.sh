@@ -135,7 +135,7 @@ TESTS=(test-quantize-fns test-tiled-mulmat test-backend-ops test-moe-cache-ops
 SMOKE=(llama-cli llama-bench llama-server)   # tools that accept --version
 
 # model-backed tests (need a tiny same-arch GGUF, D29): speculative verification batch == n = 1 decode (task 031)
-MODEL_TESTS=(test-spec-batch-invariance)
+MODEL_TESTS=(test-spec-batch-invariance test-engram-mxfp8)
 TINY_DIR=${LAVX_TINY_DIR:-C:/Users/alina/levi-cm-projects/legacy-avx-llama/.dev/models/tiny}
 SPEC_MODEL="$TINY_DIR/tiny-deepseek41-f32-mxfp4-moe.gguf"
 
@@ -330,6 +330,18 @@ if [ "$QUICK" = 0 ]; then
     else
         record "test:test-spec-batch-invariance" SKIP 0 "no tiny model ($SPEC_MODEL)"
         say "test:test-spec-batch-invariance ${C_DIM}SKIP (no tiny model, set LAVX_TINY_DIR)${C_OFF}"
+    fi
+    ENGRAM_BASE="$TINY_DIR/tiny-deepseek41-f32.gguf"
+    if [ -f "$ENGRAM_BASE" ]; then
+        run_logged "$OUT/engram-fixtures.log" "$STEP_TIMEOUT" "${PYTHON:-python}" scripts/tiny-models/gen_engram_tiny.py --base "$ENGRAM_BASE" --out "$OUT/engram"
+        if [ "$RC" -eq 0 ]; then
+            GGML_NUMA_FAKE_NODES=2 GGML_NUMA_TRACE=1 run_test test-engram-mxfp8 "$ENGRAM_BASE" "$OUT/engram"
+        else
+            record "test:test-engram-mxfp8" FAIL "$MS" "fixture generation exit $RC"
+        fi
+    else
+        record "test:test-engram-mxfp8" SKIP 0 "no tiny model ($ENGRAM_BASE)"
+        say "test:test-engram-mxfp8 SKIP (no tiny model, set LAVX_TINY_DIR)"
     fi
     for t in "${SMOKE[@]}"; do
         run_test "$t" --version
