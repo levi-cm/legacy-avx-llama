@@ -3801,21 +3801,42 @@ struct ggml_cplan ggml_graph_plan(
                         // task 039: SNB prefill path for shared q8_0 K/V rows (fa-prefill-snb.h)
                         const size_t pf_snb = sizeof(float)*ggml_fa_pf_wsize(DK, DV)*n_tasks;
 
-                        // Q8_0 K/V decode with heads as columns (task 026): per-thread Q pack,
-                        // VKQ accumulators for n_q*GGML_FA_HC_MAX_HEADS heads, block scales
-                        size_t hc = 0;
-                        if (node->src[1]->type == GGML_TYPE_Q8_0 && node->src[2]->type == GGML_TYPE_Q8_0 &&
-                            DK % QK8_0 == 0 && DV % QK8_0 == 0) {
-                            hc = ggml_fa_q8_0_hc_thread_size(DK/QK8_0, DV/QK8_0,
-                                    MIN(node->src[0]->ne[1], GGML_FA_HC_MAX_Q), GGML_FA_HC_MAX_HEADS)*n_tasks;
-                        }
-
                         // task 037: sparse K/V set - one int32 column list of the visible mask columns per
                         // task, placed after the decode / heads-as-columns scratch of both kernels
                         const int64_t n_kv_max = ggml_get_op_params_i32(node, 4);
                         const size_t  cols     = n_kv_max > 0 ? sizeof(int32_t)*(n_kv_max + CACHE_LINE_SIZE_F32)*n_tasks : 0;
 
-                        cur += MAX(prefill, MAX(pf_snb, MAX(decode + cols, hc + cols)));
+                        // Q8_0 K/V decode with heads as columns (task 026): per-thread Q pack,
+                        // VKQ accumulators for n_q*h_blk heads, block scales, the task 037 column
+                        // lists and the KV-chunk partials shared by all threads (task 041)
+                        size_t hc = 0;
+                        if (node->src[1]->type == GGML_TYPE_Q8_0 && node->src[2]->type == GGML_TYPE_Q8_0 &&
+                            DK % QK8_0 == 0 && DV % QK8_0 == 0) {
+                            const int64_t n_q = node->src[0]->ne[1];
+                            const int64_t rk2 = node->src[0]->ne[2]/node->src[1]->ne[2];
+                            const int64_t rk3 = node->src[0]->ne[3]/node->src[1]->ne[3];
+                            const int64_t rv2 = node->src[0]->ne[2]/node->src[2]->ne[2];
+                            const int64_t rv3 = node->src[0]->ne[3]/node->src[2]->ne[3];
+                            // K and V must share their rows (see ggml_compute_forward_flash_attn_ext_q8_0_hc)
+                            const bool hc_ok = node->src[1]->ne[2] == node->src[2]->ne[2] &&
+                                               rk2 == rv2 && rk3 == rv3 &&
+                                               n_q >= 1 && n_q <= GGML_FA_HC_MAX_Q;
+                            const int64_t n_kv_cols = node->src[5] ? node->src[5]->ne[0] : node->src[1]->ne[1];
+                            const int h_blk = hc_ok ? ggml_fa_q8_0_hc_heads(rk2, (int) n_q, DV) : 0;
+                            if (h_blk > 0) {
+                                const int64_t hc_groups = node->src[1]->ne[2]*node->src[0]->ne[3];
+                                const int64_t hc_units  = ggml_fa_q8_0_hc_units(rk2, hc_groups, h_blk);
+                                const int64_t hc_max    = ggml_fa_q8_0_hc_max_units(rk2, hc_groups, DV);
+                                const int64_t hc_rows   = ggml_fa_q8_0_hc_kv_chunk_rows(n_kv_cols, hc_max, n_tasks);
+                                const int64_t hc_chunks = ggml_fa_q8_0_hc_kv_chunks(n_kv_cols, hc_rows);
+                                // the partials sit behind the thread scratch and the column lists
+                                const int64_t hc_cols = n_kv_max > 0 ? sizeof(int32_t)*(n_kv_max + CACHE_LINE_SIZE_F32) : 0;
+                                hc = ggml_fa_q8_0_hc_scratch_size(DK/QK8_0, DV/QK8_0, n_q, h_blk, hc_units,
+                                        hc_chunks, n_tasks, hc_cols);
+                            }
+                        }
+
+                        cur += MAX(prefill, MAX(pf_snb, MAX(decode + cols, hc)));
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {

@@ -17162,8 +17162,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // FLASH_ATTN_EXT: Q8_0 K/V decode with heads sharing one K/V row (task 026, heads as columns):
     // MLA latent rows as GLM-5.3 and DSV4.1 run them (hsk 576 = 512 latent + 64 rope, hsv 512, one
     // shared KV head for 64 or 128 q heads, V a view of K), plain MQA (64 q heads, 1 KV head) and
-    // narrow GQA groups. Decode rows (nb=1) and 3 q rows (parallel streams).
-    for (int kv : { 113, 512, 2048 }) {
+    // narrow GQA groups. Decode rows (nb=1) and 3 q rows (parallel streams). kv = 4096 spans 8 KV
+    // chunks of the range split (task 041, GGML_FA_HC_KV_CHUNK_ROWS = 512), which is the merge.
+    for (int kv : { 113, 512, 2048, 4096 }) {
         test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 64, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
         test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, kv, 1, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
         test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 64, 1}, kv, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));

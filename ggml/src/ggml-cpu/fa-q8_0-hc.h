@@ -34,6 +34,7 @@
 #include "ggml-common.h"
 #endif
 
+#include "common.h"          // GGML_FA_HC_PARTIAL_HDR: the partial layout this header expects
 #include "simd-fp16-snb.h"
 
 #include <math.h>
@@ -205,10 +206,12 @@ static inline void ggml_fa_q8_0_vmad_hc(int64_t nb, int n_q, int n_h, int64_t st
 }
 
 // Combine the per-KV-chunk online-softmax partials of one (query row, head) into one result (task
-// 041): partials[c] holds [M_c, S_c, VKQ_c[DV]] for chunk c, `stride` floats apart, oldest chunk
-// first. This is the log-sum-exp merge of the f16/f32 split path in ops.cpp
-// (ggml_flash_attn_ext_reduce_partials), vectorized: the same arithmetic, one 8-float group at a
-// time, and it leaves VKQ unnormalized (the caller scales by 1/S and writes the row).
+// 041): partials[c] holds [M_c, S_c, 8-2 pad, VKQ_c[DV]] for chunk c, `stride` floats apart, oldest
+// chunk first. The 8-float header keeps the VKQ block 32-byte aligned so the loop below is one
+// 256-bit load + one 256-bit store per 8 floats. This is the log-sum-exp merge of the f16/f32 split
+// path in ops.cpp (ggml_flash_attn_ext_reduce_partials), vectorized: the same arithmetic, one
+// 8-float group at a time, and it leaves VKQ unnormalized (the caller scales by 1/S and writes the
+// row).
 //
 // A chunk with S == 0 is skipped. That is not just a shortcut: it is what makes the result
 // independent of how many *trailing* chunks are empty, i.e. of the K/V tensor length beyond the
@@ -239,10 +242,11 @@ static inline void ggml_fa_q8_0_hc_merge_state(int64_t nb_v, int64_t n_chunks, c
         const __m256 vso = _mm256_set1_ps(so);
         const __m256 vsn = _mm256_set1_ps(sn);
 
+        const float * pc = p + GGML_FA_HC_PARTIAL_HDR;
         for (int64_t d = 0; d < DV; d += 8) {
-            const __m256 a = _mm256_mul_ps(_mm256_loadu_ps(VKQ + d), vso);
-            const __m256 b = _mm256_mul_ps(_mm256_loadu_ps(p + 2 + d), vsn);
-            _mm256_storeu_ps(VKQ + d, _mm256_add_ps(a, b));
+            const __m256 a = _mm256_mul_ps(*(const __m256 *) (VKQ + d), vso);
+            const __m256 b = _mm256_mul_ps(*(const __m256 *) (pc  + d), vsn);
+            *(__m256 *) (VKQ + d) = _mm256_add_ps(a, b);
         }
 
         s = s*so + p[1]*sn;

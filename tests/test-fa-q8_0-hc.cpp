@@ -22,7 +22,7 @@
 //   2. fully masked chunks - at the end, in the middle, or all of them - change nothing,
 //   3. chunked == single pass for the actual attention output (1e-5, different summation order).
 
-#include "fa-q8_0-hc.h"
+#include "fa-q8_0-hc.h"   // pulls in common.h: GGML_FA_HC_MAX_*/KV_CHUNK_ROWS/PARTIAL_HDR
 
 #include "ggml-impl.h"  // GGML_COMPUTE_FP16_TO_FP32/FP32_TO_FP16, the scalar reference
 
@@ -193,7 +193,7 @@ static void merge_partials_online(const merge_case & c, int64_t c0, int64_t c1, 
 
     p[0] = M;
     p[1] = S;
-    memcpy(p + 2, VKQ.data(), c.DV*sizeof(float));
+    memcpy(p + GGML_FA_HC_PARTIAL_HDR, VKQ.data(), c.DV*sizeof(float));
 }
 
 static void attn_ref(const merge_case & c, std::vector<float> & out) {
@@ -229,7 +229,7 @@ static void attn_ref(const merge_case & c, std::vector<float> & out) {
 // merge with the kernel and normalize
 static void merge_chunked(const merge_case & c, int64_t n_chunks, std::vector<float> & out) {
     const int64_t chunk_rows = (c.n_cols + n_chunks - 1)/n_chunks;
-    const int64_t p_stride   = 2 + c.DV;
+    const int64_t p_stride   = GGML_FA_HC_PARTIAL_HDR + c.DV;
 
     std::vector<float> partials((size_t) n_chunks*p_stride, 0.0f);
     for (int64_t ck = 0; ck < n_chunks; ++ck) {
@@ -298,13 +298,13 @@ static void test_merge(std::mt19937 & rng) {
 
             // 1. n_chunks == 1 reproduces the single-chunk accumulator bit for bit
             {
-                const int64_t p_stride = 2 + c.DV;
+                const int64_t p_stride = GGML_FA_HC_PARTIAL_HDR + c.DV;
                 std::vector<float> p(p_stride, 0.0f), got(c.DV, 0.0f);
                 merge_partials_online(c, 0, n_cols, p.data());
                 float M = 0.0f;
                 float S = 0.0f;
                 ggml_fa_q8_0_hc_merge_state(c.nb_v, 1, p.data(), p_stride, got.data(), &M, &S);
-                if (memcmp(got.data(), p.data() + 2, c.DV*sizeof(float)) != 0) {
+                if (memcmp(got.data(), p.data() + GGML_FA_HC_PARTIAL_HDR, c.DV*sizeof(float)) != 0) {
                     printf("  FAIL merge identity nb_v=%d n_cols=%lld: 1 chunk != the accumulator\n",
                            nb_v, (long long) n_cols);
                     n_fail++;
@@ -319,7 +319,7 @@ static void test_merge(std::mt19937 & rng) {
             //    the merge result is the one of the non-empty chunks only (this is what a longer
             //    K/V tensor of a speculative verification batch adds)
             {
-                const int64_t p_stride = 2 + c.DV;
+                const int64_t p_stride = GGML_FA_HC_PARTIAL_HDR + c.DV;
                 std::vector<float> a((size_t) 4*p_stride, 0.0f), b((size_t) 4*p_stride, 0.0f);
                 merge_partials_online(c, 0, n_cols/2, a.data() + 0*p_stride);
                 merge_partials_online(c, n_cols/2, n_cols, a.data() + 1*p_stride);
