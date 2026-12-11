@@ -9,6 +9,14 @@
 //
 //   test-spec-batch-invariance -m MODEL [-t N] [--n-max 5] [--steps 24] [--prompt 32] [--ctk q8_0] [--ctv q8_0]
 //                              [--fa auto|on|off] [--nextn] [--layer-inp L1,L2,..] [--trace]
+//                              [--numa replicate] [--one-batch]
+//   test-spec-batch-invariance --pin-expert-zero SOURCE DEST  (prepare a copy of the tiny mixed DSV4.1 fixture)
+//
+// --numa replicate reloads the model after the NUMA-off reference, then checks n=1 as well as n=2..n_max.
+// Run in separate processes for each GGML_NUMA_FAKE_NODES value: NUMA registration is process-global.
+// --one-batch is the short gate path: one full verification batch at each n, followed by a singleton
+// after rejecting all drafts. It reuses a context with cleared memory and reserves only the
+// batch size required by the test. The default still exercises repeated partial acceptance.
 //
 // --nextn / --layer-inp switch on, for the batch side only, the target-feature extraction the MTP (h_nextn rows,
 // unmasked, as draft-mtp sets it) and DSpark/DFlash (attention input of the listed layers) drafters need, so the
@@ -22,7 +30,9 @@
 
 #include "common.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "ggml.h"
+#include "gguf.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -31,11 +41,83 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace {
+
+// Prepare an independent, synthetic-only fixture with every token routed to
+// expert 0. This guarantees that n=5..16 exercises >4 columns of one expert
+// in a verification batch, including the fused gate/up path. Keep all other
+// quantized bytes and metadata unchanged; never modify the source GGUF.
+int pin_expert_zero(const char * source, const char * dest) {
+    if (strcmp(source, dest) == 0) {
+        fprintf(stderr, "fixture source and destination must differ\n");
+        return 2;
+    }
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(
+        gguf_init_from_file(source, {true, nullptr}), gguf_free);
+    if (!meta) {
+        return 2;
+    }
+    const int64_t arch = gguf_find_key(meta.get(), "general.architecture");
+    const int64_t layers = gguf_find_key(meta.get(), "deepseek41.block_count");
+    const int64_t experts = gguf_find_key(meta.get(), "deepseek41.expert_count");
+    const int64_t used = gguf_find_key(meta.get(), "deepseek41.expert_used_count");
+    if (arch < 0 || strcmp(gguf_get_val_str(meta.get(), arch), "deepseek41") != 0 ||
+        layers < 0 || experts < 0 || used < 0 ||
+        gguf_get_val_u32(meta.get(), layers) != 4 || gguf_get_val_u32(meta.get(), experts) != 8 ||
+        gguf_get_val_u32(meta.get(), used) != 1) {
+        fprintf(stderr, "expected the four-layer top-1 tiny DSV4.1 fixture\n");
+        return 2;
+    }
+    struct patch {
+        size_t offset;
+        std::vector<float> values;
+    };
+    std::vector<patch> patches;
+    for (int i = 0; i < 4; ++i) {
+        const std::string prefix = "blk." + std::to_string(i);
+        const int64_t gate = gguf_find_tensor(meta.get(), (prefix + ".ffn_gate_inp.weight").c_str());
+        const int64_t bias = gguf_find_tensor(meta.get(), (prefix + ".exp_probs_b.bias").c_str());
+        if (gate < 0 || bias < 0 ||
+            gguf_get_tensor_type(meta.get(), gate) != GGML_TYPE_F32 ||
+            gguf_get_tensor_type(meta.get(), bias) != GGML_TYPE_F32 ||
+            gguf_get_tensor_ne(meta.get(), gate)[0] != 256 ||
+            gguf_get_tensor_ne(meta.get(), gate)[1] != 8 ||
+            gguf_get_tensor_size(meta.get(), gate) != 256 * 8 * sizeof(float) ||
+            gguf_get_tensor_size(meta.get(), bias) != 8 * sizeof(float)) {
+            fprintf(stderr, "unexpected synthetic router shape/type at layer %d\n", i);
+            return 2;
+        }
+        // Equal unbiased router scores, strict unique top-1 after adding the bias.
+        const size_t base = gguf_get_data_offset(meta.get());
+        patches.push_back({base + gguf_get_tensor_offset(meta.get(), gate), std::vector<float>(256 * 8, 0.0f)});
+        patches.push_back({base + gguf_get_tensor_offset(meta.get(), bias), std::vector<float>(8, 0.0f)});
+        patches.back().values[0] = 1.0f;
+    }
+    std::error_code ec;
+    if (!std::filesystem::copy_file(source, dest, std::filesystem::copy_options::overwrite_existing, ec)) {
+        fprintf(stderr, "failed to copy fixture: %s\n", ec.message().c_str());
+        return 2;
+    }
+    std::fstream out(dest, std::ios::binary | std::ios::in | std::ios::out);
+    for (const auto & p : patches) {
+        out.seekp((std::streamoff) p.offset);
+        out.write(reinterpret_cast<const char *>(p.values.data()), (std::streamsize) (p.values.size() * sizeof(float)));
+    }
+    out.close();
+    if (!out) {
+        fprintf(stderr, "failed to write pinned-router fixture\n");
+        return 2;
+    }
+    printf("Pinned all four top-1 routers to expert 0: %s\n", dest);
+    return 0;
+}
 
 struct trace_rec {
     std::string name; // match key: names, with graph-position names (node_N / leaf_N) replaced by '?'
@@ -99,6 +181,8 @@ struct opts {
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool trace = false;
     bool nextn = false;
+    bool numa = false;
+    bool one_batch = false;
     std::vector<uint32_t> layer_inp;
 };
 
@@ -121,8 +205,9 @@ struct run_state {
 llama_context * make_ctx(llama_model * model, const opts & o, tracer * tr) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 512;
-    cp.n_batch         = 512;
-    cp.n_ubatch        = 512;
+    // Recurrent/DSV4 split_equal() requires n_ubatch > n_rs_seq + 1.
+    cp.n_batch         = o.one_batch ? std::max({32, o.n_max + 2, o.n_prompt - 1}) : 512;
+    cp.n_ubatch        = cp.n_batch;
     cp.n_seq_max       = 1;
     cp.n_threads       = o.threads;
     cp.n_threads_batch = o.threads;
@@ -171,6 +256,9 @@ int argmax(const std::vector<float> & v) {
 } // namespace
 
 int main(int argc, char ** argv) {
+    if (argc == 4 && strcmp(argv[1], "--pin-expert-zero") == 0) {
+        return pin_expert_zero(argv[2], argv[3]);
+    }
     opts o;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -213,25 +301,37 @@ int main(int argc, char ** argv) {
             }
         } else if (a == "--trace") {
             o.trace = true;
+        } else if (a == "--numa") {
+            if (std::string(next()) != "replicate") {
+                fprintf(stderr, "only --numa replicate is supported\n");
+                return 2;
+            }
+            o.numa = true;
+        } else if (a == "--one-batch") {
+            o.one_batch = true;
         } else {
             fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
         }
     }
-    if (o.model.empty() || o.n_max < 2) {
+    if (o.model.empty() || o.n_max < 2 || o.steps < 1 || (o.one_batch && o.steps < o.n_max) || o.n_prompt < 2 ||
+        o.n_prompt + o.steps > 512 || o.threads < 1) {
         fprintf(stderr, "usage: %s -m MODEL [-t N] [--n-max 5] [--steps 24] [--prompt 32] [--ctk T] [--ctv T] "
-                        "[--fa auto|on|off] [--nextn] [--layer-inp L1,L2,..] [--trace]\n", argv[0]);
+                        "[--fa auto|on|off] [--nextn] [--layer-inp L1,L2,..] [--trace] "
+                        "[--numa replicate] [--one-batch]\n", argv[0]);
         return 2;
     }
 
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
-        if (level >= GGML_LOG_LEVEL_WARN) {
+        if (level >= GGML_LOG_LEVEL_WARN || strstr(text, "numa-trace:") != nullptr ||
+            strstr(text, "NUMA weight replication on:") != nullptr) {
             fputs(text, stderr);
         }
     }, nullptr);
 
     llama_model_params mp = llama_model_default_params();
+    mp.use_extra_bufts = true;
     llama_model * model = llama_model_load_from_file(o.model.c_str(), mp);
     if (!model) {
         fprintf(stderr, "failed to load %s\n", o.model.c_str());
@@ -271,30 +371,65 @@ int main(int argc, char ** argv) {
         }
         tr_ref.enabled = false;
         ref.push_back(l[0]);
+        if (!std::all_of(l[0].begin(), l[0].end(), [](float x) { return std::isfinite(x); })) {
+            fprintf(stderr, "non-finite reference logits at step %d\n", s);
+            return 2;
+        }
         if (o.trace) {
             ref_trace.push_back(tr_ref.recs);
         }
         toks.push_back((llama_token) argmax(l[0]));
     }
     llama_free(ctx);
+    ctx = nullptr;
+
+    if (o.numa) {
+        // Nothing holds a weight or a threadpool from the first load when we enable placement.
+        llama_model_free(model);
+        llama_numa_init(GGML_NUMA_STRATEGY_REPLICATE);
+        const int replicas = ggml_backend_cpu_numa_repl_n_replicas();
+        const char * fake = getenv("GGML_NUMA_FAKE_NODES");
+        if (replicas < 2 || (fake && replicas != atoi(fake))) {
+            fprintf(stderr, "unexpected NUMA replica count: %d\n", replicas);
+            return 2;
+        }
+        printf("NUMA replicate: %d nodes, comparing against NUMA-off singleton logits\n", replicas);
+        model = llama_model_load_from_file(o.model.c_str(), mp);
+        if (!model) {
+            fprintf(stderr, "failed to reload NUMA model\n");
+            return 2;
+        }
+    }
 
     printf("model %s, n_vocab %d, threads %d, ctk %s, ctv %s, fa %s, steps %d, batch side: nextn %d, layer_inp %zu\n",
            o.model.c_str(), n_vocab, o.threads, ggml_type_name(o.ctk), ggml_type_name(o.ctv),
            llama_flash_attn_type_name(o.fa), o.steps, (int) o.nextn, o.layer_inp.size());
 
     int n_fail = 0;
-    for (int n = 2; n <= o.n_max; ++n) {
-        tracer tr;
-        ctx = make_ctx(model, o, &tr);
+    tracer tr; // stable address for the optional callback on the reused context
+    for (int n = o.numa ? 1 : 2; n <= o.n_max; ++n) {
+        tr = {};
+        // When NUMA is enabled we first check placement in isolation (n=1
+        // vs NUMA-off). Save those rows as the reference for the remaining
+        // comparisons so a placement mismatch cannot mask the batch result.
+        std::vector<std::vector<float>> numa_ref;
+        std::vector<std::vector<trace_rec>> numa_ref_trace;
+        if (ctx) {
+            llama_memory_clear(llama_get_memory(ctx), true);
+        } else {
+            ctx = make_ctx(model, o, &tr);
+        }
         if (!ctx) {
             fprintf(stderr, "failed to create context\n");
             return 2;
         }
-        if (o.nextn) {
+        if (n > 1 && o.nextn) {
             llama_set_embeddings_nextn(ctx, true, /*masked*/ false);
         }
-        for (const uint32_t lid : o.layer_inp) {
-            llama_set_embeddings_layer_inp(ctx, lid, true);
+        if (n > 1) {
+            for (const uint32_t lid : o.layer_inp) {
+                llama_set_embeddings_layer_inp(ctx, lid, true);
+            }
         }
         if (!decode(ctx, nullptr, toks, 0, o.n_prompt - 1, 0, false, nullptr, n_vocab)) {
             fprintf(stderr, "prompt decode failed\n");
@@ -305,16 +440,23 @@ int main(int argc, char ** argv) {
         std::string first_node;
         int s = 0;
         int accept_cycle = 0;
-        while (s < o.steps) {
-            const int nb = std::min(n, o.steps - s);
+        const bool short_run = o.one_batch && n > 1;
+        while (s < (short_run ? 2 : o.steps)) {
+            const int nb = short_run && s > 0 ? 1 : std::min(n, o.steps - s);
             const int i  = o.n_prompt - 1 + s;
             std::vector<std::vector<float>> l;
-            tr.enabled = o.trace && first_node.empty();
+            tr.enabled = o.trace && (n == 1 || first_node.empty());
             if (!decode(ctx, &tr, toks, i, nb, i, true, &l, n_vocab)) {
                 fprintf(stderr, "batch decode failed (n=%d, step %d)\n", n, s);
                 return 2;
             }
             tr.enabled = false;
+            if (n == 1) {
+                numa_ref.push_back(l[0]);
+                if (o.trace) {
+                    numa_ref_trace.push_back(tr.recs);
+                }
+            }
             ++batches;
             for (int j = 0; j < nb; ++j) {
                 ++rows;
@@ -374,12 +516,19 @@ int main(int argc, char ** argv) {
             }
             s += keep;
         }
-        llama_free(ctx);
+        if (!o.one_batch || n == o.n_max) {
+            llama_free(ctx);
+            ctx = nullptr;
+        }
         const bool ok = rows_bad == 0;
         n_fail += ok ? 0 : 1;
         printf("n=%d: %s  %d batches, %d/%d logit rows differ, %d argmax flips, max |diff| %.3g%s%s\n", n,
                ok ? "IDENTICAL" : "DIFFERENT", batches, rows_bad, rows, argmax_bad, max_abs,
                first_node.empty() ? "" : "\n     first differing node: ", first_node.c_str());
+        if (n == 1) {
+            ref = std::move(numa_ref);
+            ref_trace = std::move(numa_ref_trace);
+        }
     }
 
     llama_model_free(model);

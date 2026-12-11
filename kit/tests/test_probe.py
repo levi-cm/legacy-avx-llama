@@ -48,6 +48,19 @@ class TargetBox(unittest.TestCase):
         self.assertIn("E5-4650", cpu["model"])
         self.assertEqual(len(cpu["numa_cpu_lists"]), 4)
 
+    def test_unrestricted_affinity_not_flagged(self):
+        ids_ = ids(self.p)
+        self.assertEqual(self.p["kernel"]["cpus_allowed"], "0-63")
+        self.assertEqual(self.p["kernel"]["max_map_count"], 65530)
+        for wid in ("affinity_restricted", "mems_restricted", "max_map_count_low"):
+            self.assertNotIn(wid, ids_)
+
+    def test_cpu_list_len(self):
+        self.assertEqual(probe.cpu_list_len("0-7,32-39"), 16)
+        self.assertEqual(probe.cpu_list_len("3"), 1)
+        self.assertIsNone(probe.cpu_list_len(""))
+        self.assertIsNone(probe.cpu_list_len("x-y"))
+
     def test_numa_nodes_and_hops(self):
         numa = self.p["numa"]
         self.assertEqual(numa["source"], "numactl")
@@ -156,6 +169,16 @@ class MisconfiguredBox(unittest.TestCase):
 
     def test_flat_distance_flag(self):
         self.assertIn("numa_distance_flat", self.ids)
+
+    def test_restricted_affinity_flags(self):
+        # task 056: the kit ran under taskset/numactl/a cgroup: engine shrinks to the allowed nodes
+        self.assertEqual(self.p["kernel"]["cpus_allowed"], "0-7,32-39")
+        self.assertIn("affinity_restricted", self.ids)
+        self.assertIn("mems_restricted", self.ids)
+
+    def test_max_map_count_flag(self):
+        self.assertEqual(self.p["kernel"]["max_map_count"], 4096)
+        self.assertIn("max_map_count_low", self.ids)
 
     def test_every_warning_is_actionable(self):
         for w in self.p["warnings"]:

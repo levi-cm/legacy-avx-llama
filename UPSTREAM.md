@@ -24,3 +24,10 @@
   when it lands, compare the type id, block layout and `GGUF_QUANT_SIZES` and drop our copy if they
   match. Note the loader-side detection (the mislabeled file) is ours; #33316 only makes *newly
   converted* files carry type 44.
+- **Local server changes (D27 LAN exposure).** Re-apply or drop these when a server change is cherry-picked:
+  - task 013 (#5): `tools/server/server.cpp` `server_prepare_params` refuses a non-loopback bind without an API key
+    (`--no-api-key` to override); `common/arg.cpp` `--api-key`/`--api-key-file` strip whitespace, BOM and CRLF.
+  - task 078: `tools/server/server-http.cpp` compares API keys in constant time (`api_key_equal_ct`, every key
+    checked; upstream uses `std::find` = `std::string ==`, which stops at the first differing byte);
+    `tools/server/server.cpp` `server_hostnames_loopback_only` treats `127.x` as loopback only as a dotted IPv4
+    literal (a host *name* such as `127.example.com` used to pass as loopback). Upstream candidates, both small.

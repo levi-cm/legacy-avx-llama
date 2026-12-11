@@ -26,6 +26,7 @@ struct trace {
     ggml_type expected;
     std::vector<float> rows;
     int gathers = 0;
+    bool numa = false;
 };
 
 bool eval_cb(ggml_tensor * t, bool ask, void * opaque) {
@@ -41,8 +42,27 @@ bool eval_cb(ggml_tensor * t, bool ask, void * opaque) {
         auto buft = ggml_backend_buffer_get_type(src->buffer);
         require(buft != ggml_backend_cpu_numa_repl_buffer_type() &&
                 buft != ggml_backend_cpu_numa_repl_packed_buffer_type(), "Engram table was replicated");
-        printf("Engram GET_ROWS: %s, buffer %s, %lld values\n",
-               ggml_type_name(src->type), ggml_backend_buffer_name(src->buffer), (long long) ggml_nelements(t));
+        std::string parts;
+        if (tr.numa) {
+            // task 076: under --numa replicate the table is row-split by node (CPU_NUMA_ROWS), not interleaved x1;
+            // the node ranges are contiguous and cover every row exactly once
+            require(buft == ggml_backend_cpu_numa_rows_buffer_type() && buft != nullptr,
+                    "Engram table is not row-split by node (CPU_NUMA_ROWS)");
+            const int n = ggml_backend_cpu_numa_repl_n_replicas();
+            int64_t next = 0;
+            for (int k = 0; k < n; ++k) {
+                int64_t r0 = -1, r1 = -1;
+                const void * p = ggml_backend_cpu_numa_rows_part(src, k, &r0, &r1);
+                require(p != nullptr && r0 == next && r1 >= r0, "Engram node row ranges not contiguous");
+                require(p == (const char *) src->data + r0 * src->nb[1], "Engram node range address mismatch");
+                parts += " node" + std::to_string(k) + "=[" + std::to_string(r0) + "," + std::to_string(r1) + ")";
+                next = r1;
+            }
+            require(next == src->ne[1], "Engram node row ranges do not cover the table");
+        }
+        printf("Engram GET_ROWS: %s, buffer %s, %lld values%s\n",
+               ggml_type_name(src->type), ggml_backend_buffer_name(src->buffer), (long long) ggml_nelements(t),
+               parts.c_str());
         const size_t old = tr.rows.size();
         tr.rows.resize(old + ggml_nelements(t));
         ggml_backend_tensor_get(t, tr.rows.data() + old, 0, ggml_nbytes(t));
@@ -79,8 +99,8 @@ result run(const std::string & base, const std::string & shard, ggml_type type, 
     auto model = load(base, shard);
     require(bool(model), "valid model failed to load");
     if (numa) {
-        // task 067 (#53): the NUMA load plan keeps every weight resident (single-copy tensors interleaved across
-        // nodes), so lazy loading is turned off; the table must still be single-copy (checked in eval_cb)
+        // task 067 (#53): the NUMA load plan keeps every weight resident, so lazy loading is turned off; task 076:
+        // the table is single-copy and row-split by node (CPU_NUMA_ROWS, checked in eval_cb)
         require(logs.find("NUMA plan requires resident weights") != std::string::npos,
                 "NUMA load plan did not take over the Engram table");
     } else {
@@ -89,7 +109,7 @@ result run(const std::string & base, const std::string & shard, ggml_type type, 
     }
     require((logs.find("reading it as mxfp8") != std::string::npos) == mislabeled,
             "unexpected type repair log");
-    trace tr{type, {}, 0};
+    trace tr{type, {}, 0, numa};
     auto cp = llama_context_default_params();
     cp.n_ctx = 128;
     cp.n_batch = cp.n_ubatch = 8;
