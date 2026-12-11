@@ -60,6 +60,13 @@ def load_json(path):
         return json.load(f)
 
 
+def human_bytes(n):
+    n = float(n or 0)
+    if n >= 1e9:
+        return "%.2f GB" % (n / 1e9)
+    return "%.1f MB" % (n / 1e6)
+
+
 def fmt_table(header, rows):
     widths = [len(h) for h in header]
     for row in rows:
@@ -222,11 +229,11 @@ def report_text(result, args, nodes_from_profile):
                  % (build.get("threads"), barrier.get("mode"), barrier.get("groups"),
                     numa.get("nodes"), numa.get("replicas"),
                     " (fake)" if numa.get("replicas_fake") else ""))
-    layouts = ", ".join("%s %.2f GB" % (l.get("name"), float(l.get("bytes") or 0) / 1e9)
+    layouts = ", ".join("%s %s" % (l.get("name"), human_bytes(l.get("bytes")))
                         for l in (build.get("layouts") or []))
     if layouts:
         lines.append("  weight layouts: %s" % layouts)
-    repack = ", ".join("%s %.2f GB" % (r.get("type"), float(r.get("bytes") or 0) / 1e9)
+    repack = ", ".join("%s %s" % (r.get("type"), human_bytes(r.get("bytes")))
                        for r in (build.get("repack_types") or []))
     if repack:
         lines.append("  repacked types: %s" % repack)
