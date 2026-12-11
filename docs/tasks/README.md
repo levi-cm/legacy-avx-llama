@@ -178,15 +178,15 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 080 | glm-latent-norm-eps | model | (077 #67) — Opus | merged #72 |
 | 081 | q8_0-r4-3d-wo-a | M3 | (020 #32, 043 #69, 040 #42) — Opus | merged #73 |
 | 082 | fa-decode-vacc | M2 | — Astra | merged #75 |
-| 083 | q4k-gemv-gcc | M2 | — Astra | gating #86 |
+| 083 | q4k-gemv-gcc | M2 | — Astra | merged #86 |
 | 084 | glm-mtp-indexer | M2 | — Astra | PR #92 |
 | 085 | threadpool-stress | M2 | — Astra | PR #76 |
-| 086 | kv-long-context | M2 | — Astra | gating #89 |
+| 086 | kv-long-context | M2 | — Astra | merged #89 |
 | 087 | linux-gate-athlon | infra | — Astra | merged #84 |
 | 088 | kit-calibration | analysis | — Astra | merged #82 |
 | 089 | gate-wall-time | infra | — Astra | open |
 | 090 | upstream-scan-2 | infra | — Astra | merged #80 |
-| 091 | glm-prefill-sparse | M3 | — Astra | gating #90 |
+| 091 | glm-prefill-sparse | M3 | — Astra | merged #90 |
 | 092 | ht-thread-policy | analysis | — Astra | merged #81 |
 | 093 | serving-determinism | M2 | — Astra | PR #88 |
 | 094 | drafter-numa | M2 | — Astra | merged #78 |
@@ -194,7 +194,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 096 | mxfp4-gemv-gcc | M2 | — Sol | open |
 | 097 | margin-audit-2 | analysis | — Sol | merged #74 |
 | 098 | kit-numa-maps | M2 | — Sol | PR #79 (rebase) |
-| 099 | gate-coverage-map | M2 | — Sol | gating #87 |
+| 099 | gate-coverage-map | M2 | — Sol | merged #87 |
 | 100 | perf-budget-v3 | analysis | — Sol (D36 medium) | running |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode

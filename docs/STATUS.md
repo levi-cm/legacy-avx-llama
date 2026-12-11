@@ -28,6 +28,19 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-11 · **Train B merged: 083 (#86), 091 (#90), 086 (#89), 099 (#87)**. All four are Sol lanes that died on the
+  503; the orchestrator opened the PRs. Gate on main + all four PASS (SDE subset, graph-ref 12/12, numa-spec,
+  server-lan 108, linux-syntax).
+  - **083**: GCC Q4_K R4 four-column GEMV split into low- and high-nibble passes, with no vector spills. GCC uiCA
+    459 → 396 cycles per 4×256 weights (−14 %); vector stack stores 260 → 0. MSVC keeps its old loop: the split loop was
+    worse there (426 vs 497).
+  - **091**: GLM sparse prefill shares one column list per hinted mask row across head blocks. At 8K prefix with a
+    127-row ubatch, the default Q8 path scans 1.08 M instead of 2.15 M mask cells, and the per-row fallback 1.07 M
+    instead of 68.7 M. The accumulation order is unchanged (logits byte-identical).
+  - **086**: long-context KV regressions to position 16 382 on DSV4.1, GLM-DSA and plain Q8_0 KV (checkpoint replay,
+    sequence isolation, ubatch equivalence), plus the NUMA KV test at the 512-row chunk grid and the 65 536-column limit.
+  - **099**: `docs/research/gate-coverage.md` maps every gate step to the kernels and paths it covers; `tbo.sh` and
+    test-backend-ops cases fill the gaps it found.
 - 2026-12-11 · **079 merged (#71)** (Opus), server request limits on by default:
   - `-n` is a hard cap; a request's `max_tokens` / `n_predict` can only lower it (`-n -1` keeps the old behaviour);
   - `--n-probs-max` (default 20) clamps `n_probs` / `logprobs`;
