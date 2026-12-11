@@ -54,7 +54,7 @@ namespace {
 
 class snb_q8_0_tensor_traits;
 snb_q8_0_tensor_traits & snb_q8_0_traits();
-const void * snb_q8_0_traits_ptr();
+void * snb_q8_0_traits_ptr();
 
 }  // namespace
 
@@ -262,8 +262,8 @@ snb_q8_0_tensor_traits & snb_q8_0_traits() {
 }
 
 // the address init_tensor stores in `extra` (as void *, via the base class pointer like every extra buffer type)
-const void * snb_q8_0_traits_ptr() {
-    return (const void *) static_cast<ggml::cpu::tensor_traits *>(&snb_q8_0_traits());
+void * snb_q8_0_traits_ptr() {
+    return (void *) static_cast<ggml::cpu::tensor_traits *>(&snb_q8_0_traits());
 }
 
 class snb_q8_0_extra_buffer_type : public ggml::cpu::extra_buffer_type {
@@ -319,7 +319,7 @@ static bool snb_q8_0_tensor_enabled(const ggml_tensor * tensor) {
 
 static enum ggml_status ggml_backend_cpu_snb_q8_0_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     // The layout needs (k, nrows) only, so there is no per-tensor state; `extra` marks "repack".
-    tensor->extra = snb_q8_0_tensor_enabled(tensor) ? (void *) snb_q8_0_traits_ptr() : nullptr;
+    tensor->extra = snb_q8_0_tensor_enabled(tensor) ? snb_q8_0_traits_ptr() : nullptr;
 
     static const char * trace = getenv("GGML_CPU_SNB_Q8_0_TRACE");
     if (trace != nullptr) {
