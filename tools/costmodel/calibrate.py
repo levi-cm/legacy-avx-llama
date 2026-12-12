@@ -105,6 +105,14 @@ def directory_report(args):
         print("Structure only: " + ", ".join(result["diagnostics"]))
     for note in result["notes"]:
         print(note)
+    if result.get("spec_depth_choices"):
+        spec = result["spec_depth_choices"]
+        print(f"\nModeled {spec['method']} depth by context ({spec['model']} {spec['profile']}, "
+              "using the short-prompt verification yield):")
+        print("\n".join(fmt_table(["Context", "Depth (0 = off)", "Modeled tokens/s", "Vs baseline"], [
+            [f"{row['context_tokens'] // 1024}K", row["depth"],
+             f"{row['modeled_tokens_per_second']:.2f}", f"{row['speedup_vs_baseline']:.3f}x"]
+            for row in spec["choices"]])))
     if result["constants"]:
         print("\n".join(fmt_table(["target constant", "prior", "fitted"], [
             [key, f"{v['prior']:.5g}", f"{v['fitted']:.5g}"]
