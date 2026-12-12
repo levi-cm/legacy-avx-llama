@@ -23,7 +23,7 @@ mkdir -p "$TMP"
 
 echo "== shell syntax =="
 for f in "$KIT/run.sh" "$KIT/serve.sh" "$KIT/lib/common.sh" "$KIT/lib/serving.sh" \
-         "$KIT/lib/probe_capture.sh" "$KIT/tests/run-tests.sh"; do
+         "$KIT/lib/probe_capture.sh" "$KIT/sysinfo.sh" "$KIT/tests/run-tests.sh"; do
     rel=${f#"$ROOT"/}
     if bash -n "$f"; then ok "bash -n $rel"; else bad "bash -n $rel"; fi
 done
@@ -35,7 +35,8 @@ else
     for f in "$KIT/lib/probe.py" "$KIT/lib/report.py" "$KIT/lib/gguf_info.py" \
              "$KIT/lib/numa_maps.py" "$KIT/tests/test_probe.py" "$KIT/tests/test_report.py" \
              "$KIT/tests/test_numa_maps.py" "$KIT/lib/spec_sweep.py" "$KIT/tests/test_spec_sweep.py" \
-             "$KIT/tests/gguf_fixture.py" "$KIT/tests/test_gguf_info.py"; do
+             "$KIT/tests/gguf_fixture.py" "$KIT/tests/test_gguf_info.py" \
+             "$KIT/lib/sysinfo.py" "$KIT/tests/test_sysinfo.py"; do
         rel=${f#"$ROOT"/}
         if "$PY" -m py_compile "$f"; then ok "py_compile $rel"; else bad "py_compile $rel"; fi
     done
@@ -74,8 +75,34 @@ else
         bad "spec sweep tests (see $TMP/test_spec_sweep.log)"
         tail -30 "$TMP/test_spec_sweep.log"
     fi
+    echo "== sysinfo JSON tests (task 108) =="
+    if "$PY" "$KIT/tests/test_sysinfo.py" >"$TMP/test_sysinfo.log" 2>&1; then
+        ok "$(grep -E '^Ran [0-9]+ tests' "$TMP/test_sysinfo.log" | tail -1) (sysinfo)"
+    else
+        bad "sysinfo tests (see $TMP/test_sysinfo.log)"
+        tail -30 "$TMP/test_sysinfo.log"
+    fi
     rm -rf "$KIT/lib/__pycache__" "$KIT/tests/__pycache__"
 fi
+
+echo "== sysinfo.sh --print-only (task 108, must write nothing) =="
+before=$(ls -A "$TMP" | wc -l)
+if out=$(cd "$TMP" && bash "$KIT/sysinfo.sh" --print-only 2>&1); then
+    ok "sysinfo.sh --print-only exited 0"
+else
+    bad "sysinfo.sh --print-only exited non-zero"
+fi
+for needle in 'dmidecode' 'edac' 'node-meminfo.txt' 'lshw -json' 'ipmitool sel' 'lib/sysinfo.py' 'lscpu'; do
+    if grep -qF -- "$needle" <<<"$out"; then ok "sysinfo --print-only prints '$needle'"; else
+        bad "sysinfo --print-only does not print '$needle'"; fi
+done
+if [ "$(ls -A "$TMP" | wc -l)" = "$before" ] && ! ls "$TMP"/sysinfo-*.json >/dev/null 2>&1; then
+    ok "sysinfo --print-only wrote nothing"
+else
+    bad "sysinfo --print-only wrote files"
+fi
+if bash "$KIT/sysinfo.sh" --help 2>&1 | grep -q -- '--redact'; then ok "sysinfo.sh --help lists --redact"; else
+    bad "sysinfo.sh --help"; fi
 
 echo "== run.sh --help =="
 if out=$(bash "$KIT/run.sh" --help 2>&1); then
