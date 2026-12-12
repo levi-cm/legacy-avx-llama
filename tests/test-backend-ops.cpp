@@ -11848,7 +11848,7 @@ struct test_flash_attn_ext_edge : public test_flash_attn_ext {
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
             } else if (strcmp(t->name, "s") == 0) {
-                if (strncmp(edge, "xfail_", 6) == 0) {
+                if (strncmp(edge, "disabled_sink_", sizeof("disabled_sink_") - 1) == 0) {
                     std::vector<float> data(ggml_nelements(t), -INFINITY);
                     ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
                 } else {
@@ -11861,15 +11861,19 @@ struct test_flash_attn_ext_edge : public test_flash_attn_ext {
     }
 
     double err(const float * a, const float * b, size_t n) override {
-        // A fully masked tensor with no value-bearing keys must produce exact
-        // zeros (also with finite sinks), not merely agree with use_ref's NaNs.
-        if (mask && visible == 0 && n == size_t(hsv*nh*nr23[0]*nb*nr23[1])) {
+        // Check the empty query rows for exact zeros, including when mixed with
+        // visible rows in the same graph.
+        const size_t query_size = hsv*nh*nr23[0];
+        if (mask && n == query_size*nb*nr23[1]) {
             for (size_t i = 0; i < n; ++i) {
-                if (a[i] != 0.0f || b[i] != 0.0f) {
+                const size_t q = i/query_size % nb;
+                if ((visible == 0 || q % 3 == 1) && (a[i] != 0.0f || b[i] != 0.0f)) {
                     return INFINITY;
                 }
             }
-            return 0.0;
+            if (visible == 0) {
+                return 0.0;
+            }
         }
         return test_flash_attn_ext::err(a, b, n);
     }
@@ -17457,13 +17461,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new fa_edge("pf_no_shared_heads", 96, 32, 1, 9, 17, 5, 0, true));
     test_cases.emplace_back(new fa_edge("pf_different_kv_groups", 96, 32, 6, 9, 17, 5, 0, true,
             1, 1, false, true, GGML_TYPE_Q8_0, false, 0, 0, 2));
-    // TODO(074): an all-masked row with a disabled (-inf) sink can compute
-    // exp(-inf - -inf). Keep the exact-zero checks opt-in until sink handling is fixed.
-    if (std::getenv("GGML_TEST_FA_EDGE_XFAIL")) {
-        test_cases.emplace_back(new fa_edge("xfail_disabled_sink_row", 96, 32, 1, 13, 1, 0, 3, true));
-        test_cases.emplace_back(new fa_edge("xfail_disabled_sink_hc", 96, 32, 5, 13, 1, 0, 3, true));
-        test_cases.emplace_back(new fa_edge("xfail_disabled_sink_pf", 96, 32, 3, 13, 17, 0, 3, true));
-    }
+    test_cases.emplace_back(new fa_edge("disabled_sink_row", 96, 32, 1, 13, 1, 0, 3, true));
+    test_cases.emplace_back(new fa_edge("disabled_sink_hc", 96, 32, 5, 25, 3, 9, 0, true));
+    test_cases.emplace_back(new fa_edge("disabled_sink_pf", 96, 32, 3, 13, 17, 5, 5, true));
+    test_cases.emplace_back(new fa_edge("disabled_sink_split_f16", 40, 72, 3, 513, 1, 0, 2, true,
+            1, 1, false, true, GGML_TYPE_F16));
+    test_cases.emplace_back(new fa_edge("disabled_sink_tiled_f16", 40, 72, 3, 65, 65, 5, 0, true,
+            1, 1, false, true, GGML_TYPE_F16));
 
     // FLASH_ATTN_EXT MMA, swizzled K/V tiles, power-of-two stride: nbatch_K2 = 32, 64, 128, 256.
     test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {8, 1}, 4096,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
