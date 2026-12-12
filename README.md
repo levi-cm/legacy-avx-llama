@@ -16,9 +16,9 @@
 
 > [!IMPORTANT]
 > Everything here was built and tested **in emulation**. It has never run on the real server.
-> If you own a Sandy Bridge-EP box, [one read-only command](#-try-it) already helps a lot.
+> If you own a Sandy Bridge-EP box, [one read-only command](#try-it) already helps a lot.
 
-## 🤔 Why
+## Why
 
 A used 4-socket server with 1 TB of DDR3 can hold frontier MoE models like **DeepSeek V4.1 Flash**
 and **GLM-5.3** entirely in RAM. But today's inference code is written for newer CPUs: it assumes
@@ -29,21 +29,21 @@ This fork is written for exactly one machine class:
 
 | | |
 |---|---|
-| 🖥️ **Server** | Cisco UCS C420 M3 (2012) or any similar 4-socket Sandy Bridge-EP box |
-| 🧠 **CPUs** | 4 × Xeon E5-4650: 32 cores / 64 threads, AVX1 (**no** AVX2, FMA, F16C, AVX-512) |
-| 💾 **Memory** | 1 TB DDR3-1333 ECC, 16 channels, 4 NUMA nodes × 256 GB (~120 GB/s in practice) |
-| 🐧 **OS** | Linux, CPU only |
+| **Server** | Cisco UCS C420 M3 (2012) or any similar 4-socket Sandy Bridge-EP box |
+| **CPUs** | 4 × Xeon E5-4650: 32 cores / 64 threads, AVX1 (**no** AVX2, FMA, F16C, AVX-512) |
+| **Memory** | 1 TB DDR3-1333 ECC, 16 channels, 4 NUMA nodes × 256 GB (~120 GB/s in practice) |
+| **OS** | Linux, CPU only |
 
-## 🧩 What's inside
+## What's inside
 
 | | |
 |---|---|
-| 🧮 **AVX1 kernels** | Hand-scheduled for Sandy Bridge (128-bit integer, 256-bit float, no FMA) for MXFP4, Q8_0, Q4_K, Q6_K, Q4_0, IQ4_NL and IQ4_XS, for both token generation and prompt processing |
-| 🗺️ **NUMA placement** | `--numa replicate`: dense weights copied to every socket, routed experts split by rows, KV cache per socket. Almost every read stays local |
-| 🔁 **Hierarchical sync** | Threads synchronize inside their socket first, then across sockets |
-| 🎯 **Sparse attention** | DeepSeek/GLM sparse (DSA) attention with a fused indexer, and Q8 KV flash attention for decode and prefill |
-| ⚡ **Speculative decoding** | DSpark drafts (DeepSeek) and MTP drafts (GLM); the output is bit-identical to normal decoding |
-| 🧰 **Field kit** | One script: probe → build → instruction scan → tests → tune → benchmark → server config → report |
+| **AVX1 kernels** | Hand-scheduled for Sandy Bridge (128-bit integer, 256-bit float, no FMA) for MXFP4, Q8_0, Q4_K, Q6_K, Q4_0, IQ4_NL and IQ4_XS, for both token generation and prompt processing |
+| **NUMA placement** | `--numa replicate`: dense weights copied to every socket, routed experts split by rows, KV cache per socket. Almost every read stays local |
+| **Hierarchical sync** | Threads synchronize inside their socket first, then across sockets |
+| **Sparse attention** | DeepSeek/GLM sparse (DSA) attention with a fused indexer, and Q8 KV flash attention for decode and prefill |
+| **Speculative decoding** | DSpark drafts (DeepSeek) and MTP drafts (GLM); the output is bit-identical to normal decoding |
+| **Field kit** | One script: probe → build → instruction scan → tests → tune → benchmark → server config → report |
 
 ```mermaid
 flowchart LR
@@ -64,18 +64,18 @@ flowchart LR
     A ~~~ B
 ```
 
-## ✅ Status
+## Status
 
 | | Status | How we know |
 |---|:---:|---|
-| Runs on Sandy Bridge instructions | ✅ | 620+ kernel tests under Intel SDE `-snb` emulation on every merge |
-| No AVX2/FMA in any binary | ✅ | Every binary is scanned instruction by instruction |
-| Same results as the reference | ✅ | Model graphs checked node by node against the publishers' code; speculative decoding bit-exact |
-| NUMA logic | ✅ | Tested with 2 and 4 emulated NUMA nodes |
-| Real-world speed | ❓ | **Not measured yet.** Modelled estimates only: see [the theoretical speed note](AGENTS.md#theoretical-speed-modelled-not-measured) |
-| Full-size models | ❓ | Only tiny test versions have run so far |
+| Runs on Sandy Bridge instructions | Proven | 620+ kernel tests under Intel SDE `-snb` emulation on every merge |
+| No AVX2/FMA in any binary | Proven | Every binary is scanned instruction by instruction |
+| Same results as the reference | Proven | Model graphs checked node by node against the publishers' code; speculative decoding bit-exact |
+| NUMA logic | Proven | Tested with 2 and 4 emulated NUMA nodes |
+| Real-world speed | Not yet | **Not measured yet.** Modelled estimates only: see [the theoretical speed note](AGENTS.md#theoretical-speed-modelled-not-measured) |
+| Full-size models | Not yet | Only tiny test versions have run so far |
 
-## 🚀 Try it
+## Try it
 
 ```bash
 git clone https://github.com/levi-cm/legacy-avx-llama
@@ -95,7 +95,7 @@ The step-by-step guide is [docs/OWNER-RUN.md](docs/OWNER-RUN.md). Please open an
 **Models:** DeepSeek V4.1 Flash and GLM-5.3 are the priorities. GGUF tensor types without a tuned
 kernel yet (for example Q5_K, which some `Q4_K_XL` mixes use) run on the regular llama.cpp code path.
 
-## 🤖 How it was built
+## How it was built
 
 This fork was written by many AI coding agents (Claude, GPT and DeepSeek) working in parallel.
 Every change passes the emulation gate below and a review before it is merged. None of them had
@@ -103,7 +103,7 @@ access to the real hardware, which is why a run on a real box is so valuable.
 
 ---
 
-## 🛠️ For developers
+## For developers
 
 The target server is not available. Code is built and tested on modern machines using
 instruction-set restricted emulation (Intel SDE `-snb`), static throughput models (uiCA,
@@ -177,7 +177,7 @@ scan ~15 s, SDE `test-backend-ops` subset ~5 min, `graph-ref-check` ~6 min,
 `linux-syntax-check` ~1.5 min; a cold build adds several minutes). ~13 min on the Athlon
 (2 min build, the qemu run of `test-quantize-fns` is ~10 min there).
 
-## 📄 License
+## License
 
 MIT, see [LICENSE](LICENSE). Built on [llama.cpp](https://github.com/ggml-org/llama.cpp) and
 ideas from [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), both MIT.
