@@ -13,17 +13,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
-
-// FA graph construction must reject unsupported V broadcast factors and short
-// mask/key extents before selecting either of the CPU kernels. Capture only the
-// synchronous constructor assertion; no work is dispatched for invalid graphs.
-#include <csetjmp>
-
+// Capture synchronous graph-construction assertions before any kernel dispatch.
 static std::jmp_buf fa_assert_jump;
 static const char * fa_assert_expected;
 static bool fa_assert_matched;
@@ -54,6 +50,10 @@ static bool test_fa_shape_contract() {
     ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 12, 4);
     // Independently broadcastable K/V head groups and padded masks are valid.
     bool ok = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f, 0.0f, 0.0f) != nullptr;
+    // Indexed attention uses the row-list length rather than the backing cache width.
+    ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 5, 1);
+    ggml_tensor * indexed_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 5, 4);
+    ok &= ggml_flash_attn_ext_rows(ctx, q, k, v, indexed_mask, rows, 1.0f, 0.0f, 0.0f) != nullptr;
     ggml_tensor * bad_v_heads = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 32, 9, 4, 1);
     ggml_tensor * bad_v_rows = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 32, 8, 3, 1);
     ggml_tensor * bad_m_keys = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 8, 3);

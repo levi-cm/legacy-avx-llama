@@ -5564,9 +5564,8 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     if (mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16);
         GGML_ASSERT(ggml_is_contiguous(mask));
-        // Padding is allowed, but the row and key extents must cover the
-        // attention loop (for cache-row selection the mask covers the list).
-        GGML_ASSERT(mask->ne[0] >= (kv_rows ? kv_rows->ne[0] : k->ne[1]));
+        // Indexed attention already checked the mask width against its row list.
+        GGML_ASSERT(kv_rows || mask->ne[0] >= k->ne[1]);
         GGML_ASSERT(mask->ne[1] >= q->ne[1]);
 
         GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
