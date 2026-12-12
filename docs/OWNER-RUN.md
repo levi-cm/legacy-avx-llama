@@ -13,7 +13,17 @@ git clone --depth 1 '<private-clone-url>' legacy-avx-llama
 cd legacy-avx-llama
 ```
 
-## 2. Run the field kit
+## 2. Save the system information
+
+Before anything else, save the machine's full hardware and RAM configuration as one JSON file. The script only reads: it changes nothing and installs nothing, and takes under a minute. Run it with sudo, because DIMM slots, the BMC sensors and event log and the kernel log need root.
+
+```bash
+sudo bash kit/sysinfo.sh
+```
+
+It prints a short summary (CPU, NUMA nodes, RAM, DIMM slots and speed, ECC, ECC error counts, known-bad settings) and writes `sysinfo-<host>-<time>.json` into the checkout. The file keeps serial numbers and the host name. To get a copy you can share, run `sudo bash kit/sysinfo.sh --redact`, and attach that file to the field report in step 6. `dmidecode`, `lshw`, `ipmitool`, `edac-util` and `lm-sensors` add detail when installed; each missing tool is recorded as such.
+
+## 3. Run the field kit
 
 Preview the commands, then run the kit. The preview ends with `Dry run finished: nothing was executed, no file was written.` The live run can prompt for sudo. The `--yes` flag approves apt installation of the build tools, NumPy and numactl.
 
@@ -22,7 +32,7 @@ bash kit/run.sh --yes --dry-run
 bash kit/run.sh --yes
 ```
 
-Use this in place of the live command above to include real-model benchmarks for a model that loads directly from its GGUF path. Substitute a readable path. For a DeepSeek release with a separate Engram table, use the standard kit run and pass the table to the server in step 4. The benchmark only accepts the main model path.
+Use this in place of the live command above to include real-model benchmarks for a model that loads directly from its GGUF path. Substitute a readable path. For a DeepSeek release with a separate Engram table, use the standard kit run and pass the table to the server in step 5. The benchmark only accepts the main model path.
 
 ```bash
 bash kit/run.sh --yes --model '/path/to/model.gguf'
@@ -37,10 +47,10 @@ bash kit/run.sh --yes --model '/path/to/model.gguf'
 | `[5/9] tests` | Look for `test-quantize-fns ok`, `CPU-vs-reference suite via scripts/tbo.sh --native-subset ok` and the quick gate result. |
 | `[6/9] tune` | `report/profile.json written`. The kit copies the profile to `kit/profile.json` for serving. |
 | `[7/9] bench` | Tiny-model smoke, NUMA self-check and per-op profiles. With a real model, compare prompt processing (pp) and token generation (tg), in tokens/s, across thread counts in `report/bench/{default,interleave,node0}.md`. A model larger than one node's RAM can fail the node-0 run. |
-| `[8/9] server` | Writes the LAN address, port and key to private `kit/server.env` (mode 600). Start the server yourself in step 4. |
+| `[8/9] server` | Writes the LAN address, port and key to private `kit/server.env` (mode 600). Start the server yourself in step 5. |
 | `[9/9] report` | The final `Report:` and `Upload:` lines give the Markdown and archive paths. |
 
-## 3. Check the report before serving
+## 4. Check the report before serving
 
 Open `report/REPORT.md`. Start with the stage table and **NUMA self-checks**. Each self-check cites its log. The dedicated tiny-model run is in `report/numa-check.log`. A successful four-node run prints these lines with the counts and barrier mode for that run.
 
@@ -64,7 +74,7 @@ The first line checks worker affinity. The second samples pages of bound regions
 | `test-quantize-fns FAILED` or `scripts/tbo.sh --native-subset FAILED` | Include `report/logs/05-tests.log` in the field report. |
 | `no LAN IPv4 found` | The generated config binds to loopback. Set `LLAMA_HOST` in `kit/server.env` to the box's LAN address before starting it. |
 
-## 4. Serve one model
+## 5. Serve one model
 
 Choose **one** foreground launch and substitute local model paths. Stop it with Ctrl+C before switching models or options. `--numa replicate` replicates eligible dense weights and row-shards routed experts across the four NUMA nodes. The wrapper reads the tuning profile when present and uses Q8_0 K/V caches. Keep port 8080 restricted to your LAN and share the key only with trusted clients.
 
@@ -99,6 +109,6 @@ curl -fsS -H @- "http://${LLAMA_HOST}:${LLAMA_PORT}/v1/models" <<<"Authorization
 
 While loading, health can return HTTP 503. When ready, expect `{"status":"ok"}` and a model ID in the list. Configure your LAN client's OpenAI base URL as `http://<lan-address>:8080/v1` and its API key from the private env file. An HTTP 401 on the model list means the bearer key is missing or incorrect.
 
-## 5. Send the field report
+## 6. Send the field report
 
-Review `report/REPORT.md` and the archive contents for site-specific paths or identifiers. Paste the Markdown into a **private repository issue** titled `Field report: <machine-label>` and attach `report/report.tar.gz` if generated. Include the model, quantization, launch flags and any server startup or NUMA warnings, with local identifiers removed. Send the report even if a stage failed. If the kit says redaction could not run, restore Python 3 and rerun before sharing. Keep `kit/server.env` and the client key private.
+Review `report/REPORT.md` and the archive contents for site-specific paths or identifiers. Paste the Markdown into a **private repository issue** titled `Field report: <machine-label>` and attach `report/report.tar.gz` if generated, plus the redacted `sysinfo-*.json` from step 2. Include the model, quantization, launch flags and any server startup or NUMA warnings, with local identifiers removed. Send the report even if a stage failed. If the kit says redaction could not run, restore Python 3 and rerun before sharing. Keep `kit/server.env` and the client key private.

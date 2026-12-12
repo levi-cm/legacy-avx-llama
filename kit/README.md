@@ -31,6 +31,25 @@ Nothing is written outside the checkout except the apt packages. If you want to 
 script would do first, run it once with `--dry-run` — it prints every command and changes
 nothing.
 
+## System information (JSON)
+
+`sudo bash kit/sysinfo.sh` saves the full system and RAM configuration as one JSON file
+(`sysinfo-<host>-<time>.json`, or `--out FILE`). It only reads and needs about a minute:
+
+* **RAM:** every DIMM slot with all its DMI fields (size, type, rank, rated and configured speed,
+  voltage, manufacturer, part and serial number), empty slots, memory arrays (ECC type, maximum
+  capacity), per-NUMA-node memory and huge pages, EDAC corrected/uncorrected error counters per DIMM.
+* **System:** CPU (lscpu, microcode, vulnerabilities, frequency/turbo, caches), NUMA distances, BIOS,
+  board and chassis (full `dmidecode`, `lshw`), kernel knobs and `vm.*` sysctls, BMC sensors and event
+  log (`ipmitool`), `lm-sensors`, hardware lines from the kernel log, disks, PCI devices, toolchain.
+* **Checks:** the kit's known-bad-setting rules (stage 1), plus ECC errors, mixed DIMM speeds or
+  parts and BMC memory/thermal events.
+* `raw` keeps every captured file verbatim; `availability` says which tool was missing or needed root.
+
+It does not collect network configuration. Without root, the DIMM, `lshw`, IPMI and kernel-log parts
+are marked as skipped. The file keeps serial numbers and the host name; `--redact` replaces them
+(same rules as the report). `--print-only` lists the commands and writes nothing.
+
 ## What it does
 
 | # | stage | what happens | rough time |
@@ -272,6 +291,8 @@ Do **not** use numbers from such a run as target performance (AGENTS.md, D30).
   `docs/research/target-hardware.md` §2.4/§5. Pure function of a raw directory, so the
   committed fixtures under `kit/tests/fixtures/` test it without hardware.
 * `kit/lib/report.py` — stage 9: redaction pass, then `REPORT.md`.
+* `kit/sysinfo.sh` + `kit/lib/sysinfo.py` — standalone system/RAM JSON (task 108); reuses the stage 1
+  capture and parser, and `kit/tests/test_sysinfo.py` tests it on fixtures.
 * `kit/serve.sh` — starts the configured server using `kit/server.env`.
 * `bash kit/tests/run-tests.sh` — shell/Python syntax, fixture tests for probes, redaction,
   exec-prefix rendering and GGUF headers, offline checks of the server arguments and API-key
