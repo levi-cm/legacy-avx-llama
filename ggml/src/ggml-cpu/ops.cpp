@@ -9431,6 +9431,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
             s += mv; // apply mask
 
+            if (s == -INFINITY && M == -INFINITY) {
+                continue;
+            }
+
             const float Mold = M;
 
             float ms = 1.0f; // upon new higher max val, scale VKQ and KQ sum with this value
@@ -9468,18 +9472,21 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         if (sinks && ic_start == 0) {
             const float s = ((float *)((char *) sinks->data))[h];
 
-            float ms = 1.0f;
-            float vs = 1.0f;
+            // A disabled sink leaves an empty chunk at (M, S) = (-inf, 0).
+            if (s != -INFINITY || M != -INFINITY) {
+                float ms = 1.0f;
+                float vs = 1.0f;
 
-            if (s > M) {
-                ms = expf(M - s);
-                M = s;
-                ggml_vec_scale_f32(DV, VKQ32, ms);
-            } else {
-                vs = expf(s - M);
+                if (s > M) {
+                    ms = expf(M - s);
+                    M = s;
+                    ggml_vec_scale_f32(DV, VKQ32, ms);
+                } else {
+                    vs = expf(s - M);
+                }
+
+                S = S*ms + vs;
             }
-
-            S = S*ms + vs;
         }
 
         if (write_partials) {
@@ -9857,6 +9864,11 @@ static void ggml_compute_forward_flash_attn_ext_q8_0_hc(
                 s += mv[t];
 
                 const float Mold = M[t];
+                if (s == -INFINITY && Mold == -INFINITY) {
+                    // This state contributes zero to the pending V update.
+                    kq[t] = 0.0f;
+                    continue;
+                }
 
                 float ms = 1.0f;
                 float vs = 1.0f;
@@ -9974,17 +9986,19 @@ static void ggml_fa_q8_0_hc_reduce(
         if (sinks) {
             const float s = ((const float *)((char *) sinks->data))[iq2];
 
-            float ms = 1.0f;
-            float vs = 1.0f;
+            if (s != -INFINITY || M != -INFINITY) {
+                float ms = 1.0f;
+                float vs = 1.0f;
 
-            if (s > M) {
-                ms = expf(M - s);
-                M = s;
-                ggml_vec_scale_f32(DV, VKQ, ms);
-            } else {
-                vs = expf(s - M);
+                if (s > M) {
+                    ms = expf(M - s);
+                    M = s;
+                    ggml_vec_scale_f32(DV, VKQ, ms);
+                } else {
+                    vs = expf(s - M);
+                }
+                S = S*ms + vs;
             }
-            S = S*ms + vs;
         }
 
         const float S_inv = S == 0.0f ? 0.0f : 1.0f/S;
@@ -10275,6 +10289,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             const float s = ((float *)((char *) sinks->data))[h];
 
             for (int tq = 0; tq < tile_rows; tq++) {
+                if (s == -INFINITY && M[tq] == -INFINITY) {
+                    continue;
+                }
                 float ms = 1.0f;
                 float vs = 1.0f;
 
@@ -10704,13 +10721,15 @@ static void ggml_fa_pf_exact_row(
     }
     if (sinks) {
         const double sv = (double) ((const float *) sinks->data)[iq2];
-        const double mnew = sv > M ? sv : M;
-        const double ms = exp(M - mnew);
-        const double vs = exp(sv - mnew);
-        for (int64_t c = 0; c < DV; ++c) {
-            out[c] *= ms;
+        if (sv != -INFINITY || M != -INFINITY) {
+            const double mnew = sv > M ? sv : M;
+            const double ms = exp(M - mnew);
+            const double vs = exp(sv - mnew);
+            for (int64_t c = 0; c < DV; ++c) {
+                out[c] *= ms;
+            }
+            S = S*ms + vs;
         }
-        S = S*ms + vs;
     }
     if (S != 0.0) {
         for (int64_t c = 0; c < DV; ++c) {

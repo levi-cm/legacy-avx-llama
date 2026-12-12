@@ -166,7 +166,7 @@ SUBSET=(
     # Sparse and indexed Q8_0 flash attention and the indexer's 16/17-query boundary.
     "sparse_attention;FLASH_ATTN_EXT,LIGHTNING_INDEXER;,snb_gate=1\$"
     # regex_search: avoid a leading .* (quadratic retries on nonmatching FA cases under SDE).
-    "flash_attn_edges;FLASH_ATTN_EXT;fa_edge=cheap_(empty_hc|hint_under|pf_boundary16|pf_offset),"
+    "flash_attn_edges;FLASH_ATTN_EXT;fa_edge=(cheap_(empty_hc|hint_under|pf_boundary16|pf_offset)|disabled_sink_(row|hc|pf)),"
     # GGML_OP_GET_ROWS: embedding lookup, one canonical row lookup per type
     "get_rows;GET_ROWS;^type=($TYPES),n=256,m=5,r=4,be1=1,be2=1,v=0,vs0=0,offset_cols=0\$"
     # norm / rope (per token, TG-critical)
