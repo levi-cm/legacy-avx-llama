@@ -460,10 +460,14 @@ static inline void ggml_fa_pf_run(
             }
             const __m256 mold = _mm256_load_ps(M + h0);
             const __m256 mnew = _mm256_max_ps(mold, mx);
-            const __m256 ms   = ggml_fa_pf_expf8(_mm256_sub_ps(mold, mnew)); // 0 on the first tile (mold = -inf)
+            // For an empty lane both maxima are -inf. Subtract zero there so
+            // the old sum and all tile scores receive zero weight.
+            const __m256 empty = _mm256_cmp_ps(mnew, _mm256_set1_ps(-INFINITY), _CMP_EQ_OQ);
+            const __m256 norm = _mm256_andnot_ps(empty, mnew);
+            const __m256 ms   = ggml_fa_pf_expf8(_mm256_sub_ps(mold, norm)); // 0 on the first tile (mold = -inf)
             __m256 sum = _mm256_setzero_ps();
             for (int k = 0; k < ntp; ++k) {
-                const __m256 p = ggml_fa_pf_expf8(_mm256_sub_ps(_mm256_load_ps(Sc + k*hp + h0), mnew));
+                const __m256 p = ggml_fa_pf_expf8(_mm256_sub_ps(_mm256_load_ps(Sc + k*hp + h0), norm));
                 _mm256_store_ps(Sc + k*hp + h0, p);
                 sum = _mm256_add_ps(sum, p);
             }
@@ -517,7 +521,7 @@ static inline void ggml_fa_pf_run(
                     o[i] *= ms;
                 }
                 l = l*ms + 1.0f;
-            } else {
+            } else if (s != -INFINITY || m != -INFINITY) {
                 l += expf(s - m);
             }
         }
