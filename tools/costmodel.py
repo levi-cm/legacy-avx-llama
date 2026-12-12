@@ -4576,6 +4576,11 @@ def m1_levers(model: Model, preset: str, target: dict) -> dict:
         "output_head_interleaved": tg(head_local=False),
         "fa_shared_sparse_setup": tg(share_sparse_setup=True),
         "indexer_fp32_ceiling": tg(index_rate=8),
+        # Task 107, Q8_0, 4096 MAC per key. Charge 16 head pairs per tile
+        # plus one conversion. See docs/research/indexer-inclusive-rates.md.
+        "indexer_task107_current": tg(index_rate=4096 / (226 * 16 / 6 + 43.5)),
+        "indexer_task107_gcc": tg(index_rate=4096 / (141.5 * 16 / 4 + 52)),
+        "indexer_task107_asm": tg(index_rate=4096 / (140 * 16 / 4 + 4 * 9.5)),
         "063_router": tg(barrier_savings=8*model.n_layers),
         "066_rmsnorm_pack": tg(barrier_savings=model.n_layers),
         "all_barriers_removed": tg(barrier_savings=base["barriers"]),
@@ -4588,6 +4593,10 @@ def m1_levers(model: Model, preset: str, target: dict) -> dict:
         "indexer_2x": pp(overrides={"indexer": 14.0}),
         "indexer_7_8mac": pp(overrides={"indexer": 7.8}),
         "indexer_fp32_ceiling": pp(overrides={"indexer": 8}),
+        # Four keys x two queries per pass, conversion shared by eight queries.
+        "indexer_task107_current": pp(overrides={"indexer": 4096 / (4 * 149.5 + 64 / 8)}),
+        "indexer_task107_gcc": pp(overrides={"indexer": 4096 / (4 * 138.75 + 52 / 8)}),
+        "indexer_task107_asm": pp(overrides={"indexer": 4096 / (4 * 138 + 4 * 9.5 / 8)}),
         "fa_2x_dot": pp(overrides={"fa_kq": 14.72, "fa_pv": 16.0}),
         "fa_fp32_ceiling_and_shared_dequant": pp(overrides={"fa_kq": 8, "fa_dequant_fraction": .5}),
         # Task 106 prototype: 128 MAC per 17.50 cycles (GCC, uiCA SNB).
