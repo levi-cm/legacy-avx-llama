@@ -2,14 +2,14 @@
 
 ## 1. Prepare the checkout and model
 
-Use the four-socket Xeon E5-4650 box with 1 TB RAM, running 64-bit Debian 12/13 or Ubuntu 22.04/24.04. You need Bash, Git, Python 3, a sudo-capable account, access to the private repository and the distro's apt repositories, and curl for the server checks. The probe runs before apt, so have `numactl` and `dmidecode` installed for the first topology and DIMM readings.
+Use the four-socket Xeon E5-4650 box with 1 TB RAM, running 64-bit Debian 12/13 or Ubuntu 22.04/24.04. You need Bash, Git, Python 3, a sudo-capable account, Internet access to GitHub and the distro's apt repositories, and curl for the server checks. The probe runs before apt, so have `numactl` and `dmidecode` installed for the first topology and DIMM readings.
 
 Allow about 3 GB of free disk for the build and kit, plus space for the model. The first DeepSeek V4.1 Flash configuration uses roughly 298 GB for the GGUF (MXFP4 routed experts, Q8 for the rest) and 203 GB for the MXFP8 Engram table. Keep the numbered model shards together and pass the first shard as the model path.
 
-Copy the clone URL from the private repository and substitute it below. Run the remaining commands from the checkout.
+Clone the repository, then run the remaining commands from the checkout.
 
 ```bash
-git clone --depth 1 '<private-clone-url>' legacy-avx-llama
+git clone --depth 1 https://github.com/levi-cm/legacy-avx-llama legacy-avx-llama
 cd legacy-avx-llama
 ```
 
@@ -111,4 +111,4 @@ While loading, health can return HTTP 503. When ready, expect `{"status":"ok"}` 
 
 ## 6. Send the field report
 
-Review `report/REPORT.md` and the archive contents for site-specific paths or identifiers. Paste the Markdown into a **private repository issue** titled `Field report: <machine-label>` and attach `report/report.tar.gz` if generated, plus the redacted `sysinfo-*.json` from step 2. Include the model, quantization, launch flags and any server startup or NUMA warnings, with local identifiers removed. Send the report even if a stage failed. If the kit says redaction could not run, restore Python 3 and rerun before sharing. Keep `kit/server.env` and the client key private.
+Review `report/REPORT.md` and the archive contents for site-specific paths or identifiers. Paste the Markdown into a **new issue in this repository** titled `Field report: <machine-label>` and attach `report/report.tar.gz` if generated, plus the redacted `sysinfo-*.json` from step 2. Include the model, quantization, launch flags and any server startup or NUMA warnings, with local identifiers removed. Send the report even if a stage failed. If the kit says redaction could not run, restore Python 3 and rerun before sharing. Keep `kit/server.env` and the client key private.
