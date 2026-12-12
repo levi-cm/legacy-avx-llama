@@ -34,7 +34,7 @@ if [ -z "$PY" ]; then
 else
     for f in "$KIT/lib/probe.py" "$KIT/lib/report.py" "$KIT/lib/gguf_info.py" \
              "$KIT/lib/numa_maps.py" "$KIT/tests/test_probe.py" "$KIT/tests/test_report.py" \
-             "$KIT/tests/test_numa_maps.py" \
+             "$KIT/tests/test_numa_maps.py" "$KIT/lib/spec_sweep.py" "$KIT/tests/test_spec_sweep.py" \
              "$KIT/tests/gguf_fixture.py" "$KIT/tests/test_gguf_info.py"; do
         rel=${f#"$ROOT"/}
         if "$PY" -m py_compile "$f"; then ok "py_compile $rel"; else bad "py_compile $rel"; fi
@@ -66,6 +66,13 @@ else
     else
         bad "NUMA maps tests (see $TMP/test_numa_maps.log)"
         tail -30 "$TMP/test_numa_maps.log"
+    fi
+    echo "== speculative depth sweep schema tests =="
+    if "$PY" "$KIT/tests/test_spec_sweep.py" "$TMP" >"$TMP/test_spec_sweep.log" 2>&1; then
+        ok "$(grep -E '^Ran [0-9]+ tests' "$TMP/test_spec_sweep.log" | tail -1) (spec sweep)"
+    else
+        bad "spec sweep tests (see $TMP/test_spec_sweep.log)"
+        tail -30 "$TMP/test_spec_sweep.log"
     fi
     rm -rf "$KIT/lib/__pycache__" "$KIT/tests/__pycache__"
 fi
@@ -479,6 +486,56 @@ EOS
     else
         has "$SVC/bad.log" "LLAMA_SLOTS must be a positive integer" "LLAMA_SLOTS=0 is rejected"
     fi
+fi
+
+echo "== speculative depth sweep dry runs =="
+if [ -n "$PY" ]; then
+    sweep_dry() {
+        local model=$1 log=$2
+        shift 2
+        bash "$KIT/run.sh" --dry-run --only bench --model "$model" --no-profile \
+            --bench-threads 1 --out "$TMP/sweep-dry" "$@" >"$log" 2>&1
+    }
+    for pair in "dspark deepseek41" "mtp glm"; do
+        method=${pair%% *}
+        model=${pair##* }
+        log=$TMP/sweep-$method.log
+        if ! sweep_dry "$SVC/tiny-$model.gguf" "$log" --exec-prefix "$PFX"; then
+            bad "$method sweep dry run failed"
+            continue
+        fi
+        has "$log" 'speculative depth sweep estimated ~' "$method sweep prints its time estimate"
+        grep 'spec sweep depth' "$log" >"$log.argv"
+        has "$log.argv" "LLAMA_API_KEY=<temporary> $PFX" "$method sweep isolates its API key and uses the prefix"
+        has "$log.argv" '-t 1 --threads-batch 1' "$method sweep uses one thread for the test"
+        has "$log.argv" '-np 1 -c 512 --host 127.0.0.1 --port 0 --metrics' "$method sweep uses one loopback slot and metrics"
+        has "$log.argv" '--spec-type none' "$method sweep runs a no-spec baseline"
+        for depth in 1 2 3; do
+            has "$log.argv" "--spec-type draft-$method --spec-draft-n-max $depth --spec-draft-p-min 0.5" \
+                "$method sweep passes depth $depth and the serving confidence cutoff"
+        done
+        if [ "$method" = dspark ]; then
+            has "$log.argv" '-md ' 'DSpark sweep passes the neighboring drafter'
+        else
+            lacks "$log.argv" '-md ' 'MTP sweep uses the integrated drafter'
+            has "$log.argv" '-ub 2048 -b 2048' 'MTP sweep uses the serving prefill batch'
+        fi
+    done
+    log=$TMP/sweep-skip.log
+    if sweep_dry "$SVC/tiny-deepseek41.gguf" "$log" --no-spec-sweep; then
+        has "$log" 'sweep skipped (--no-spec-sweep)' 'spec sweep honors the skip flag'
+        lacks "$log" 'spec sweep depth' 'skip flag launches no sweep servers'
+    else
+        bad "spec sweep skip dry run failed"
+    fi
+    log=$TMP/sweep-none.log
+    if sweep_dry "$SVC/tiny-glm-plain.gguf" "$log"; then
+        has "$log" 'sweep skipped (no drafter)' 'spec sweep skips GLM without MTP'
+        lacks "$log" 'spec sweep depth' 'no drafter launches no sweep servers'
+    else
+        bad "no-drafter dry run failed"
+    fi
+    if [ -e "$TMP/sweep-dry" ]; then bad "spec sweep dry run wrote files"; fi
 fi
 
 echo "== shellcheck (optional) =="

@@ -68,6 +68,16 @@ weight type, the barrier/idle share and the straggler share, per layer role. `RE
 summary; `tools/costmodel/calibrate.py` compares a profile with the cost model. `--no-profile`
 skips these runs.
 
+For DeepSeek V4.1 with a DSpark drafter or GLM with MTP blocks, stage 7 also measures
+draft depths 1, 2 and 3 against a no-spec baseline. Each depth runs three fixed
+prompts at 128 greedy generated tokens per prompt in one slot. The kit uses the serving
+thread counts unless `--bench-threads` is set, in which case it uses the last entry.
+The sweep uses an authenticated loopback server and stops it after each depth.
+`--bench-timeout` limits each depth, including the model load. See the estimated added
+time with `--dry-run` or opt out with `--no-spec-sweep`. `REPORT.md` shows the acceptance
+rate, accepted tokens per verification step, decode throughput and speedup. The report
+archive includes `spec-sweep.json` with the raw totals.
+
 Stage 7 also checks real page placement. It loads the primary `--model` in replicate
 mode with Q8 KV and the configured slot count and context budget (3 × 128K by
 default), or uses the tiny smoke model at context 512. The kit runs a NUMA plan dry
@@ -201,7 +211,7 @@ Use `--no-redact` if you need the raw values locally (then do not post the repor
 --model PATH          benchmark this GGUF in stage 7
 --tiny-model PATH     tiny GGUF for the stage-7 smoke test (no generator needed)
 --exec-prefix CMD     TEST-ONLY: run every built binary through CMD (e.g. a QEMU prefix)
---draft PATH          DSpark drafter GGUF for speculative decoding in stage 8
+--draft PATH          DSpark drafter GGUF for stages 7 and 8
                       (default: a *dspark*.gguf next to --model, or none)
 --skip-apt            never touch the package manager
 --out DIR             report directory (default: report/)
@@ -214,9 +224,10 @@ Use `--no-redact` if you need the raw values locally (then do not post the repor
 --test-jobs N         test-backend-ops workers (default: 4)
 --build-timeout SEC   default 3600
 --test-timeout SEC    default 1800
---bench-timeout SEC   default 900 per llama-bench run
+--bench-timeout SEC   default 900 per llama-bench run, sweep depth or NUMA snapshot
 --bench-threads LIST  default: nproc/8,nproc/4,nproc/2,nproc
 --bench-preset P      quick (pp512/tg32) or full (pp4096/tg128)
+--no-spec-sweep       skip the speculative depth sweep
 --profile-tokens N    decode tokens per per-op profile run (default: 32)
 --no-profile          skip the per-op profile runs
 --no-sudo             never use sudo (dmidecode and apt are skipped)
