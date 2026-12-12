@@ -4590,6 +4590,11 @@ def m1_levers(model: Model, preset: str, target: dict) -> dict:
         "indexer_fp32_ceiling": pp(overrides={"indexer": 8}),
         "fa_2x_dot": pp(overrides={"fa_kq": 14.72, "fa_pv": 16.0}),
         "fa_fp32_ceiling_and_shared_dequant": pp(overrides={"fa_kq": 8, "fa_dequant_fraction": .5}),
+        # Task 106 prototype: 128 MAC per 17.50 cycles (GCC, uiCA SNB).
+        # Reuse avoids one of two producers on eligible rows. Keep this as an
+        # optimistic sensitivity because the prototype fell below the 1% gate.
+        "fa_task106_measured_prototype": pp(overrides={"fa_kq": 128 / 17.50, "fa_dequant_fraction": .5}),
+        "fa_task106_reuse_only": pp(overrides={"fa_dequant_fraction": .5}),
         "q6_plain_parity": pp(overrides={"q6_k": 5.68}),
     }
     return {
