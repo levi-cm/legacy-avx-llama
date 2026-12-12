@@ -28,6 +28,11 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-12 · **106 stopped under the 1 % rule (#100, analysis only, merged)**. Sharing the decoded Q8_0 K/V tile across the two
+  32-head FA prefill units plus the measured KQ schedule (128 MAC / 17.50 cycles, GCC uiCA) models +0.48 % GLM PP at 128K/U512, and
+  reuse alone +0.56 % (ceiling was +1.62 %). Kernel unchanged; the cost model keeps both as sensitivities
+  (`docs/research/fa-prefill-dequant-reuse.md`). Owner Q-20261212-10: keep going through the small levers, 1 worker; GPT sub-agents
+  now run on `gpt-6.3-astra` only (owner rule 2026-12-12). Next: 107 (indexer PP + TG, an inclusive static proof first).
 - 2026-12-12 · **104 merged (#98)** (Sol): FA returns exact zeros for a fully masked row with a disabled (−inf) sink in the per-row, Q8_0
   heads-as-columns (incl. split-KV merge) and Q8_0 prefill paths; rows with visible keys unchanged (tiny DSV4.1 / GLM logits
   byte-identical). The three former xfail cases are in the SDE subset (624 cases). Gate on main + #98 PASS.
