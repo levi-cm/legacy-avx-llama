@@ -22,7 +22,7 @@ bash kit/run.sh --yes
 `--yes` only means "yes, install the apt packages". When it is done it prints the two files
 that matter:
 
-* `report/REPORT.md` — read it, then **paste it into a new issue** in the private repo
+* `report/REPORT.md` — read it, then **paste it into a new issue** in this repo
   (`levi-cm/legacy-avx-llama`). The issue title should be `Field report: <machine>`.
 * `report/report.tar.gz` — **attach it to the same issue** (logs, raw probe data, bench
   results). It does not contain the API key.
@@ -117,7 +117,7 @@ qemu-user exposes the emulator's host mappings.
 - Run the kit natively on the E5-4650 box with `--model` pointing to the GGUF you want to measure.
   Use the default redaction and leave per-op profiling enabled. For a repeat run, use `--out`
   with a fresh directory so the archive contains measurements from that run.
-- Paste `report/REPORT.md` into the private field-report issue and attach the complete
+- Paste `report/REPORT.md` into the field-report issue and attach the complete
   `report/report.tar.gz` from the same run. The calibrator needs `kit-run.txt`, `probe.json`,
   `profile.json`, and the raw `op-profile/*.json` files. The archive also carries the unprofiled
   `bench/*.md` results and NUMA self-checks for interpreting the comparison.
