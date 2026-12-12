@@ -8,8 +8,29 @@ DDR3-1333, Linux. Goal: fastest batch-1 token generation + good prompt processin
 models (DeepSeek V4.1 Flash first, GLM-5.3), without quality loss. Background: `docs/research/`,
 owner decisions: `docs/DECISIONS.md`, upstream rules: `UPSTREAM.md`.
 
+## Theoretical speed (modelled, not measured)
+These numbers come from `tools/costmodel.py` and `docs/research/perf-budget-v3.md` (2026-12-12). **Nothing here has
+been measured on the target.** Quote them only as "modelled, unconfirmed until a run on the real hardware".
+
+| Token generation, 128K context, 32 threads | This fork | Stock llama.cpp, pages interleaved over all sockets | Stock, weights on one socket |
+|---|---|---|---|
+| DeepSeek V4.1 Flash | 7.77 t/s | 5.19 t/s → fork **≈ 1.5×** | ≈ 2.3 t/s → **≈ 3.3×** |
+| GLM-5.3 (Q4_K class) | 3.78 t/s | 2.83 t/s → fork **≈ 1.3×** | ≈ 1.3 t/s → **≈ 3×** |
+
+- **Range: about 1.3× to 3× faster token generation than stock llama.cpp,** depending on how stock is started.
+- The interleaved column is the cost model's `naive` placement (`numactl --interleave=all`). It is a lower bound for the
+  fork's advantage, because it gives stock this fork's kernel speed and cheaper synchronization.
+- The one-socket column is hand arithmetic, not a cost-model run: bytes per token ÷ one socket's ~30 GB/s.
+- Share of the memory-bandwidth ceiling: DeepSeek 83–85 %, GLM 74–83 %.
+- Prompt processing against stock is not modelled. A larger gap is expected but unquantified; a guess is ≥ 2×.
+  The fork's modelled prompt speed: DeepSeek 75–80 t/s, GLM 15–20 t/s.
+- Speculative decoding (DSpark, DeepSeek) adds 1.27–1.43× on top, depending on acceptance. GLM MTP adds 1.02–1.07×.
+- GGUF tensor types without a tuned SNB kernel, e.g. Q5_K, run on the regular path. Mixed quants such as `Q4_K_XL` then
+  gain less than these presets.
+
 ## Hard rules
-- **Private repo.** Never change visibility. Never push to any upstream/public remote.
+- **Public repo** (owner decision D37, 2026-12-12). Never push to an upstream remote (ggml-org/llama.cpp,
+  ik_llama.cpp, ...). Never commit secrets, real API keys, host credentials or personal data. Tests use fake keys only.
 - **Sandy Bridge ISA only:** AVX (256-bit float), SSE4.2, SSSE3, POPCNT, AES, PCLMUL.
   Forbidden in target code: AVX2, FMA, F16C, BMI1/2, LZCNT, MOVBE, AVX-512, AMX, VNNI.
   Integer SIMD is 128-bit only. No fp16 conversion instructions → use bf16/fp32 scales.
