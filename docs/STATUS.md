@@ -31,9 +31,12 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 - 2026-12-12 · **104 merged (#98)** (Sol): FA returns exact zeros for a fully masked row with a disabled (−inf) sink in the per-row, Q8_0
   heads-as-columns (incl. split-KV merge) and Q8_0 prefill paths; rows with visible keys unchanged (tiny DSV4.1 / GLM logits
   byte-identical). The three former xfail cases are in the SDE subset (624 cases). Gate on main + #98 PASS.
-- 2026-12-12 · **Task 105 started** (1 Sol lane, paced): the field kit measures speculative acceptance and speed per draft depth
-  (DSpark d1–3, MTP d1–3, no-spec baseline) so the owner's first box run brings the data for v3 lever 2 (+5–6 % in some acceptance
-  tiers).
+- 2026-12-12 · **105 merged (#99)** (Sol): with a drafter present (DSpark next to a `deepseek41` model, or GLM with MTP blocks) the kit's
+  bench stage sweeps draft depth 1/2/3 against a no-spec baseline. It uses `llama-server`, 1 slot, 3 fixed prompts (`kit/prompts/`), greedy, 128
+  tokens each; per-request timings are cross-checked with the server's draft counters. Per depth it reports acceptance, accepted
+  tokens per verify and tokens/s in REPORT.md and `spec-sweep.json`; `--no-spec-sweep` skips it. Calibration prints the depth the cost
+  model would pick at 4K/32K/128K; serving defaults unchanged until box data exists. Kit tests 138 ok, 7 calibration tests, selftest
+  PASS (Python + kit only, no compiled change).
 - 2026-12-12 · **074 merged (#97)** (Sol, rebased; supersedes #61). Adds 27 FA edge cases (chunk boundaries, empty and overflowing
   sparse lists, a broadcast mask across split-KV chunks, the 65 536 list cap, the prefill n = 16/17 threshold) and FLASH_ATTN_EXT shape
   contracts in `ggml.c` (V head broadcast, V/mask extents; all 30 tiny models build). Gate on main + #97 PASS. Follow-up: task 104 —
