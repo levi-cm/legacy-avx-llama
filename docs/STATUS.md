@@ -28,6 +28,11 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-12 · **107 stopped under the 1 % rule (#101, analysis only, merged)**, GPT 6.3 Astra. Inclusive DSA indexer loops (FP32 dot +
+  conversion + weighted-ReLU epilogue), GLM at 128K: PP +0.53 % (GCC prototype) / +0.64 % (hand schedule), TG +0.28 % / +0.51 %; both
+  below 1 %. Kernels unchanged; 6 cost-model sensitivities and `docs/research/indexer-inclusive-rates.md`. **The v3 small-lever list is
+  now exhausted**: the remaining items are below 1 % (FA prefill reuse, indexer, router/RMSNorm) or 0 % for the presets (Q6_K PP 6b).
+  The one large open lever, draft depth selection (+5–6 % in some acceptance tiers), waits on the kit's spec sweep (#99) from the box.
 - 2026-12-12 · **106 stopped under the 1 % rule (#100, analysis only, merged)**. Sharing the decoded Q8_0 K/V tile across the two
   32-head FA prefill units plus the measured KQ schedule (128 MAC / 17.50 cycles, GCC uiCA) models +0.48 % GLM PP at 128K/U512, and
   reuse alone +0.56 % (ceiling was +1.62 %). Kernel unchanged; the cost model keeps both as sensitivities
