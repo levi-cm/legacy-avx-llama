@@ -200,7 +200,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 102 | fa-decode-shared-sparse-setup | M2 | (066, 075) — Sol | merged #95 |
 | 103 | q8_0-r4-pp-schedule | M3 | (043, 081) — Sol | merged #96 |
 | 104 | fa-disabled-sink-empty-row | correctness | (074 #97) — Sol | merged #98 |
-| 105 | kit-spec-depth-bench | M2 kit | (085, 088, 093) — Sol | running |
+| 105 | kit-spec-depth-bench | M2 kit | (085, 088, 093) — Sol | merged #99 |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
