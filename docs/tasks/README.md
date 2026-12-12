@@ -169,7 +169,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 071 | numa-spec-invariance | M1/M2 | (031, 040, 060) — Codex | merged #60 |
 | 072 | engram-mxfp8-e2e | M1 | (005, 003) — Codex | merged #52 |
 | 073 | perf-budget-v2 | analysis | (064, all merged) — Codex | merged #56 |
-| 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | rebase running (v2, supersedes #61) |
+| 074 | fa-edge-review | review | (026, 039, 037, 046) — Codex | merged #97 |
 | 075 | mmid-edge-review | review | (008…060, 034) — Codex | merged #59 |
 | 076 | numa-plan-kv-engram | M2 | (055 #57, 067 #53) — Opus | merged #62 |
 | 077 | graph-reference-review | review | (all graph/fusion work) — Opus | merged #67 |
@@ -199,6 +199,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 101 | numa-local-output-head | M2 | (053, 062) — Sol | merged #94 |
 | 102 | fa-decode-shared-sparse-setup | M2 | (066, 075) — Sol | merged #95 |
 | 103 | q8_0-r4-pp-schedule | M3 | (043, 081) — Sol | merged #96 |
+| 104 | fa-disabled-sink-empty-row | correctness | (074 #97) | queued (D36 pacing) |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.

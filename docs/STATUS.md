@@ -28,6 +28,14 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-12 · **074 merged (#97)** (Sol, rebased; supersedes #61). Adds 27 FA edge cases (chunk boundaries, empty and overflowing
+  sparse lists, a broadcast mask across split-KV chunks, the 65 536 list cap, the prefill n = 16/17 threshold) and FLASH_ATTN_EXT shape
+  contracts in `ggml.c` (V head broadcast, V/mask extents; all 30 tiny models build). Gate on main + #97 PASS. Follow-up: task 104 —
+  a disabled (−inf) sink on a row with no visible key gives NaN in 3 paths (opt-in xfail tests).
+- 2026-12-12 · **Backlog clear: 0 open PRs.** Closed: #83 (089 gate wall time, moot under D35's 2 run slots; branch kept) and #77 (096
+  MXFP4 GCC spills, < 1 % end to end; branch kept). **Sol paused** until Codex usage is back on the D36 line (93 % left 3 h after the
+  refill; on track again ≈ 10:00). Queued: 104 (FA disabled-sink empty row). Speculative-depth selection (v3 lever 2) waits for field
+  acceptance data from the kit run on the box.
 - 2026-12-12 · **Train C merged: 084 (#92), 085 (#76), 093 (#88), 098 (#79)** (Sol; 093/098/085 rebased by Sol lanes after #71/#84/#85).
   Gate on main + all four PASS (after two fixes to the new serving-determinism step: it needs a numpy + pyyaml Python,
   now `.dev/pyenv` on PCAlina, AGENTS.md; SDE limit 300 s). Every other step passed in all three runs.
