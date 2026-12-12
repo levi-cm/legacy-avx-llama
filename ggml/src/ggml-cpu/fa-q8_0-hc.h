@@ -226,7 +226,7 @@ static inline void ggml_fa_q8_0_vmad_full(int64_t nb, int n_q, int n_h, int nh,
 // 8-float group at a time, and it leaves VKQ unnormalized (the caller scales by 1/S and writes the
 // row).
 //
-// A chunk with S == 0 is skipped. That is not just a shortcut: it is what makes the result
+// Skip chunks with S == 0 before rescaling: their maximum is -inf. This also makes the result
 // independent of how many *trailing* chunks are empty, i.e. of the K/V tensor length beyond the
 // unmasked columns, which is the batch-invariance contract of task 027/031 (a verification batch's
 // K/V tensor is longer than the n = 1 reference's). For the first contributing chunk the merge is
