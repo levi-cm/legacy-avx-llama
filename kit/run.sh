@@ -38,7 +38,7 @@ usage: bash kit/run.sh [options]
                         scripts/tiny-models/gen_tiny.py is in this tree)
   --exec-prefix CMD     TEST-ONLY: run every built binary through CMD, e.g.
                         "qemu-x86_64 -cpu SandyBridge" (default: empty, run directly)
-  --draft PATH          DSpark drafter GGUF for speculative decoding (stage 8; default: a
+  --draft PATH          DSpark drafter GGUF for stages 7 and 8 (default: a
                         *dspark*.gguf next to --model, or none)
   --skip-apt            never touch the package manager
   --out DIR             report directory (default: <repo>/report)
@@ -51,9 +51,10 @@ usage: bash kit/run.sh [options]
   --test-jobs N         test-backend-ops workers on this box (default: 4)
   --build-timeout SEC   hard limit for configure+build (default: 3600)
   --test-timeout SEC    hard limit for the quantize/ops test suites (default: 1800)
-  --bench-timeout SEC   hard limit per real-model bench and NUMA snapshot load (default: 900)
+  --bench-timeout SEC   hard limit per real-model bench, sweep depth or NUMA snapshot (default: 900)
   --bench-threads LIST  thread counts for llama-bench (default: nproc/8,nproc/4,nproc/2,nproc)
   --bench-preset P      quick (pp512/tg32) or full (pp4096/tg128), default: quick
+  --no-spec-sweep       skip the speculative depth sweep (stage 7)
   --profile-tokens N    decode tokens per per-op profile run (default: 32)
   --no-profile          skip the per-op profile runs (stage 7)
   --no-sudo             never use sudo (dmidecode and apt are skipped)
@@ -84,6 +85,7 @@ TEST_TIMEOUT=1800
 BENCH_TIMEOUT=900
 BENCH_THREADS=""
 BENCH_PRESET=quick
+SPEC_SWEEP=1
 PROFILE_TOKENS=32
 PROFILE_RUNS=1
 NO_SUDO=0
@@ -123,6 +125,7 @@ while [ $# -gt 0 ]; do
         --bench-threads=*) BENCH_THREADS=${1#*=} ;;
         --bench-preset) BENCH_PRESET=${2:-}; shift ;;
         --bench-preset=*) BENCH_PRESET=${1#*=} ;;
+        --no-spec-sweep) SPEC_SWEEP=0 ;;
         --profile-tokens) PROFILE_TOKENS=${2:-}; shift ;;
         --profile-tokens=*) PROFILE_TOKENS=${1#*=} ;;
         --no-profile) PROFILE_RUNS=0 ;;
@@ -756,6 +759,53 @@ print("tuning:", ", ".join(f"{k}={p[k]}" for k in ("threads_per_node","ht_tg","h
     st OK "report/profile.json written (schema ${schema:-?}${tuning:+; ${tuning#tuning: }})"
 }
 
+bench_spec_sweep() {
+    # Discard earlier sweep data when re-running the bench stage, including when skipped.
+    if ! is_dry; then
+        rm -f "$OUT/spec-sweep.json" || return 1
+    fi
+    if [ "$SPEC_SWEEP" = 0 ]; then
+        say "speculative depth sweep skipped (--no-spec-sweep)"
+        return 0
+    fi
+    serving_model_info "$MODEL" || return 0
+    serving_plan "$MODEL" 1 "$DRAFT"
+    local p_min
+    case $SERVING_SPEC_KIND in
+        dspark) p_min=$SERVING_DSPARK_P_MIN ;;
+        mtp) p_min=$SERVING_MTP_P_MIN ;;
+        *) say "speculative depth sweep skipped (no drafter)"; return 0 ;;
+    esac
+
+    local tuned threads batch
+    tuned=$(serving_profile_threads)
+    if [ -n "$BENCH_THREADS" ]; then
+        threads=${BENCH_THREADS##*,}
+        batch=$threads
+    else
+        threads=${tuned%% *}
+        batch=${tuned##* }
+    fi
+    threads=${threads:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}
+    serving_batch_args "$SERVING_FAMILY"
+    local -a args=("$PY" "$KIT_DIR/lib/spec_sweep.py" --out "$OUT" --timeout "$BENCH_TIMEOUT"
+                   --method "$SERVING_SPEC_KIND" --p-min "$p_min"
+                   --max-depth "$(serving_n_max_for 1 3)")
+    [ -n "$SERVING_DRAFT" ] && args+=(--draft "$SERVING_DRAFT")
+    if is_dry; then args+=(--dry-run); fi
+    args+=(-- ${KIT_EXEC_PREFIX_ARGS[@]+"${KIT_EXEC_PREFIX_ARGS[@]}"} "$BIN/llama-server"
+           -m "$MODEL" -t "$threads" --threads-batch "${batch:-$threads}"
+           "${SERVING_BATCH[@]+"${SERVING_BATCH[@]}"}")
+    if [ -f "$KIT_DIR/profile.json" ]; then
+        args+=(--tune-profile "$KIT_DIR/profile.json")
+    fi
+    if is_dry; then
+        "${args[@]}"
+    else
+        run "${args[@]}"
+    fi
+}
+
 stage_bench() {
     local notes=() warn=0
     local gen=$ROOT/scripts/tiny-models/gen_tiny.py
@@ -919,6 +969,13 @@ stage_bench() {
         notes+=("no --model: real-model bench skipped")
     fi
 
+    if ! bench_spec_sweep; then
+        warn=1
+        notes+=("speculative depth sweep failed (see report/spec-sweep/ and the bench log)")
+    elif [ -f "$OUT/spec-sweep.json" ]; then
+        notes+=("speculative depth sweep captured")
+    fi
+
     # Read a native server's NUMA residency after loading the real model (or the tiny fallback).
     # qemu-user's host VMAs do not describe the guest NUMA policy.
     local maps_model=${MODEL:-$tiny} maps_threads
@@ -1015,16 +1072,10 @@ bench_op_profile() {
     printf '%s %s\n' "$ok" "$bad"
 }
 
-stage_server() {
-    local env_file=$ROOT/kit/server.env
-    local host ip_fallback=0
-    local slots=$KIT_SLOTS per_slot=$KIT_CTX_PER_SLOT ctx draft=$DRAFT
-    local family=other arch="?" nextn=0 drafter_found_rc=0
-    # task 033: when the tune stage measured a thread count, the server env starts from it
-    # (threads_per_node x nodes for TG, and the PP number); otherwise nproc
-    local prof_threads="" prof_batch="" pt=""
+serving_profile_threads() {
+    # The serving thread counts are threads per node times nodes for TG and PP.
     if [ -f "$KIT_DIR/profile.json" ] && [ -n "$PY" ]; then
-        pt=$("$PY" - "$KIT_DIR/profile.json" <<'PYEOF' 2>/dev/null
+        "$PY" - "$KIT_DIR/profile.json" <<'PYEOF' 2>/dev/null
 import json, sys
 p = json.load(open(sys.argv[1]))
 t = p.get("tuning") or {}
@@ -1036,12 +1087,20 @@ else:
     per = t.get("pp_threads_per_node") or (2 * tpn if t.get("ht_pp") == 1 else tpn)
     print("%d %d" % (tpn * n, per * n))
 PYEOF
-)
-        if [ -n "$pt" ]; then
-            prof_threads=${pt%% *}
-            prof_batch=${pt##* }
-            logf "server env: threads from the machine profile (TG $prof_threads, PP $prof_batch)"
-        fi
+    fi
+}
+
+stage_server() {
+    local env_file=$ROOT/kit/server.env
+    local host ip_fallback=0
+    local slots=$KIT_SLOTS per_slot=$KIT_CTX_PER_SLOT ctx draft=$DRAFT
+    local family=other arch="?" nextn=0 drafter_found_rc=0
+    local prof_threads="" prof_batch="" pt=""
+    pt=$(serving_profile_threads)
+    if [ -n "$pt" ]; then
+        prof_threads=${pt%% *}
+        prof_batch=${pt##* }
+        logf "server env: threads from the machine profile (TG $prof_threads, PP $prof_batch)"
     fi
 
     # task 042: which model the server will serve decides the speculation and prefill presets; the

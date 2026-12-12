@@ -289,6 +289,28 @@ def bench_sections(out):
     return lines
 
 
+def spec_sweep_section(out):
+    sweep = load_json(os.path.join(out, "spec-sweep.json"))
+    if not sweep or sweep.get("schema") != "kit-spec-sweep/1":
+        return []
+
+    def cell(value, spec):
+        return "-" if value is None else format(value, spec)
+
+    lines = ["", "### Speculative depth sweep", "",
+             "%s, one slot, %d-token context, %d greedy tokens per prompt (%s). "
+             "Throughput uses generated tokens and decode time summed over the prompts."
+             % (sweep["method"], sweep["context_tokens"], sweep["tokens_per_prompt"],
+                ", ".join(sweep["prompts"])), ""]
+    lines += md_table(["Depth", "Acceptance rate", "Accepted tokens / verify step",
+                       "Tokens/s", "Speedup vs baseline"], [
+        ["0 (no spec)" if row["depth"] == 0 else str(row["depth"]),
+         cell(row["acceptance_rate"], ".2%"), cell(row["accepted_per_verify_step"], ".3f"),
+         "%.2f" % row["tokens_per_second"], "%.3fx" % row["speedup_vs_baseline"]]
+        for row in sweep["depths"]])
+    return lines + [""]
+
+
 def profile_section(out):
     path = os.path.join(out, "profile.json")
     if not os.path.isfile(path):
@@ -597,6 +619,7 @@ def build_report(args):
                  "`--model /path/to/model.gguf` to add TG/PP tables.")
         L.append("")
     L += bench_sections(out)
+    L += spec_sweep_section(out)
     L += op_profile_section(out)
     L.append("")
 
