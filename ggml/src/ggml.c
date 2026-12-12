@@ -5544,7 +5544,10 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     GGML_ASSERT(ggml_can_mul_mat(k, q));
     GGML_ASSERT(ggml_is_contiguous_rows(q));
     GGML_ASSERT(q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0);
-    // TODO: check if vT can be multiplied by (k*qT)
+    // V is indexed using its own query-head broadcast factor in the CPU
+    // fallback. Reject non-divisible groups instead of truncating that factor.
+    GGML_ASSERT(v->ne[2] > 0 && q->ne[2] % v->ne[2] == 0);
+    GGML_ASSERT(v->ne[1] >= k->ne[1]);
 
     if (kv_rows) {
         // k and v are shared by all q slices, kv_rows picks the rows of each slice
@@ -5561,7 +5564,9 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     if (mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16);
         GGML_ASSERT(ggml_is_contiguous(mask));
-        //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
+        // Indexed attention already checked the mask width against its row list.
+        GGML_ASSERT(kv_rows || mask->ne[0] >= k->ne[1]);
+        GGML_ASSERT(mask->ne[1] >= q->ne[1]);
 
         GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
         GGML_ASSERT(q->ne[3] % mask->ne[3] == 0);
