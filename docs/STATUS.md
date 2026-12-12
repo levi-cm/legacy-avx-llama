@@ -28,6 +28,11 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-12 · **109 merged (#103), D37: the repo is going public** (owner) so testers with the target hardware can run the kit.
+  - The README opens with a visual summary: badges, target, what's inside, a NUMA diagram, a status table and a 3-command try-it.
+  - AGENTS.md gains the note "Theoretical speed (modelled, not measured)": about 1.3× to 3× token generation vs stock llama.cpp.
+  - The guides drop the private-repo wording.
+  - Pre-publication scan of all branches: no secrets. Windows paths/host name of the dev PC remain in docs and history (owner's call).
 - 2026-12-12 · **108 merged (#102)**, owner request. `sudo bash kit/sysinfo.sh` saves the full system and RAM configuration as one
   JSON file. It is read-only and records:
   - every DIMM slot with all DMI fields, empty slots, ECC type, per-node memory and EDAC CE/UE counters per DIMM;

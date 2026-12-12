@@ -204,6 +204,7 @@ worktree a lane may write to, see `docs/tasks/003-tiny-models-kld.md`).
 | 106 | fa-prefill-dequant-reuse | M3 | (034, 051, 090) — Sol | stopped < 1 % (#100, analysis) |
 | 107 | indexer-inclusive-rates | M3 | (050, 055) — GPT 6.3 Astra | stopped < 1 % (#101, analysis) |
 | 108 | kit-sysinfo | M2 | (kit stage 1) — orchestrator | merged #102 |
+| 109 | public-readme | docs | (D37) — orchestrator | merged #103 |
 
 Oracle note: `test-backend-ops -b CPU` compares the CPU backend against its own reference mode
 (`use_ref`). Without `-b CPU` it skips CPU and tests nothing. Under SDE always filter with `-o`/`-p`.
