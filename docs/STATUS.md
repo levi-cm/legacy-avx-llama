@@ -28,6 +28,16 @@ D13: runs correctly on the target, AVX1-clean, NUMA-aware load, basic kernels + 
 ## Milestone: M0 (setup) → M1
 
 ### Done
+- 2026-12-12 · **108 merged (#102)**, owner request. `sudo bash kit/sysinfo.sh` saves the full system and RAM configuration as one
+  JSON file. It is read-only and records:
+  - every DIMM slot with all DMI fields, empty slots, ECC type, per-node memory and EDAC CE/UE counters per DIMM;
+  - full dmidecode/lshw, the CPU, NUMA and kernel knobs, IPMI sensors and event log, hardware lines from dmesg, disks, PCI and
+    the toolchain;
+  - the probe checks plus ECC, DIMM-mix and BMC-event checks, and every raw capture.
+  `--redact` makes a shareable copy. It is step 2 of `docs/OWNER-RUN.md`. Kit tests: 152 ok. Real run on the Athlon without root.
+  **Branch audit (owner request):** every merged PR's branch matches what was merged, and there are 0 open PRs. All other
+  unmerged branches are either pre-rebase copies of merged work or deliberate stops (055 via #62; 063, 066 and 096 < 1 %;
+  089 moot). main holds everything to test on the box. The 9 local-only branches were pushed as `archive/local-*` backups.
 - 2026-12-12 · **107 stopped under the 1 % rule (#101, analysis only, merged)**, GPT 6.3 Astra. Inclusive DSA indexer loops (FP32 dot +
   conversion + weighted-ReLU epilogue), GLM at 128K: PP +0.53 % (GCC prototype) / +0.64 % (hand schedule), TG +0.28 % / +0.51 %; both
   below 1 %. Kernels unchanged; 6 cost-model sensitivities and `docs/research/indexer-inclusive-rates.md`. **The v3 small-lever list is
