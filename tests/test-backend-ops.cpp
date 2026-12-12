@@ -11722,12 +11722,25 @@ struct test_flash_attn_ext : public test_case {
 };
 
 struct test_flash_attn_ext_sparse_decode : public test_flash_attn_ext {
-    test_flash_attn_ext_sparse_decode(int64_t kv, int64_t hint)
+    const bool broadcast_mask;
+
+    test_flash_attn_ext_sparse_decode(int64_t kv, int64_t hint, bool broadcast_mask = false)
         : test_flash_attn_ext(64, 32, 2, {9, 2}, kv, 1, true, true, 0, 0, GGML_PREC_F32,
-                             GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, true, hint, 32) {}
+                             GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, true, hint, 32),
+          broadcast_mask(broadcast_mask) {}
 
     std::string vars() override {
-        return test_flash_attn_ext::vars() + ",sparse_decode=1";
+        return test_flash_attn_ext::vars() + ",sparse_decode=1" + (broadcast_mask ? ",broadcast_mask=1" : "");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        if (broadcast_mask) {
+            ggml_set_name(out->src[3], "m_per_stream");
+            out->src[3] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv, nb);
+            ggml_set_name(out->src[3], "m");
+        }
+        return out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -11738,7 +11751,7 @@ struct test_flash_attn_ext_sparse_decode : public test_flash_attn_ext {
         // the 512-row grid. Several kept offsets in one chunk exercise an underreported hint.
         for (int64_t b = 0; b < m->ne[3]; ++b) {
             for (int64_t col : {3 + b, 7 + b, 8 + b, 510 + b, 511 + b, 512 + b, 1024 + b, 1026 + b}) {
-                if (col < kv && !(b == 1 && col >= 512 && col < 1024)) {
+                if (col < kv && !((broadcast_mask || b == 1) && col >= 512 && col < 1024)) {
                     data[b*kv + col] = ggml_fp32_to_fp16(0.125f*(col % 7 - 3));
                 }
             }
@@ -11766,6 +11779,99 @@ struct test_flash_attn_ext_sparse_prefill : public test_flash_attn_ext {
             ggml_flash_attn_ext_set_n_kv_max(out, 20);
         }
         return out;
+    }
+};
+
+// Lane 074: mask contents and the sparse hint are deliberately independent. The
+// standard sparse fixture derives its mask from the hint.
+struct test_flash_attn_ext_edge : public test_flash_attn_ext {
+    const char * edge;
+    const int64_t visible;
+    const bool v_offset;
+    const bool broadcast_mask;
+    const int64_t v_heads;
+
+    test_flash_attn_ext_edge(const char * edge, int64_t dk, int64_t dv, int64_t gqa,
+            int64_t kv, int64_t nq, int64_t visible, int64_t hint = 0,
+            bool sinks = false, int64_t streams = 1, int64_t mask_heads = 1,
+            bool v_offset = false, bool mask = true, ggml_type type = GGML_TYPE_Q8_0,
+            bool broadcast_mask = false, float alibi = 0, float softcap = 0, int64_t v_heads = 1)
+        : test_flash_attn_ext(dk, dv, 1, {gqa, streams}, kv, nq, mask, sinks, alibi, softcap,
+                GGML_PREC_F32, type, type, {0, 1, 2, 3}, false, v_offset, hint, 0, mask_heads),
+          edge(edge), visible(visible), v_offset(v_offset), broadcast_mask(broadcast_mask), v_heads(v_heads) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",fa_edge=" + edge + ",visible=" + std::to_string(visible);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        if (v_offset) {
+            // Unlike the normal MLA view, V starts one quant block into K.
+            // It must not be treated as the prefix of the dequantized K tile.
+            ggml_tensor * k = out->src[1];
+            GGML_ASSERT(hsv + ggml_blck_size(type_K) <= hsk);
+            out->src[2] = ggml_view_4d(ctx, k, hsv, kv, nh, nr23[1],
+                    k->nb[1], k->nb[2], k->nb[3], ggml_type_size(type_K));
+        }
+        if (v_heads != nh) {
+            out->src[2] = ggml_new_tensor_4d(ctx, type_V, hsv, kv, v_heads, nr23[1]);
+            ggml_set_name(out->src[2], "v_separate_heads");
+        }
+        if (broadcast_mask) {
+            out->src[3] = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+            ggml_set_name(out->src[3], "m");
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
+                for (int64_t b = 0; b < t->ne[3]; ++b) {
+                    for (int64_t h = 0; h < t->ne[2]; ++h) {
+                        for (int64_t q = 0; q < nb; ++q) {
+                            // Empty and nonempty rows share a graph; successive streams/head
+                            // planes select different columns. A nonempty decode row uses exactly
+                            // visible keys (including the tail of the mask scan).
+                            const int64_t count = nb > 1 && q % 3 == 1 ? 0 : visible;
+                            for (int64_t i = 0; i < count; ++i) {
+                                const int64_t k = (kv - 1 + i + 7*q + 3*h + 5*b) % kv;
+                                data[((b*t->ne[2] + h)*nb + q)*kv + k] = ggml_fp32_to_fp16(0.125f*(i % 5 - 2));
+                            }
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "s") == 0) {
+                if (strncmp(edge, "xfail_", 6) == 0) {
+                    std::vector<float> data(ggml_nelements(t), -INFINITY);
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                } else {
+                    init_tensor_uniform(t, -10.0f, 10.0f);
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        // A fully masked tensor with no value-bearing keys must produce exact
+        // zeros (also with finite sinks), not merely agree with use_ref's NaNs.
+        if (mask && visible == 0 && n == size_t(hsv*nh*nr23[0]*nb*nr23[1])) {
+            for (size_t i = 0; i < n; ++i) {
+                if (a[i] != 0.0f || b[i] != 0.0f) {
+                    return INFINITY;
+                }
+            }
+            return 0.0;
+        }
+        return test_flash_attn_ext::err(a, b, n);
     }
 };
 
@@ -16958,6 +17064,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_sparse_decode(kv, 13));
     }
     test_cases.emplace_back(new test_flash_attn_ext_sparse_decode(1536, 2));
+    // With three chunks forced, both streams share an overflowing first list, an empty
+    // middle list, and a within-capacity tail list on the truncated final chunk.
+    test_cases.emplace_back(new test_flash_attn_ext_sparse_decode(1535, 2, true));
 
     // task 039: prompt-processing FA on shared q8_0 K/V rows (CPU fa-prefill-snb.h, >= 17 query rows):
     // GLM-5.3 MLA 576/512 with V a view of K, DSV4.1 512/512 with K = V, sparse top-k masks, GQA with
@@ -17318,6 +17427,43 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_flash_attn_ext(576, 64, 1, {32, 1}, 1024, 1, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16, {0, 1, 2, 3}, false));
+
+    // Lane 074: small backend-level dispatch/softmax regressions. "cheap" cases
+    // also run in the standard SNB SDE subset; larger cap and scratch cases are
+    // selected separately. Head ratios 5/33 exercise incomplete head blocks.
+    using fa_edge = test_flash_attn_ext_edge;
+    test_cases.emplace_back(new fa_edge("cheap_empty_hc", 96, 32, 5, 13, 1, 0, 3));
+    test_cases.emplace_back(new fa_edge("cheap_empty_row", 96, 32, 1, 13, 1, 0, 3, true));
+    test_cases.emplace_back(new fa_edge("cheap_hint_under", 96, 32, 5, 13, 1, 5, 2, true, 2));
+    test_cases.emplace_back(new fa_edge("cheap_hint_over", 96, 32, 1, 13, 1, 2, 7));
+    test_cases.emplace_back(new fa_edge("cheap_pf_boundary16", 96, 32, 3, 9, 16, 5, 2, true));
+    test_cases.emplace_back(new fa_edge("cheap_pf_boundary17", 96, 32, 3, 9, 17, 5, 2, true));
+    test_cases.emplace_back(new fa_edge("cheap_pf_empty", 96, 32, 3, 9, 17, 0, 2));
+    test_cases.emplace_back(new fa_edge("cheap_pf_offset", 96, 32, 3, 9, 17, 5, 0, true, 2, 1, true));
+    test_cases.emplace_back(new fa_edge("hc_no_mask", 96, 32, 5, 13, 3, 0, 3, true, 2, 1, false, false));
+    test_cases.emplace_back(new fa_edge("hc_per_head_mask", 96, 32, 5, 13, 4, 5, 2, true, 2, 5));
+    test_cases.emplace_back(new fa_edge("pf_per_head_mask", 96, 32, 5, 13, 17, 5, 2, true, 2, 5));
+    test_cases.emplace_back(new fa_edge("pf_no_mask", 96, 32, 5, 13, 17, 0, 3, true, 2, 1, false, false));
+    test_cases.emplace_back(new fa_edge("pf_alibi_softcap", 96, 32, 3, 13, 17, 5, 2, true, 1, 1, false, true, GGML_TYPE_Q8_0, false, 8, 10));
+    test_cases.emplace_back(new fa_edge("pf_broadcast_mask", 96, 32, 3, 9, 17, 5, 0, true, 2, 1, false, true, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new fa_edge("pf_head_tail", 96, 32, 33, 9, 17, 5, 0, true));
+    test_cases.emplace_back(new fa_edge("pf_large_scratch", 576, 512, 64, 5, 17, 2, 0, true));
+    test_cases.emplace_back(new fa_edge("split_empty", 40, 72, 3, 513, 1, 0, 2, true, 1, 1, false, true, GGML_TYPE_F16));
+    test_cases.emplace_back(new fa_edge("tiled_empty_rows", 40, 72, 3, 65, 65, 5, 2, true, 1, 1, false, true, GGML_TYPE_F16));
+    // One query head selects the per-row path, where the full cap applies.
+    test_cases.emplace_back(new fa_edge("cap_exact", 32, 32, 1, 65538, 1, 65536, 65536));
+    test_cases.emplace_back(new fa_edge("cap_overflow", 32, 32, 1, 65538, 1, 65537, 65536));
+    test_cases.emplace_back(new fa_edge("cap_hint_above", 32, 32, 1, 65538, 1, 3, 65537));
+    test_cases.emplace_back(new fa_edge("pf_no_shared_heads", 96, 32, 1, 9, 17, 5, 0, true));
+    test_cases.emplace_back(new fa_edge("pf_different_kv_groups", 96, 32, 6, 9, 17, 5, 0, true,
+            1, 1, false, true, GGML_TYPE_Q8_0, false, 0, 0, 2));
+    // TODO(074): an all-masked row with a disabled (-inf) sink can compute
+    // exp(-inf - -inf). Keep the exact-zero checks opt-in until sink handling is fixed.
+    if (std::getenv("GGML_TEST_FA_EDGE_XFAIL")) {
+        test_cases.emplace_back(new fa_edge("xfail_disabled_sink_row", 96, 32, 1, 13, 1, 0, 3, true));
+        test_cases.emplace_back(new fa_edge("xfail_disabled_sink_hc", 96, 32, 5, 13, 1, 0, 3, true));
+        test_cases.emplace_back(new fa_edge("xfail_disabled_sink_pf", 96, 32, 3, 13, 17, 0, 3, true));
+    }
 
     // FLASH_ATTN_EXT MMA, swizzled K/V tiles, power-of-two stride: nbatch_K2 = 32, 64, 128, 256.
     test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {8, 1}, 4096,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
