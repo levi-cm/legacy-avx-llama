@@ -7,6 +7,7 @@ import math
 import re
 from pathlib import Path
 from statistics import mean
+import sys
 
 
 HARDWARE_FIELDS = ("memory.bw_local_per_socket_gbps", "memory.bw_total_gbps",
@@ -16,6 +17,8 @@ HARDWARE_FIELDS = ("memory.bw_local_per_socket_gbps", "memory.bw_total_gbps",
                    "remote.qpi_raw_per_link_gbps_per_direction",
                    "remote.qpi_payload_per_link_gbps_per_direction")
 KIT_RUN = r"(?:tiny|real)-(?:replicate|distribute)-(?:flat|hier)"
+SPEC_CONTEXTS = (4096, 32768, 131072)
+SPEC_PRESETS = {"dspark": ("dsv41", "d26"), "mtp": ("glm53", "q4k")}
 
 
 def read_object(path):
@@ -125,6 +128,50 @@ def op_rows(profile, prior_bw, fitted_bw, prior_barrier, fitted_barrier):
     return rows
 
 
+def spec_depth_choices(sweep, target):
+    """Project the short-prompt verification yield onto the v3 context tiers."""
+    method = sweep.get("method")
+    if sweep.get("schema") != "kit-spec-sweep/1" or method not in SPEC_PRESETS:
+        raise ValueError("spec-sweep.json: unsupported schema or method")
+
+    # costmodel.py lives alongside this script's directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    try:
+        from costmodel import _recommended_setup, expected_tokens_per_step, spec_tg
+    finally:
+        sys.path.pop(0)
+
+    alphas = {0: 0.0}
+    for row in sweep["depths"]:
+        depth = row["depth"]
+        accepted = row["accepted_per_verify_step"]
+        if depth == 0 or accepted is None:
+            continue
+        if depth not in (1, 2, 3) or not nonnegative(accepted) or accepted > depth:
+            raise ValueError("spec-sweep.json: invalid depth or accepted tokens per verify step")
+        # A fraction of offered tokens is not the model's independent per-position
+        # probability. Fit alpha so 1 + alpha + ... + alpha**depth matches emitted yield.
+        lo, hi = 0.0, 1.0
+        for _ in range(40):
+            mid = (lo + hi) / 2
+            if expected_tokens_per_step(depth, mid) < 1 + accepted:
+                lo = mid
+            else:
+                hi = mid
+        alphas[depth] = (lo + hi) / 2
+
+    model, preset = SPEC_PRESETS[method]
+    choices = []
+    for ctx in SPEC_CONTEXTS:
+        cost, sync, comp = _recommended_setup(model, preset, ctx, target)
+        modeled = (spec_tg(cost, target, sync, comp, method, depth, alpha, 1, "rows", reuse=0.5)
+                   for depth, alpha in sorted(alphas.items()))
+        best = max(modeled, key=lambda row: row["tps"])
+        choices.append(dict(context_tokens=ctx, depth=best["n_draft"],
+                            modeled_tokens_per_second=best["tps"], speedup_vs_baseline=best["speedup"]))
+    return dict(method=method, model=model, profile=preset, choices=choices)
+
+
 def kit_report(directory, prior, op_schema):
     directory = Path(directory)
     paths = sorted(path for path in (directory / "op-profile").glob("*.json")
@@ -137,7 +184,8 @@ def kit_report(directory, prior, op_schema):
         fields = {key: value.strip() for line in meta.read_text(encoding="utf-8").splitlines()
                   for key, sep, value in [line.partition("=")] if sep}
     probe_file, tune_file = directory / "probe.json", directory / "profile.json"
-    if not (rendered or fields or paths or probe_file.is_file() or tune_file.is_file()):
+    sweep_file = directory / "spec-sweep.json"
+    if not (rendered or fields or paths or probe_file.is_file() or tune_file.is_file() or sweep_file.is_file()):
         raise ValueError("directory contains no field-kit report files")
     probe = read_object(probe_file) if probe_file.is_file() else {}
     tune = read_object(tune_file) if tune_file.is_file() else {}
@@ -223,6 +271,8 @@ def kit_report(directory, prior, op_schema):
                   runs=runs, summary_only_runs=sorted(set(rendered_runs) - runs.keys()),
                   bench_files=[p.name for p in sorted((directory / "bench").glob("*.md"))],
                   numa_check=(directory / "numa-check.log").is_file())
+    if sweep_file.is_file():
+        result["spec_depth_choices"] = spec_depth_choices(read_object(sweep_file), target)
     target["calibration"] = dict(commit=result["commit"], model=result["model"],
                                  constants=result["constants"], op_rates=rates)
     return result, target

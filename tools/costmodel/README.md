@@ -36,6 +36,12 @@ The output includes the kit commit, GGUF basename, prior and fitted values, and 
 under `calibration`. The model reads the fitted hardware constants directly from their usual
 locations in the target JSON.
 
+If the report includes `spec-sweep.json`, calibration prints the modeled best depth
+(including depth 0) at 4K, 32K and 128K. The model fits its per-position probability
+to the measured accepted tokens per verification step at each depth. It projects
+that short-prompt yield across context tiers using the v3 all-local workload model.
+The depth choices appear only in the comparison output.
+
 | Target constant | Measurement in `profile.json` |
 |---|---|
 | Local bandwidth per socket and total | Mean and sum of the four eight-thread local reads. The total assumes balanced, concurrent local streaming. The bandwidth matrix diagonal is a fallback. |

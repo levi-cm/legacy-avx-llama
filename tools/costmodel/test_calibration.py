@@ -17,6 +17,20 @@ TMP = HERE.parents[1] / "tmp"
 
 
 class CalibrationTests(unittest.TestCase):
+    def test_spec_depth_choices_from_report(self):
+        # With independent per-position acceptance .70, the measured yield for
+        # depths 1..3 is .70, 1.19 and 1.533. Use the same yield at each context.
+        self.write("spec-sweep.json", {
+            "schema": "kit-spec-sweep/1", "method": "mtp",
+            "depths": [{"depth": depth, "accepted_per_verify_step": accepted}
+                       for depth, accepted in enumerate((None, 0.7, 1.19, 1.533))],
+        })
+        result, target = kit_report(self.report, self.prior, SCHEMA)
+        choices = result["spec_depth_choices"]["choices"]
+        self.assertEqual([(row["context_tokens"], row["depth"]) for row in choices],
+                         [(4096, 2), (32768, 1), (131072, 1)])
+        self.assertNotIn("spec_depth_choices", target["calibration"])
+
     def setUp(self):
         TMP.mkdir(exist_ok=True)
         scratch = tempfile.TemporaryDirectory(dir=TMP)
