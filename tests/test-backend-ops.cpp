@@ -11722,12 +11722,25 @@ struct test_flash_attn_ext : public test_case {
 };
 
 struct test_flash_attn_ext_sparse_decode : public test_flash_attn_ext {
-    test_flash_attn_ext_sparse_decode(int64_t kv, int64_t hint)
+    const bool broadcast_mask;
+
+    test_flash_attn_ext_sparse_decode(int64_t kv, int64_t hint, bool broadcast_mask = false)
         : test_flash_attn_ext(64, 32, 2, {9, 2}, kv, 1, true, true, 0, 0, GGML_PREC_F32,
-                             GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, true, hint, 32) {}
+                             GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, true, hint, 32),
+          broadcast_mask(broadcast_mask) {}
 
     std::string vars() override {
-        return test_flash_attn_ext::vars() + ",sparse_decode=1";
+        return test_flash_attn_ext::vars() + ",sparse_decode=1" + (broadcast_mask ? ",broadcast_mask=1" : "");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        if (broadcast_mask) {
+            ggml_set_name(out->src[3], "m_per_stream");
+            out->src[3] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv, nb);
+            ggml_set_name(out->src[3], "m");
+        }
+        return out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -11738,7 +11751,7 @@ struct test_flash_attn_ext_sparse_decode : public test_flash_attn_ext {
         // the 512-row grid. Several kept offsets in one chunk exercise an underreported hint.
         for (int64_t b = 0; b < m->ne[3]; ++b) {
             for (int64_t col : {3 + b, 7 + b, 8 + b, 510 + b, 511 + b, 512 + b, 1024 + b, 1026 + b}) {
-                if (col < kv && !(b == 1 && col >= 512 && col < 1024)) {
+                if (col < kv && !((broadcast_mask || b == 1) && col >= 512 && col < 1024)) {
                     data[b*kv + col] = ggml_fp32_to_fp16(0.125f*(col % 7 - 3));
                 }
             }
@@ -11770,7 +11783,7 @@ struct test_flash_attn_ext_sparse_prefill : public test_flash_attn_ext {
 };
 
 // Lane 074: mask contents and the sparse hint are deliberately independent. The
-// regular sparse tests always keep the actual count <= the caller's hint.
+// standard sparse fixture derives its mask from the hint.
 struct test_flash_attn_ext_edge : public test_flash_attn_ext {
     const char * edge;
     const int64_t visible;
@@ -17051,6 +17064,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_sparse_decode(kv, 13));
     }
     test_cases.emplace_back(new test_flash_attn_ext_sparse_decode(1536, 2));
+    // With three chunks forced, both streams share an overflowing first list, an empty
+    // middle list, and a within-capacity tail list on the truncated final chunk.
+    test_cases.emplace_back(new test_flash_attn_ext_sparse_decode(1535, 2, true));
 
     // task 039: prompt-processing FA on shared q8_0 K/V rows (CPU fa-prefill-snb.h, >= 17 query rows):
     // GLM-5.3 MLA 576/512 with V a view of K, DSV4.1 512/512 with K = V, sparse top-k masks, GQA with
@@ -17434,16 +17450,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new fa_edge("pf_large_scratch", 576, 512, 64, 5, 17, 2, 0, true));
     test_cases.emplace_back(new fa_edge("split_empty", 40, 72, 3, 513, 1, 0, 2, true, 1, 1, false, true, GGML_TYPE_F16));
     test_cases.emplace_back(new fa_edge("tiled_empty_rows", 40, 72, 3, 65, 65, 5, 2, true, 1, 1, false, true, GGML_TYPE_F16));
+    // One query head selects the per-row path, where the full cap applies.
     test_cases.emplace_back(new fa_edge("cap_exact", 32, 32, 1, 65538, 1, 65536, 65536));
-    test_cases.emplace_back(new fa_edge("cap_overflow", 32, 32, 3, 65538, 1, 65537, 65536));
-    test_cases.emplace_back(new fa_edge("cap_hint_above", 32, 32, 3, 65538, 1, 3, 65537));
+    test_cases.emplace_back(new fa_edge("cap_overflow", 32, 32, 1, 65538, 1, 65537, 65536));
+    test_cases.emplace_back(new fa_edge("cap_hint_above", 32, 32, 1, 65538, 1, 3, 65537));
     test_cases.emplace_back(new fa_edge("pf_no_shared_heads", 96, 32, 1, 9, 17, 5, 0, true));
     test_cases.emplace_back(new fa_edge("pf_different_kv_groups", 96, 32, 6, 9, 17, 5, 0, true,
             1, 1, false, true, GGML_TYPE_Q8_0, false, 0, 0, 2));
-    // TODO(041/074): an all-masked row with a disabled (-inf) sink currently
-    // computes exp(-inf - -inf) in the per-row and HC softmax; same for PF.
-    // Opt-in expected failures until the shared sink semantics are fixed in
-    // the decode KV-split lane. Do not silently count these as passing tests.
+    // TODO(074): an all-masked row with a disabled (-inf) sink can compute
+    // exp(-inf - -inf). Keep the exact-zero checks opt-in until sink handling is fixed.
     if (std::getenv("GGML_TEST_FA_EDGE_XFAIL")) {
         test_cases.emplace_back(new fa_edge("xfail_disabled_sink_row", 96, 32, 1, 13, 1, 0, 3, true));
         test_cases.emplace_back(new fa_edge("xfail_disabled_sink_hc", 96, 32, 5, 13, 1, 0, 3, true));
